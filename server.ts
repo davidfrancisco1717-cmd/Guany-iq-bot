@@ -1,0 +1,424 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { AccountMode, BotConfig, BrokerId } from './shared/types.ts';
+import {
+  decryptSecret,
+  deleteSessionByToken,
+  getPatternPerformanceStats,
+  getSessionByToken,
+  saveSession,
+} from './server/db/database.ts';
+import type { BrokerClient } from './server/broker/BrokerClient.ts';
+import { BotManager, UserBotRuntime } from './server/engine/BotManager.ts';
+import { LOGICA_DO_PRECO_KB } from './server/engine/LogicaDoPrecoKB.ts';
+import { IQOptionClient } from './server/iqoption/IQOptionClient.ts';
+import { QuotexClient } from './server/quotex/QuotexClient.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const botManager = new BotManager();
+
+interface AuthenticatedRequest extends Request {
+  authToken?: string;
+  runtime?: UserBotRuntime;
+}
+
+function parseBrokerId(raw: unknown): BrokerId {
+  return raw === 'QUOTEX' ? 'QUOTEX' : 'IQ_OPTION';
+}
+
+function createBrokerClient(broker: BrokerId): BrokerClient {
+  return broker === 'QUOTEX' ? new QuotexClient() : new IQOptionClient();
+}
+
+async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime | null> {
+  const existing = botManager.getRuntime(rawToken);
+  if (existing) return existing;
+
+  const row = getSessionByToken(rawToken);
+  if (!row) return null;
+
+  const ssid = decryptSecret(row.encrypted_ssid);
+  if (!ssid) return null;
+
+  const broker = parseBrokerId(row.broker);
+  const client = createBrokerClient(broker);
+  try {
+    await client.connect(ssid, row.account_mode);
+    const runtime = new UserBotRuntime({
+      rawToken,
+      userKey: row.user_key,
+      userEmail: row.user_email,
+      userName: row.user_name,
+      realAccountConfirmed: Boolean(row.real_confirmed),
+      demoValidated: Boolean(row.demo_validated),
+      client,
+    });
+    botManager.registerRuntime(runtime);
+    void runtime.primeChartCandles();
+    return runtime;
+  } catch {
+    client.disconnect();
+    return null;
+  }
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const rawToken = match?.[1]?.trim();
+
+  if (!rawToken) {
+    res.status(401).json({ error: 'Sessão não autenticada.' });
+    return;
+  }
+
+  const runtime = await resolveOrRestoreRuntime(rawToken);
+  if (!runtime) {
+    res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente na sua conta da corretora.' });
+    return;
+  }
+
+  req.authToken = rawToken;
+  req.runtime = runtime;
+  next();
+}
+
+async function createConnectedSession(params: {
+  broker: BrokerId;
+  ssid: string;
+  fallbackEmail?: string;
+}): Promise<{ token: string; runtime: UserBotRuntime }> {
+  const client = createBrokerClient(params.broker);
+  const profile = await client.connect(params.ssid, 'PRACTICE');
+
+  const defaultEmail = params.broker === 'QUOTEX' ? 'utilizador@quotex' : 'utilizador@iqoption';
+  const userEmail = profile.email || params.fallbackEmail || defaultEmail;
+  const userName = profile.name || userEmail;
+  const userKey = crypto
+    .createHash('sha256')
+    .update(`${params.broker}:${userEmail.toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 24);
+  const rawToken = crypto.randomBytes(32).toString('hex');
+
+  saveSession({
+    rawToken,
+    broker: params.broker,
+    userKey,
+    userEmail,
+    userName,
+    ssid: params.ssid,
+    accountMode: 'PRACTICE',
+    realConfirmed: false,
+    demoValidated: false,
+  });
+
+  const runtime = new UserBotRuntime({
+    rawToken,
+    userKey,
+    userEmail,
+    userName,
+    realAccountConfirmed: false,
+    demoValidated: false,
+    client,
+  });
+
+  runtime.logEvent('success', 'auth', `Sessão iniciada com sucesso na ${client.brokerLabel} (${userEmail}) em conta DEMO.`);
+  botManager.registerRuntime(runtime);
+  await runtime.primeChartCandles();
+
+  return { token: rawToken, runtime };
+}
+
+async function bootstrapServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '256kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'GUANY IQ BOT', timestamp: Date.now() });
+  });
+
+  // Option A: Broker email/password OR direct legitimate SSID token (IQ Option / Quotex)
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        broker?: unknown;
+        email?: unknown;
+        password?: unknown;
+        ssid?: unknown;
+      };
+      const broker = parseBrokerId(body.broker);
+      const brokerLabel = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
+
+      const directSsid = typeof body.ssid === 'string' ? body.ssid.trim() : '';
+      if (directSsid) {
+        if (directSsid.length < 10) {
+          res.status(400).json({ error: `Token SSID da ${brokerLabel} inválido.` });
+          return;
+        }
+        const { token, runtime } = await createConnectedSession({ broker, ssid: directSsid });
+        res.json({ status: 'SUCCESS', token, snapshot: runtime.getSnapshot() });
+        return;
+      }
+
+      const email = typeof body.email === 'string' ? body.email.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (!email || !password) {
+        res.status(400).json({ error: `Informe o email e a palavra-passe da sua conta ${brokerLabel}.` });
+        return;
+      }
+
+      const authRes =
+        broker === 'QUOTEX'
+          ? await QuotexClient.authenticateWithCredentials(email, password)
+          : await IQOptionClient.authenticateWithCredentials(email, password);
+
+      if (authRes.status === '2FA_REQUIRED') {
+        res.json({
+          status: '2FA_REQUIRED',
+          twoFactorToken: authRes.twoFactorToken,
+          twoFactorMethod: authRes.twoFactorMethod,
+          message: authRes.errorMessage,
+        });
+        return;
+      }
+
+      if (authRes.status !== 'SUCCESS' || !authRes.ssid) {
+        res.status(401).json({
+          status: 'FAILED',
+          errorCode: authRes.errorCode,
+          error: authRes.errorMessage || `Falha ao autenticar na ${brokerLabel}.`,
+        });
+        return;
+      }
+
+      const { token, runtime } = await createConnectedSession({
+        broker,
+        ssid: authRes.ssid,
+        fallbackEmail: email,
+      });
+      res.json({ status: 'SUCCESS', token, snapshot: runtime.getSnapshot() });
+    } catch (err) {
+      res.status(401).json({
+        status: 'FAILED',
+        error: err instanceof Error ? err.message : 'Erro ao estabelecer ligação com a corretora.',
+      });
+    }
+  });
+
+  app.post('/api/auth/verify-2fa', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        broker?: unknown;
+        twoFactorToken?: unknown;
+        code?: unknown;
+        email?: unknown;
+      };
+      const broker = parseBrokerId(body.broker);
+      const twoFactorToken = typeof body.twoFactorToken === 'string' ? body.twoFactorToken.trim() : '';
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+      const email = typeof body.email === 'string' ? body.email.trim() : undefined;
+
+      if (!twoFactorToken || !code) {
+        res.status(400).json({ error: 'Informe o código de verificação recebido.' });
+        return;
+      }
+
+      const verifyRes =
+        broker === 'QUOTEX'
+          ? await QuotexClient.verifyTwoFactor(twoFactorToken, code)
+          : await IQOptionClient.verifyTwoFactor(twoFactorToken, code);
+
+      if (verifyRes.status !== 'SUCCESS' || !verifyRes.ssid) {
+        res.status(401).json({
+          errorCode: verifyRes.errorCode,
+          error: verifyRes.errorMessage || 'Código 2FA inválido ou expirado.',
+        });
+        return;
+      }
+
+      const { token, runtime } = await createConnectedSession({
+        broker,
+        ssid: verifyRes.ssid,
+        fallbackEmail: email,
+      });
+      res.json({ status: 'SUCCESS', token, snapshot: runtime.getSnapshot() });
+    } catch (err) {
+      res.status(401).json({
+        error: err instanceof Error ? err.message : 'Erro na verificação 2FA.',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+    const token = req.authToken!;
+    req.runtime?.logEvent('info', 'auth', 'Utilizador desligou a conta manualmente.');
+    botManager.removeRuntime(token);
+    deleteSessionByToken(token);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/state', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await req.runtime!.client.refreshBalances();
+    res.json(req.runtime!.getSnapshot());
+  });
+
+  app.post('/api/account/switch', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { mode?: unknown; confirmPhrase?: unknown };
+      const mode = body.mode === 'REAL' ? 'REAL' : body.mode === 'PRACTICE' ? 'PRACTICE' : null;
+      if (!mode) {
+        res.status(400).json({ error: 'Tipo de conta inválido. Escolha PRACTICE ou REAL.' });
+        return;
+      }
+      const confirmPhrase = typeof body.confirmPhrase === 'string' ? body.confirmPhrase : undefined;
+      req.runtime!.switchAccount(mode as AccountMode, confirmPhrase);
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/account/validate-demo', requireAuth, (req: AuthenticatedRequest, res) => {
+    req.runtime!.validateDemoExplicitly();
+    res.json(req.runtime!.getSnapshot());
+  });
+
+  app.post('/api/account/reset-demo', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      if (req.runtime!.client.getAccountMode() !== 'PRACTICE') {
+        res.status(400).json({ error: 'A reposição de saldo só está disponível na conta DEMO (PRACTICE).' });
+        return;
+      }
+      await req.runtime!.client.resetPracticeBalance();
+      req.runtime!.logEvent('info', 'broker', `Pedido de reposição de saldo DEMO enviado à ${req.runtime!.client.brokerLabel}.`);
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put('/api/bot/config', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Partial<BotConfig>;
+      req.runtime!.updateConfig(body);
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/bot/control', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { action?: unknown };
+      const action = String(body.action || '');
+      if (action === 'start') req.runtime!.startBot();
+      else if (action === 'pause') req.runtime!.pauseBot();
+      else if (action === 'stop') req.runtime!.stopBot();
+      else if (action === 'emergency_stop') req.runtime!.emergencyStop();
+      else {
+        res.status(400).json({ error: 'Comando de controlo inválido.' });
+        return;
+      }
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/market/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { asset?: unknown };
+      const asset = typeof body.asset === 'string' && body.asset.trim()
+        ? body.asset.trim()
+        : req.runtime!.getSnapshot().config.activeChartAsset;
+      await req.runtime!.primeChartCandles(asset);
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/logic/knowledge-base', (_req, res) => {
+    res.json({ concepts: LOGICA_DO_PRECO_KB });
+  });
+
+  app.get('/api/logic/stats', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ stats: getPatternPerformanceStats(req.runtime!.userKey) });
+  });
+
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    if (url.pathname !== '/ws') {
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  wss.on('connection', async (ws: WebSocket, req) => {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const token = url.searchParams.get('token') || '';
+    if (!token) {
+      ws.close(4001, 'Missing auth token');
+      return;
+    }
+
+    const runtime = await resolveOrRestoreRuntime(token);
+    if (!runtime) {
+      ws.close(4001, 'Invalid session');
+      return;
+    }
+
+    const sendPayload = (type: string, data: unknown) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type, data }));
+      }
+    };
+
+    sendPayload('snapshot', runtime.getSnapshot());
+
+    const onState = (snapshot: unknown) => sendPayload('snapshot', snapshot);
+    const onCandle = (payload: unknown) => sendPayload('candleUpdate', payload);
+
+    runtime.on('stateUpdate', onState);
+    runtime.on('candleUpdate', onCandle);
+
+    ws.on('close', () => {
+      runtime.off('stateUpdate', onState);
+      runtime.off('candleUpdate', onCandle);
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`GUANY IQ BOT server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void bootstrapServer();

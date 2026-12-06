@@ -1,0 +1,6 @@
+{
+  "name": "GUANY IQ BOT",
+  "description": "Sistema completo de negociação automática para IQ Option com análise técnica multi-indicador, gestão de risco rigorosa e painel em tempo real.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,661 @@
+export type BrokerId = 'IQ_OPTION' | 'QUOTEX';
+export type AccountMode = 'PRACTICE' | 'REAL';
+export type ConnectionStatus = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR';
+export type BotStatus = 'STOPPED' | 'RUNNING' | 'PAUSED' | 'EMERGENCY_STOP';
+export type TradeDirection = 'CALL' | 'PUT';
+export type TradeStatus = 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED';
+
+export interface BrokerBalance {
+  id: number;
+  type: number; // 1 = REAL, 4 = PRACTICE
+  mode: AccountMode;
+  amount: number;
+  currency: string;
+}
+
+export interface AssetMarketInfo {
+  id: number;
+  name: string;
+  category: 'FOREX' | 'OTC' | 'CRYPTO' | 'COMMODITIES';
+  isOpen: boolean;
+  payoutPercent: number | null;
+  optionType: 'turbo' | 'binary' | 'closed';
+}
+
+export interface Candle {
+  id?: number;
+  from: number; // unix seconds
+  to: number;
+  open: number;
+  close: number;
+  min: number; // low
+  max: number; // high
+  volume: number;
+}
+
+export interface IndicatorSnapshot {
+  ema9: number;
+  ema21: number;
+  rsi14: number;
+  macdLine: number;
+  macdSignal: number;
+  macdHistogram: number;
+  bbUpper: number;
+  bbMiddle: number;
+  bbLower: number;
+  bbBandwidthPercent: number;
+  atr14: number;
+  supportLevel: number;
+  resistanceLevel: number;
+  trend: 'ALTA' | 'BAIXA' | 'LATERAL';
+  structure: string;
+  volatilityState: 'IDEAL' | 'BAIXA' | 'EXTREMA';
+}
+
+export interface OrderBlockZone {
+  type: 'BULLISH_OB' | 'BEARISH_OB';
+  high: number;
+  low: number;
+  candleTime: number;
+  mitigated: boolean;
+  displacementAtr: number;
+}
+
+export interface FairValueGapZone {
+  type: 'BULLISH_FVG' | 'BEARISH_FVG';
+  top: number;
+  bottom: number;
+  candleTime: number;
+  mitigated: boolean;
+}
+
+export interface LiquidityPool {
+  type: 'BSL' | 'SSL' | 'EQH' | 'EQL';
+  price: number;
+  touches: number;
+  swept: boolean;
+  rejectedAfterSweep: boolean;
+}
+
+export interface PriceZone {
+  kind: 'SUPPORT' | 'RESISTANCE' | 'DEMAND' | 'SUPPLY';
+  high: number;
+  low: number;
+  midpoint: number;
+  touches: number;
+  lastReactionTime: number;
+}
+
+export interface CandlePatternInfo {
+  name: string;
+  bias: 'ALTA' | 'BAIXA' | 'NEUTRO';
+  bodyPercent: number;
+  upperWickPercent: number;
+  lowerWickPercent: number;
+  momentumNote: string;
+}
+
+export interface DecisionCheckItem {
+  step: number;
+  question: string;
+  answer: string;
+  passed: boolean;
+}
+
+export interface PriceActionSnapshot {
+  marketState: 'TENDÊNCIA DE ALTA' | 'TENDÊNCIA DE BAIXA' | 'CONSOLIDAÇÃO' | 'REVERSÃO PROVÁVEL';
+  structureTag: 'HH/HL' | 'LH/LL' | 'LATERAL' | 'TRANSIÇÃO';
+  bosDirection: 'ALTA' | 'BAIXA' | 'NENHUM';
+  chochDirection: 'ALTA' | 'BAIXA' | 'NENHUM';
+  legNature: 'IMPULSIVO' | 'CORRETIVO' | 'EQUILÍBRIO';
+  buyerSellerBalance: string;
+  premiumDiscountZone: 'PREMIUM' | 'DISCOUNT' | 'EQUILÍBRIO';
+  rangePositionPercent: number; // 0 (low) to 100 (high)
+  trendlineState: 'LTA ATIVA' | 'LTB ATIVA' | 'SEM LINHA CLARA';
+  liquiditySweepDetected: 'BSL_SWEEP' | 'SSL_SWEEP' | 'NENHUM';
+  fakeoutDetected: boolean;
+  retestDetected: boolean;
+  nearestBSL: number | null;
+  nearestSSL: number | null;
+  orderBlocks: OrderBlockZone[];
+  fairValueGaps: FairValueGapZone[];
+  liquidityPools: LiquidityPool[];
+  keyZones: PriceZone[];
+  candleReading: CandlePatternInfo;
+  decisionChecks: DecisionCheckItem[];
+  explanation: {
+    whatPriceIsDoing: string;
+    currentStructure: string;
+    liquidityLocation: string;
+    testedZone: string;
+    identifiedConfirmation: string;
+    decisionSummary: string;
+  };
+}
+
+export interface ConfidenceBreakdownItem {
+  criterion: string;
+  weight: number;
+  passed: boolean;
+  detail: string;
+}
+
+export type CommandCandleStrength =
+  | 'VELA_FRACA'
+  | 'VELA_MODERADA'
+  | 'VELA_FORTE'
+  | 'VELA_DE_COMANDO';
+
+export type CommandCandleModel =
+  | 'MODELO_A_CONTINUACAO'
+  | 'MODELO_B_RETESTE'
+  | 'MODELO_C_REVERSAO'
+  | 'NENHUM';
+
+export interface CommandCandleThresholds {
+  lookbackCandles: number; // 10 to 20 candles
+  minBodyPercentCommand: number; // e.g., 70 (%)
+  maxOpposingWickPercent: number; // e.g., 18 (%)
+  minClosePositionCallPercent: number; // e.g., 80 (%)
+  maxClosePositionPutPercent: number; // e.g., 20 (%)
+  minBodyExpansionMultiplier: number; // e.g., 1.35x avg body
+  maxAnomalyMultiplier: number; // e.g., 3.2x avg body (avoid extreme exhaustion spike)
+}
+
+export interface CommandCandleMetrics {
+  candleTime: number;
+  direction: 'ALTA' | 'BAIXA' | 'NEUTRO';
+  bodySize: number;
+  totalRange: number;
+  bodyPercent: number;
+  upperWickSize: number;
+  upperWickPercent: number;
+  lowerWickSize: number;
+  lowerWickPercent: number;
+  closePositionPercent: number;
+  avgBodyLookback: number;
+  bodyVsLookbackRatio: number;
+  volumeAvailable: boolean;
+  volume: number;
+  volumeRatio: number | null;
+  strengthClass: CommandCandleStrength;
+  strengthLabel: string;
+}
+
+export interface CommandCandleAnalysis {
+  currentCandleState: string;
+  identifiedDirection: TradeDirection | 'NEUTRO';
+  commandCandleDetected: boolean;
+  commandCandleIndexOffset: number; // 0 = current candle, 1..4 = recent closed candle
+  metrics: CommandCandleMetrics;
+  marketContextSummary: string;
+  operationModel: CommandCandleModel;
+  operationModelLabel: string;
+  presentConfirmations: string[];
+  missingConfirmations: string[];
+  timeframeAssessment: string;
+  expirationCompatible: boolean;
+  decision: TradeDirection | 'AGUARDAR';
+  confidenceContribution: number; // 0-100 verifiable score
+  explanation: string;
+}
+
+export type MarketCycleType =
+  | 'TENDENCIAL_ALTA'
+  | 'TENDENCIAL_BAIXA'
+  | 'CORRECAO_TENDENCIA_ALTA'
+  | 'CORRECAO_TENDENCIA_BAIXA'
+  | 'CORRECAO_LATERAL'
+  | 'CONSOLIDADO'
+  | 'ACUMULADO_DOJI';
+
+export type EbookDecisionStage =
+  | 'INFORMACAO'
+  | 'CONFIRMACAO'
+  | 'OPORTUNIDADE'
+  | 'ENTRADA'
+  | 'AUSENCIA_OPORTUNIDADE';
+
+export interface EbookCandleReading {
+  candleTime: number;
+  isClosed: boolean;
+  open: number;
+  close: number;
+  max: number;
+  min: number;
+  bodySize: number;
+  totalRange: number;
+  upperWickSize: number;
+  lowerWickSize: number;
+  upperWickPercent: number;
+  lowerWickPercent: number;
+  bodyPercent: number;
+  direction: 'VERDE' | 'VERMELHA' | 'DOJI';
+  upperWickMeaning: string;
+  lowerWickMeaning: string;
+  contextRelation: string;
+}
+
+export interface EbookCommandCandleInfo {
+  detected: boolean;
+  direction: 'ALTA' | 'BAIXA' | 'NENHUM';
+  candleTime: number | null;
+  domainOpen: number | null;
+  domainHigh: number | null;
+  domainLow: number | null;
+  dividedLot: boolean;
+  priceBehavior: 'CONTINUIDADE_NO_DOMINIO' | 'TRAVAMENTO_NO_DOMINIO' | 'AGUARDAR_REACAO' | 'NENHUM';
+  breakoutCount: number;
+  expired: boolean;
+  note: string;
+}
+
+export interface EbookFinalRateCandleInfo {
+  detected: boolean;
+  side: 'COMPRA' | 'VENDA' | 'NENHUM';
+  candleTime: number | null;
+  openLevel: number | null;
+  relevantWickTip: number | null;
+  closedInsideDomain: 'COMPRADOR' | 'VENDEDOR' | 'NENHUM';
+  nextCandleIsNewPosition: boolean;
+  blockedOppositePressureOrDefense: boolean;
+  note: string;
+}
+
+export interface EbookNovaAltaBaixaInfo {
+  classification:
+    | 'NOVA_ALTA_FORTE'
+    | 'NOVA_ALTA_FRACA'
+    | 'NOVA_BAIXA_FORTE'
+    | 'NOVA_BAIXA_FRACA'
+    | 'NENHUM';
+  firstRecordOpen: number | null;
+  newExtremeWick: number | null;
+  connectedWithDomain: boolean;
+  trappedInDefense: boolean;
+  insideOppositeCandleDomain: boolean;
+  note: string;
+}
+
+export interface EbookPeranteLoteInfo {
+  classification:
+    | 'NOVA_ALTA_PERANTE_LOTE'
+    | 'NOVA_BAIXA_PERANTE_LOTE'
+    | 'TRAVADO_NO_LOTE'
+    | 'NENHUM';
+  markedLevel: number | null;
+  brokenWithBody: boolean;
+  hasRequiredOppositeWick: boolean;
+  closedBeyondMarked: boolean;
+  strengthLabel: string;
+  note: string;
+}
+
+export interface EbookDefenseLevel {
+  id: string;
+  side: 'COMPRADORA' | 'VENDEDORA';
+  openPrice: number;
+  extremePrice: number;
+  candleTime: number;
+  breakouts: number; // max 3 breakouts per ebook page 8
+  expired: boolean;
+  interaction: 'CONEXAO' | 'TRAVAMENTO' | 'ROMPIMENTO' | 'ABAIXO_ACIMA' | 'DISTANTE';
+  distanceFromPriceAtr: number;
+}
+
+export interface EbookLotSegment {
+  id: string;
+  kind:
+    | 'LOTE_COMPRADOR'
+    | 'LOTE_VENDEDOR'
+    | 'LOTE_SOLITARIO'
+    | 'LOTE_UNICO'
+    | 'MICROLOTE';
+  side: 'COMPRA' | 'VENDA';
+  startTime: number;
+  endTime: number;
+  candleCount: number;
+  openLevel: number;
+  closeLevel: number;
+  highLevel: number;
+  lowLevel: number;
+  divisionBy: 'VELA_DE_COMANDO' | 'FINAL_DE_TAXA' | 'NENHUM';
+  closedBy: 'REVERSAO' | 'FINAL_DE_TAXA' | 'VELA_DE_COMANDO' | 'ATIVO';
+  priceRelation: 'CONEXAO' | 'TRAVAMENTO' | 'ROMPIMENTO' | 'DENTRO_DOMINIO' | 'FORA_DOMINIO';
+}
+
+export interface EbookNewPositionInfo {
+  detected: boolean;
+  trigger: 'APOS_REVERSAO' | 'APOS_DIVISAO_LOTE' | 'APOS_ROMPIMENTO_LOTE' | 'NENHUM';
+  openLevel: number | null;
+  highLevel: number | null;
+  lowLevel: number | null;
+  closedOutsideLot: boolean;
+  note: string;
+}
+
+export interface EbookMultiPositionInfo {
+  detected: boolean;
+  classification: string;
+  secondWickHigh: number | null;
+  secondWickLow: number | null;
+  brokeDefense: boolean;
+  connectedWithLot: boolean;
+  pendingLiquidityAligned: boolean;
+  note: string;
+}
+
+export interface EbookPressureInfo {
+  altaDetected: boolean;
+  baixaDetected: boolean;
+  novaAltaDetected: boolean;
+  novaBaixaDetected: boolean;
+  indecisionByConflictOrTrap: boolean;
+  brokeDomainOrDefense: boolean;
+  trappedOnPreviousPosition: boolean;
+  summary: string;
+}
+
+export interface EbookStrengthCandleInfo {
+  detected: boolean;
+  kind:
+    | 'FORCA_COMPRADORA'
+    | 'FORCA_VENDEDORA'
+    | 'APOS_DUPLA_POSICAO'
+    | 'APOS_ROMPIMENTO_LOTE'
+    | 'ENGOLFO_REVERSAO'
+    | 'NENHUM';
+  closedBeyondRelevantPosition: boolean;
+  continuationConfirmed: boolean;
+  nearOppositeStrengthTrap: boolean;
+  note: string;
+}
+
+export interface EbookDeinstallTransferInfo {
+  deinstallationDetected: boolean;
+  deinstallationLocation: 'TOPO' | 'FUNDO' | 'NENHUM';
+  deinstallationBias: 'COMPRA' | 'VENDA' | 'NENHUM';
+  deinstallationNote: string;
+  transferDetected: boolean;
+  transferDirection: 'COMPRADORA' | 'VENDEDORA' | 'NENHUM';
+  transferConfluences: string[];
+  transferNote: string;
+}
+
+export interface PendingWickLiquidityItem {
+  side: 'COMPRA_PAVIO_SUP' | 'VENDA_PAVIO_INF';
+  price: number;
+  candleTime: number;
+  rank: 1 | 2;
+  closedByPrice: boolean;
+  newBehaviorAfterClose: boolean;
+  distanceAtr: number;
+}
+
+export type FirstRecordScenario = 'REVERSAO_COM_PAVIO' | 'REVERSAO_SEM_PAVIO' | 'NENHUM';
+export type FirstRecordState = 'EM_FORMACAO' | 'CONFIRMADO' | 'TESTADO' | 'ROMPIDO';
+export type FirstRecordDirection = 'COMPRA' | 'VENDA' | 'NENHUM';
+
+export interface FirstRecordItem {
+  id: string;
+  direction: 'COMPRA' | 'VENDA';
+  scenario: 'REVERSAO_COM_PAVIO' | 'REVERSAO_SEM_PAVIO';
+  state: FirstRecordState;
+  confirmed: boolean;
+  openPrice: number;
+  regionLow: number;
+  regionHigh: number;
+  formationCandleTime: number;
+  wickCandleTime: number | null;
+  candlesSinceFormation: number;
+}
+
+export interface FirstRecordReturnAnalysis {
+  movedAway: boolean;
+  returnedToRegion: boolean;
+  returnMoveDirection: 'MOVIMENTO_COMPRADOR' | 'MOVIMENTO_VENDEDOR' | 'MISTO' | 'NENHUM';
+  trappedInRegion: boolean;
+  defenseDetected: boolean;
+  brokenRegion: boolean;
+  recoveryOrContinuation: boolean;
+  oppositeStrengthLost: boolean;
+  simpleTouchOnly: boolean;
+  distanceToRegionPrice: number;
+  distanceToRegionAtr: number;
+  summary: string;
+}
+
+export interface FirstRecordSnapshot {
+  identified: boolean;
+  statusLabel: string;
+  activeRecord: FirstRecordItem | null;
+  historicalRecords: FirstRecordItem[];
+  returnAnalysis: FirstRecordReturnAnalysis;
+  directionalPressure: string;
+  confluencesFound: string[];
+  contradictions: string[];
+  decision: TradeDirection | 'AGUARDAR';
+  decisionLabel: string;
+  decisionReason: string;
+}
+
+export interface DoublePositionCandleSummary {
+  time: number;
+  open: number;
+  close: number;
+  min: number;
+  max: number;
+}
+
+export interface DoublePositionDetailSnapshot {
+  identified: boolean;
+  type: 'COMPRA' | 'VENDA' | 'NENHUM';
+  state: 'CONFIRMADO' | 'NAO_CONFIRMADO';
+  scenario:
+    | 'CONTINUIDADE_ALTA'
+    | 'REVERSAO_PARA_PUT'
+    | 'CONTINUIDADE_BAIXA'
+    | 'REVERSAO_PARA_CALL'
+    | 'INDECISAO'
+    | 'NENHUM';
+  firstCandle: DoublePositionCandleSummary | null;
+  secondCandle: DoublePositionCandleSummary | null;
+  secondCandleClosedInFirstWick: 'PAVIO_SUPERIOR' | 'PAVIO_INFERIOR' | 'NENHUM';
+  upperWickReading: string;
+  lowerWickReading: string;
+  upperWickExceededFirst: boolean;
+  lowerWickExceededFirst: boolean;
+  brokeDefense: 'COMPRADORA' | 'VENDEDORA' | 'NENHUM';
+  trappedInDefense: 'CORPO' | 'PAVIO' | 'AMBOS' | 'NENHUM';
+  buyerInterest: boolean;
+  sellerInterest: boolean;
+  defenseIdentified: string;
+  relevantLiquidity: string;
+  confluencesFound: string[];
+  contradictions: string[];
+  nextCandleReading: string;
+  decision: TradeDirection | 'AGUARDAR';
+  explanation: string;
+}
+
+export interface LogicaDoPrecoSnapshot {
+  analyzedClosedCandlesCount: number;
+  lastClosedCandleTime: number;
+  formingCandleExcluded: boolean;
+  marketCycle: MarketCycleType;
+  marketCycleLabel: string;
+  candleReading: EbookCandleReading;
+  commandCandleEbook: EbookCommandCandleInfo;
+  finalRateCandle: EbookFinalRateCandleInfo;
+  novaAltaBaixa: EbookNovaAltaBaixaInfo;
+  peranteLote: EbookPeranteLoteInfo;
+  activeLots: EbookLotSegment[];
+  microlots: EbookLotSegment[];
+  buyerDefenses: EbookDefenseLevel[];
+  sellerDefenses: EbookDefenseLevel[];
+  newPosition: EbookNewPositionInfo;
+  doublePosition: EbookMultiPositionInfo;
+  doublePositionDetail: DoublePositionDetailSnapshot;
+  triplePosition: EbookMultiPositionInfo;
+  pressures: EbookPressureInfo;
+  strengthCandle: EbookStrengthCandleInfo;
+  deinstallTransfer: EbookDeinstallTransferInfo;
+  pendingWickLiquidity: PendingWickLiquidityItem[];
+  firstRecord: FirstRecordSnapshot;
+  confluencesBull: string[];
+  confluencesBear: string[];
+  conflicts: string[];
+  decisionStage: EbookDecisionStage;
+  decision: TradeDirection | 'AGUARDAR';
+  confidenceScore: number;
+  expirationCompatible: boolean;
+  timingNote: string;
+  explanation: string;
+}
+
+export interface KnowledgeConceptEntry {
+  id: string;
+  name: string;
+  definition: string;
+  identificationRules: string[];
+  requiredConditions: string[];
+  invalidationConditions: string[];
+  bullishInterpretation: string;
+  bearishInterpretation: string;
+  indecisionCases: string;
+  relatedConcepts: string[];
+}
+
+export interface PatternPerformanceStat {
+  asset: string;
+  timeframeSeconds: number;
+  patternTag: string;
+  totalSignals: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  winRatePercent: number | null;
+}
+
+export interface TradeSignalAnalysis {
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  timestamp: number;
+  dataFresh: boolean;
+  entryPrice: number;
+  direction: TradeDirection | 'AGUARDAR';
+  confidenceScore: number; // 0-100 calculated confluence score
+  confirmedIndicators: string[];
+  rejectionReasons: string[];
+  breakdown: ConfidenceBreakdownItem[];
+  indicators: IndicatorSnapshot;
+  priceAction: PriceActionSnapshot;
+  commandCandle: CommandCandleAnalysis;
+  logicaDoPreco: LogicaDoPrecoSnapshot;
+}
+
+export interface TradeRecord {
+  id: string;
+  brokerOrderId: string | null;
+  asset: string;
+  direction: TradeDirection;
+  amount: number;
+  durationMinutes: number;
+  accountMode: AccountMode;
+  entryPrice: number;
+  closePrice: number | null;
+  status: TradeStatus;
+  profit: number;
+  payoutPercent: number | null;
+  confidenceScore: number;
+  confirmedIndicators: string[];
+  rejectionReason: string | null;
+  openedAt: number; // ms
+  closedAt: number | null; // ms
+}
+
+export interface AnalysisHistoryItem {
+  id: string;
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  direction: TradeDirection | 'AGUARDAR';
+  confidenceScore: number;
+  marketState: string;
+  commandModel: CommandCandleModel;
+  candleStrength: CommandCandleStrength;
+  payoutPercent: number | null;
+  patternsIdentified?: string[];
+  lotsDefensesSummary?: string;
+  confluencesSummary?: string;
+  explanationSummary: string;
+  tradeId: string | null;
+  outcome: 'PENDING' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'NOT_EXECUTED';
+  createdAt: number;
+}
+
+export interface BotConfig {
+  selectedAssets: string[];
+  activeChartAsset: string;
+  timeframeSeconds: number; // 60, 120, 300
+  durationMinutes: number; // 1, 2, 5, 15
+  stakeAmount: number;
+  maxConcurrentTrades: number;
+  dailyLossLimit: number;
+  dailyProfitTarget: number;
+  maxDailyTrades: number;
+  maxConsecutiveLosses: number;
+  minConfidence: number; // 60-95
+  cooldownSeconds?: number; // Pause between trades on same asset / cycle (seconds)
+  maxExposureAmount?: number; // Total simultaneous open stake cap
+  commandCandleThresholds: CommandCandleThresholds;
+}
+
+export interface RiskStats {
+  dailyProfitLoss: number;
+  totalTradesToday: number;
+  winsToday: number;
+  lossesToday: number;
+  drawsToday: number;
+  winRatePercent: number;
+  consecutiveLosses: number;
+  openTradesCount: number;
+  dailyLossRemaining: number;
+  dailyProfitRemaining: number;
+}
+
+export interface EventLogItem {
+  id: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  category: 'auth' | 'broker' | 'analysis' | 'trade' | 'risk';
+  message: string;
+  createdAt: number;
+}
+
+export interface SessionSnapshot {
+  authenticated: boolean;
+  broker: BrokerId;
+  userEmail: string;
+  userName: string;
+  connectionStatus: ConnectionStatus;
+  connectionError: string | null;
+  accountMode: AccountMode;
+  balances: BrokerBalance[];
+  activeBalance: BrokerBalance | null;
+  realAccountConfirmed: boolean;
+  demoValidated: boolean;
+  botStatus: BotStatus;
+  botStopReason: string | null;
+  currentlyAnalyzingAsset: string | null;
+  config: BotConfig;
+  riskStats: RiskStats;
+  availableAssets: AssetMarketInfo[];
+  latestAnalysis: Record<string, TradeSignalAnalysis>;
+  chartCandles: Record<string, Candle[]>;
+  trades: TradeRecord[];
+  analysisHistory: AnalysisHistoryItem[];
+  events: EventLogItem[];
+  patternStats?: PatternPerformanceStat[];
+  serverTimestamp: number;
+}
