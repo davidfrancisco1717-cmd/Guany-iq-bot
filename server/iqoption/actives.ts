@@ -6,6 +6,55 @@ export interface ActiveDefinition {
   category: AssetMarketInfo['category'];
 }
 
+export function normalizeIQSymbol(rawName: string): string {
+  const trimmed = String(rawName || '').trim();
+  if (!trimmed) return '';
+  const withoutPrefix = trimmed.includes('.') ? trimmed.split('.').pop() || trimmed : trimmed;
+  let upper = withoutPrefix
+    .toUpperCase()
+    .replace(/[()]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/\//g, '');
+  if (upper.endsWith('-OP')) {
+    upper = upper.slice(0, -3);
+  }
+  if (upper.endsWith('_OTC')) {
+    upper = `${upper.slice(0, -4)}-OTC`;
+  } else if (upper.endsWith('OTC') && !upper.endsWith('-OTC') && upper.length > 3) {
+    upper = `${upper.slice(0, -3)}-OTC`;
+  }
+  return upper;
+}
+
+export function inferIQCategory(symbol: string): AssetMarketInfo['category'] {
+  const upper = symbol.toUpperCase();
+  if (upper.includes('OTC')) return 'OTC';
+  if (
+    upper.includes('BTC') ||
+    upper.includes('ETH') ||
+    upper.includes('LTC') ||
+    upper.includes('XRP') ||
+    upper.includes('SOL') ||
+    upper.includes('ADA') ||
+    upper.includes('DOGE') ||
+    upper.includes('BNB')
+  ) {
+    return 'CRYPTO';
+  }
+  if (
+    upper.includes('XAU') ||
+    upper.includes('XAG') ||
+    upper.includes('OIL') ||
+    upper.includes('UKOIL') ||
+    upper.includes('USOIL') ||
+    upper.includes('GOLD') ||
+    upper.includes('SILVER')
+  ) {
+    return 'COMMODITIES';
+  }
+  return 'FOREX';
+}
+
 // Active IDs directly verified from iqoptionapi/constants.py (v6.8.9.1)
 export const IQ_ACTIVES: ActiveDefinition[] = [
   { id: 1, name: 'EURUSD', category: 'FOREX' },

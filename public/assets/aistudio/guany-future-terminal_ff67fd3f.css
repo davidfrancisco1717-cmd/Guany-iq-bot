@@ -1,0 +1,117 @@
+/* GUANY IQ BOT — FUTURE TERMINAL UI
+   Colar no FINAL de src/index.css.
+   Camada exclusivamente visual: não altera motores, dados ou execução.
+*/
+:root {
+  --bg-canvas: #050807;
+  --bg-panel: #0a100e;
+  --bg-surface: #101a16;
+  --accent-primary: #00f5a0;
+  --accent-secondary: #00bd78;
+  --text-primary: #eaf7f0;
+  --text-secondary: #82958b;
+  --border-subtle: rgba(85, 125, 105, .22);
+}
+
+html, body, #root { min-height: 100%; background: #050807; }
+
+body {
+  background-image:
+    radial-gradient(ellipse at 72% -18%, rgba(0,245,160,.10), transparent 42%),
+    radial-gradient(ellipse at 0% 55%, rgba(0,130,90,.055), transparent 35%),
+    linear-gradient(rgba(255,255,255,.012) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.012) 1px, transparent 1px);
+  background-size: auto, auto, 42px 42px, 42px 42px;
+}
+
+button, input, select, textarea {
+  transition: border-color .18s ease, background .18s ease, box-shadow .18s ease, transform .18s ease;
+}
+button:hover:not(:disabled) { filter: brightness(1.08); }
+button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid #00f5a0;
+  outline-offset: 2px;
+}
+
+header.sticky {
+  background: rgba(5,10,8,.88) !important;
+  border-color: rgba(0,245,160,.15) !important;
+  backdrop-filter: blur(22px);
+  box-shadow: 0 8px 35px rgba(0,0,0,.22);
+}
+
+main { animation: guany-enter .35s ease both; }
+
+main > div.flex.flex-wrap.items-center.justify-between.gap-2.border-b {
+  display: none !important; /* remove título/saldo repetido no topo do conteúdo */
+}
+
+.dashboard-workspace { gap: 1rem !important; }
+
+.execution-bar, .chart-panel, .decision-panel {
+  background: linear-gradient(145deg, rgba(13,23,18,.97), rgba(7,13,11,.99)) !important;
+  border: 1px solid rgba(105,155,125,.20) !important;
+  border-radius: 15px !important;
+  box-shadow: 0 14px 42px rgba(0,0,0,.22), inset 0 1px rgba(255,255,255,.025);
+}
+.execution-bar { padding: 14px 18px !important; }
+.chart-panel { min-height: 480px; }
+.decision-panel { position: relative; overflow: hidden; }
+.decision-panel:before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(0,245,160,.65), transparent);
+}
+
+/* O saldo, lucro, contadores e taxa de acerto continuam disponíveis nas abas próprias.
+   Retira apenas o bloco de seis cartões do painel principal. */
+.dashboard-kpis { display: none !important; }
+
+.dashboard-workspace .grid.grid-cols-1.xl\:grid-cols-12 { gap: 16px !important; }
+.decision-panel h2 { letter-spacing: -.02em; font-size: 1.05rem; }
+.decision-panel .rounded-lg { border-radius: 10px; }
+.decision-panel ul { line-height: 1.65; }
+.chart-panel > div:first-child { background: rgba(4,10,7,.55); }
+
+select, input, textarea {
+  background-color: #0b1510 !important;
+  border-color: rgba(112,155,130,.24) !important;
+  border-radius: 9px !important;
+}
+.execution-bar button {
+  border-radius: 9px !important;
+  letter-spacing: .01em;
+}
+.execution-bar button:first-child { box-shadow: 0 0 22px rgba(0,245,160,.16); }
+
+@keyframes guany-enter {
+  from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 1023px) {
+  .chart-panel { min-height: 390px; }
+  .decision-panel { padding: 16px !important; }
+  .execution-bar { gap: 12px !important; }
+  main { padding-top: 14px !important; }
+}
+@media (max-width: 640px) {
+  .chart-panel { min-height: 340px; }
+  .execution-bar { padding: 12px !important; }
+  .execution-bar > div:last-child {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+  .execution-bar button {
+    min-width: 0;
+    padding-inline: 8px !important;
+    font-size: 11px !important;
+  }
+  .decision-panel { gap: 14px !important; }
+  .decision-panel .grid.grid-cols-1 { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  main { animation: none; }
+}

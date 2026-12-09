@@ -3,6 +3,7 @@ import { Bell, Menu, Settings, X } from 'lucide-react';
 import type {
   AccountMode,
   BotStatus,
+  BrokerBalance,
   BrokerId,
   ConnectionStatus,
   EventLogItem,
@@ -16,6 +17,7 @@ interface TopHeaderProps {
   connectionStatus: ConnectionStatus;
   botStatus: BotStatus;
   accountMode: AccountMode;
+  activeBalance: BrokerBalance | null;
   events: EventLogItem[];
   onOpenMobileMenu: () => void;
   onOpenSettings: () => void;
@@ -29,6 +31,7 @@ export function TopHeader({
   connectionStatus,
   botStatus,
   accountMode,
+  activeBalance,
   events,
   onOpenMobileMenu,
   onOpenSettings,
@@ -71,46 +74,46 @@ export function TopHeader({
 
   const botLabel =
     botStatus === 'RUNNING'
-      ? 'Motor ativo'
+      ? 'Robô ativo'
       : botStatus === 'PAUSED'
-      ? 'Motor pausado'
+      ? 'Robô pausado'
       : botStatus === 'EMERGENCY_STOP'
       ? 'Emergência'
-      : 'Motor parado';
+      : 'Robô parado';
 
   const unreadCount = events.filter((e) => e.createdAt > lastSeenAt).length;
 
   return (
-    <header className="sticky top-0 z-30 h-14 lg:h-16 bg-[#101512]/95 backdrop-blur border-b border-[#25332B] px-3 sm:px-6 flex items-center justify-between gap-3">
-      {/* Left: Mobile Drawer Button + Brand / Current View */}
-      <div className="flex items-center gap-2.5 min-w-0">
+    <header className="sticky top-0 z-30 h-14 lg:h-16 bg-[#0a100e]/92 backdrop-blur-md border-b border-[rgba(85,125,105,0.22)] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+      {/* Left: Mobile Drawer Button + Title */}
+      <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
           onClick={onOpenMobileMenu}
           aria-label="Abrir menu de navegação"
-          className="lg:hidden min-w-[44px] min-h-[44px] -ml-1.5 flex items-center justify-center rounded-lg text-[#F2F7F4] hover:bg-[#161E19] transition-colors"
+          className="lg:hidden min-w-[40px] min-h-[40px] -ml-1 flex items-center justify-center rounded-lg text-[#EAF7F0] hover:bg-[#101a16] transition-colors"
         >
           <Menu className="w-5 h-5" />
         </button>
 
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="lg:hidden font-display text-sm font-bold tracking-tight text-[#F2F7F4] whitespace-nowrap">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="lg:hidden font-display text-sm font-bold tracking-tight text-[#EAF7F0] whitespace-nowrap">
             GUANY IQ BOT
           </span>
-          <span className="hidden lg:inline font-display text-sm font-semibold text-[#F2F7F4] truncate">
+          <span className="hidden lg:inline font-display text-sm font-semibold text-[#EAF7F0] truncate">
             {sectionTitle}
           </span>
         </div>
       </div>
 
-      {/* Center telemetry status (desktop & tablet) */}
-      <div className="hidden md:flex items-center gap-5 text-xs">
+      {/* Center: Connection & Bot State (desktop & tablet) */}
+      <div className="hidden md:flex items-center gap-4 text-xs">
         <StatusIndicator
           label={connText}
           tone={connTone}
           live={connectionStatus === 'CONNECTED'}
         />
-        <span className="text-[#25332B]" aria-hidden="true">
+        <span className="text-[rgba(85,125,105,0.35)]" aria-hidden="true">
           |
         </span>
         <StatusIndicator
@@ -120,18 +123,39 @@ export function TopHeader({
         />
       </div>
 
-      {/* Right actions: DEMO/REAL, Notifications, Settings */}
-      <div className="flex items-center gap-2 shrink-0 relative">
+      {/* Right: Single Balance Display, DEMO/REAL, Notifications, Settings */}
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative">
+        <div
+          className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16]/90 flex items-center gap-2 font-mono text-xs tabular-nums"
+          title="Saldo da conta ativa"
+        >
+          <span className="hidden sm:inline text-[10px] uppercase tracking-wider text-[#82958B]">
+            Saldo
+          </span>
+          <span className="font-semibold text-[#EAF7F0] whitespace-nowrap">
+            {activeBalance
+              ? `${activeBalance.amount.toFixed(2)} ${activeBalance.currency}`
+              : '—'}
+          </span>
+        </div>
+
         <button
           type="button"
           onClick={onOpenAccountSwitch}
-          className={`min-h-[36px] px-3 py-1.5 rounded-lg border font-mono text-xs font-semibold transition-colors whitespace-nowrap ${
+          title={
+            accountMode === 'TOURNAMENT'
+              ? activeBalance?.tournamentName || 'Conta de Torneio ativa'
+              : 'Gerir modo de conta'
+          }
+          className={`min-h-[34px] px-2.5 sm:px-3 py-1 rounded-lg border font-mono text-xs font-semibold transition-colors whitespace-nowrap ${
             accountMode === 'REAL'
-              ? 'bg-[#FF4D5A]/15 border-[#FF4D5A]/50 text-[#FF4D5A] hover:bg-[#FF4D5A]/20'
-              : 'bg-[#00D68F]/12 border-[#00D68F]/40 text-[#00D68F] hover:bg-[#00D68F]/20'
+              ? 'bg-[#FF4655]/15 border-[#FF4655]/50 text-[#FF4655] hover:bg-[#FF4655]/25'
+              : accountMode === 'TOURNAMENT'
+                ? 'bg-[#F5C451]/15 border-[#F5C451]/50 text-[#F5C451] hover:bg-[#F5C451]/25'
+                : 'bg-[#00FF88]/10 border-[#00f5a0]/40 text-[#00FF88] hover:bg-[#00FF88]/18'
           }`}
         >
-          {accountMode === 'REAL' ? 'REAL' : 'DEMO'}
+          {accountMode === 'REAL' ? 'REAL' : accountMode === 'TOURNAMENT' ? 'TORNEIO' : 'DEMO'}
         </button>
 
         <button
@@ -142,11 +166,11 @@ export function TopHeader({
           }}
           aria-label="Notificações do terminal"
           aria-expanded={notifOpen}
-          className="relative min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-[#25332B] bg-[#161E19] text-[#F2F7F4] hover:border-[#00D68F]/50 transition-colors"
+          className="relative min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-[#EAF7F0] hover:border-[#00f5a0]/50 transition-colors"
         >
           <Bell className="w-4 h-4" />
           {unreadCount > 0 && (
-            <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#00D68F] text-[#080B0A] font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
+            <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-[#00FF88] text-[#050807] font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">
               {unreadCount > 9 ? '9+' : unreadCount}
             </span>
           )}
@@ -156,29 +180,29 @@ export function TopHeader({
           type="button"
           onClick={onOpenSettings}
           aria-label="Configurações"
-          className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg border border-[#25332B] bg-[#161E19] text-[#F2F7F4] hover:border-[#00D68F]/50 transition-colors"
+          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-[#EAF7F0] hover:border-[#00f5a0]/50 transition-colors"
         >
           <Settings className="w-4 h-4" />
         </button>
 
         {notifOpen && (
-          <div className="absolute right-0 top-12 w-80 max-w-[90vw] bg-[#101512] border border-[#25332B] rounded-lg shadow-2xl z-50 overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#25332B] flex items-center justify-between">
-              <span className="font-display text-xs font-semibold text-[#F2F7F4]">
+          <div className="absolute right-0 top-12 w-80 max-w-[90vw] terminal-panel rounded-lg shadow-2xl z-50 overflow-hidden">
+            <div className="px-4 py-3 border-b border-[rgba(85,125,105,0.22)] flex items-center justify-between">
+              <span className="font-display text-xs font-semibold text-[#EAF7F0]">
                 Notificações Recentes
               </span>
               <button
                 type="button"
                 onClick={() => setNotifOpen(false)}
                 aria-label="Fechar notificações"
-                className="text-[#8C9B92] hover:text-[#F2F7F4] p-1"
+                className="text-[#82958B] hover:text-[#EAF7F0] p-1"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="max-h-72 overflow-y-auto divide-y divide-[#25332B]/70">
+            <div className="max-h-72 overflow-y-auto divide-y divide-[rgba(85,125,105,0.16)]">
               {events.length === 0 ? (
-                <p className="px-4 py-6 text-xs text-center text-[#8C9B92]">
+                <p className="px-4 py-6 text-xs text-center text-[#82958B]">
                   Sem eventos registados nesta sessão.
                 </p>
               ) : (
@@ -188,33 +212,33 @@ export function TopHeader({
                       <span
                         className={`font-mono text-[10px] font-semibold uppercase ${
                           ev.level === 'error'
-                            ? 'text-[#FF4D5A]'
+                            ? 'text-[#FF4655]'
                             : ev.level === 'warn'
                             ? 'text-[#F5C451]'
                             : ev.level === 'success'
-                            ? 'text-[#00D68F]'
-                            : 'text-[#8C9B92]'
+                            ? 'text-[#00FF88]'
+                            : 'text-[#82958B]'
                         }`}
                       >
                         {ev.category}
                       </span>
-                      <span className="font-mono text-[10px] text-[#8C9B92] tabular-nums">
+                      <span className="font-mono text-[10px] text-[#82958B] tabular-nums">
                         {new Date(ev.createdAt).toLocaleTimeString('pt-PT')}
                       </span>
                     </div>
-                    <p className="text-[#F2F7F4] leading-snug">{ev.message}</p>
+                    <p className="text-[#EAF7F0] leading-snug">{ev.message}</p>
                   </div>
                 ))
               )}
             </div>
-            <div className="px-4 py-2.5 border-t border-[#25332B] bg-[#080B0A]/60 text-right">
+            <div className="px-4 py-2.5 border-t border-[rgba(85,125,105,0.22)] bg-[#050807]/70 text-right">
               <button
                 type="button"
                 onClick={() => {
                   setNotifOpen(false);
                   onOpenAllEvents();
                 }}
-                className="text-xs font-medium text-[#00D68F] hover:underline"
+                className="text-xs font-medium text-[#00FF88] hover:underline"
               >
                 Ver histórico completo
               </button>

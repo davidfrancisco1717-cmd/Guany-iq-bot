@@ -176,7 +176,7 @@ export function evaluateLogicaDoPreco(params: {
       }
     }
   } else if (commandCandleEbook.expired) {
-    conflicts.push('Comando anterior expirado (>= 3 rompimentos); requer nova marcação.');
+    // Comando anterior expirado é apenas nota informativa de contexto; não bloqueia outras confluências válidas.
   }
 
   // 2. Vela Final de Taxa
@@ -379,9 +379,7 @@ export function evaluateLogicaDoPreco(params: {
     bearScore += 22;
   } else if (firstRecord.identified && firstRecord.activeRecord) {
     if (firstRecord.activeRecord.state === 'TESTADO' && firstRecord.returnAnalysis.simpleTouchOnly) {
-      conflicts.push(
-        `Primeiro Registo (${firstRecord.activeRecord.direction}) apenas tocado sem confirmação de defesa/recuperação.`,
-      );
+      // Toque simples no Primeiro Registo sem confirmação não gera pontuação nem bloqueia outros sinais independentes.
     } else if (firstRecord.activeRecord.direction === 'COMPRA' && firstRecord.returnAnalysis.defenseDetected) {
       confluencesBull.push(`Defesa compradora no Primeiro Registo (${firstRecord.activeRecord.openPrice.toFixed(5)})`);
       bullScore += 8;
@@ -391,14 +389,14 @@ export function evaluateLogicaDoPreco(params: {
     }
   }
 
-  // Cycle alignment warning (págs. 1–7 do ebook)
+  // Cycle alignment check (apenas bloqueia se houver baixa liquidez / acumulação de dojis sem rejeição)
   if (
-    (marketCycle === 'CONSOLIDADO' || marketCycle === 'ACUMULADO_DOJI') &&
+    marketCycle === 'ACUMULADO_DOJI' &&
     !deinstallTransfer.deinstallationDetected &&
     !deinstallTransfer.transferDetected &&
     peranteLote.classification === 'NENHUM'
   ) {
-    conflicts.push(`${marketCycleLabel}: evitar continuação sem travamento/rejeição confirmada nas extremidades.`);
+    conflicts.push(`${marketCycleLabel}: excesso de dojis e indecisão sem rompimento/defesa confirmada.`);
   }
 
   // Simultaneous directional clash
@@ -435,7 +433,7 @@ export function evaluateLogicaDoPreco(params: {
     conflicts.length === 0 &&
     dominantSide !== null &&
     dominantScore >= minConfidence &&
-    dominantConfluences.length >= 3
+    dominantConfluences.length >= 2
   ) {
     decisionStage = 'ENTRADA';
     decision = dominantSide;

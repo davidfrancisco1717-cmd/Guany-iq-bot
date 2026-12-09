@@ -40,6 +40,8 @@ export function GuanyIntelligenceEngineGrid({
   asset: string;
   analysis?: TradeSignalAnalysis;
 }) {
+  const [filterMode, setFilterMode] = useState<'ACTIVE' | 'ALL'>('ACTIVE');
+
   const logic = analysis?.logicaDoPreco;
   const cmd = analysis?.commandCandle;
   const lastTimeStr = analysis
@@ -48,14 +50,14 @@ export function GuanyIntelligenceEngineGrid({
 
   if (!analysis || !logic) {
     return (
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-5 space-y-4">
+      <section className="terminal-panel rounded-lg p-5 space-y-4">
         <div className="flex items-center gap-2.5">
-          <Cpu className="w-4 h-4 text-[#00D68F]" />
+          <Cpu className="w-4 h-4 text-[#00FF88]" />
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               GUANY INTELLIGENCE ENGINE
             </h2>
-            <p className="text-xs text-[#8C9B92]">
+            <p className="text-xs text-[#82958B]">
               Estado em tempo real dos 16 módulos ligados ao motor de análise ({asset}).
             </p>
           </div>
@@ -260,54 +262,81 @@ export function GuanyIntelligenceEngineGrid({
     },
   ];
 
+  const activeCount = modules.filter((m) => m.active).length;
+  const visibleModules =
+    filterMode === 'ACTIVE' ? modules.filter((m) => m.active) : modules;
+
   return (
-    <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+    <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <Cpu className="w-4 h-4 text-[#00D68F] shrink-0" />
+          <Cpu className="w-4 h-4 text-[#00FF88] shrink-0" />
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               GUANY INTELLIGENCE ENGINE
             </h2>
-            <p className="text-xs text-[#8C9B92]">
-              16 módulos integrados ligados diretamente às velas reais fechadas de {asset}.
+            <p className="text-xs text-[#82958B]">
+              {activeCount} de 16 módulos ativos nas velas fechadas de {asset}.
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px] text-[#8C9B92] tabular-nums">
-            {logic.analyzedClosedCandlesCount} velas fechadas
-          </span>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
+            <button
+              type="button"
+              onClick={() => setFilterMode('ACTIVE')}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
+                filterMode === 'ACTIVE'
+                  ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                  : 'text-[#82958B] hover:text-[#EAF7F0]'
+              }`}
+            >
+              Ativos ({activeCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterMode('ALL')}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
+                filterMode === 'ALL'
+                  ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                  : 'text-[#82958B] hover:text-[#EAF7F0]'
+              }`}
+            >
+              Todos (16)
+            </button>
+          </div>
+
           <DecisionBadge decision={analysis.direction} size="sm" />
         </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-        {modules.map((mod) => (
+        {visibleModules.map((mod) => (
           <article
             key={mod.id}
-            className="bg-[#161E19] border border-[#25332B] rounded-lg p-3.5 flex flex-col justify-between gap-2 text-xs"
+            className="bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg p-3.5 flex flex-col justify-between gap-2 text-xs"
           >
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display font-semibold text-[#F2F7F4] truncate">{mod.name}</h3>
+                <h3 className="font-display font-semibold text-[#EAF7F0] truncate">{mod.name}</h3>
                 <span
                   className={`font-mono text-[10.5px] font-semibold shrink-0 ${
-                    mod.active ? 'text-[#00D68F]' : 'text-[#8C9B92]'
+                    mod.active ? 'text-[#00FF88]' : 'text-[#82958B]'
                   }`}
                 >
                   {mod.status}
                 </span>
               </div>
 
-              <p className="font-mono text-[11px] font-semibold text-[#F2F7F4]">{mod.result}</p>
-              <p className="text-[11px] text-[#8C9B92] leading-relaxed line-clamp-3">
+              <p className="font-mono text-[11px] font-semibold text-[#EAF7F0]">{mod.result}</p>
+              <p className="text-[11px] text-[#82958B] leading-relaxed line-clamp-3">
                 {mod.explanation}
               </p>
             </div>
 
-            <div className="pt-2 border-t border-[#25332B] space-y-0.5 text-[10.5px] font-mono text-[#8C9B92] tabular-nums">
-              <p className="truncate text-[#F2F7F4]/90" title={mod.dataUsed}>
+            <div className="pt-2 border-t border-[rgba(85,125,105,0.2)] space-y-0.5 text-[10.5px] font-mono text-[#82958B] tabular-nums">
+              <p className="truncate text-[#EAF7F0]/90" title={mod.dataUsed}>
                 {mod.dataUsed}
               </p>
               <p>Última leitura: {mod.lastAnalysis}</p>
@@ -337,9 +366,9 @@ export function LogicaDoPrecoBrainSection({
       rightSlot={
         logic ? (
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
-            <span className="text-[#8C9B92]">{logic.marketCycleLabel}</span>
-            <span className="text-[#8C9B92]" aria-hidden="true">·</span>
-            <span className="text-[#F2F7F4]">{STAGE_LABELS[logic.decisionStage]}</span>
+            <span className="text-[#82958B]">{logic.marketCycleLabel}</span>
+            <span className="text-[#82958B]" aria-hidden="true">·</span>
+            <span className="text-[#EAF7F0]">{STAGE_LABELS[logic.decisionStage]}</span>
             <DecisionBadge decision={logic.decision} size="sm" />
           </div>
         ) : undefined
@@ -352,14 +381,14 @@ export function LogicaDoPrecoBrainSection({
         />
       ) : (
         <div className="space-y-4 text-xs">
-          {/* Bloco 1: Padrão de Primeiro Registo */}
-          <div className="p-4 rounded-lg bg-[#161E19] border border-[#25332B] space-y-3">
+          {/* Primeiro Registo */}
+          <div className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+                <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                   Primeiro Registo — {logic.firstRecord.statusLabel}
                 </h3>
-                <p className="text-[11px] text-[#8C9B92] mt-0.5">
+                <p className="text-[11px] text-[#82958B] mt-0.5">
                   Reversão, abertura da posição, região do pavio, afastamento, regresso e defesa.
                 </p>
               </div>
@@ -367,15 +396,15 @@ export function LogicaDoPrecoBrainSection({
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Direção & Estado</span>
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Direção & Estado</span>
                 <span
                   className={`font-mono font-semibold mt-0.5 block ${
                     logic.firstRecord.activeRecord?.direction === 'COMPRA'
-                      ? 'text-[#00D68F]'
+                      ? 'text-[#00FF88]'
                       : logic.firstRecord.activeRecord?.direction === 'VENDA'
-                      ? 'text-[#FF4D5A]'
-                      : 'text-[#8C9B92]'
+                      ? 'text-[#FF4655]'
+                      : 'text-[#82958B]'
                   }`}
                 >
                   {logic.firstRecord.activeRecord
@@ -384,43 +413,43 @@ export function LogicaDoPrecoBrainSection({
                 </span>
               </div>
 
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Preço de Abertura</span>
-                <span className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block tabular-nums">
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Preço de Abertura</span>
+                <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block tabular-nums">
                   {fmtPrice(logic.firstRecord.activeRecord?.openPrice)}
                 </span>
               </div>
 
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Região do Registo</span>
-                <span className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block tabular-nums">
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Região do Registo</span>
+                <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block tabular-nums">
                   {logic.firstRecord.activeRecord
                     ? `${fmtPrice(logic.firstRecord.activeRecord.regionLow)} – ${fmtPrice(logic.firstRecord.activeRecord.regionHigh)}`
                     : '—'}
                 </span>
               </div>
 
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Distância Atual</span>
-                <span className="font-mono font-semibold text-[#00D68F] mt-0.5 block tabular-nums">
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Distância Atual</span>
+                <span className="font-mono font-semibold text-[#00FF88] mt-0.5 block tabular-nums">
                   {logic.firstRecord.activeRecord
                     ? `${logic.firstRecord.returnAnalysis.distanceToRegionPrice.toFixed(5)} (${logic.firstRecord.returnAnalysis.distanceToRegionAtr.toFixed(2)} ATR)`
                     : '—'}
                 </span>
               </div>
 
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Regresso & Defesa</span>
-                <span className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block">
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Regresso & Defesa</span>
+                <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block">
                   {logic.firstRecord.returnAnalysis.returnedToRegion ? 'Regressou' : 'Sem regresso'} ·{' '}
                   {logic.firstRecord.returnAnalysis.defenseDetected ? 'Com defesa' : 'Sem defesa'}
                 </span>
               </div>
 
-              <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                <span className="text-[11px] text-[#8C9B92] block">Pressão Direcional</span>
+              <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                <span className="text-[11px] text-[#82958B] block">Pressão Direcional</span>
                 <span
-                  className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block truncate"
+                  className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block truncate"
                   title={logic.firstRecord.directionalPressure}
                 >
                   {logic.firstRecord.directionalPressure}
@@ -429,14 +458,14 @@ export function LogicaDoPrecoBrainSection({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
-              <div className="p-3 rounded bg-[#101512] border border-[#25332B] space-y-1">
-                <span className="text-[#8C9B92] font-medium block">
+              <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+                <span className="text-[#82958B] font-medium block">
                   Confluências ({logic.firstRecord.confluencesFound.length})
                 </span>
                 {logic.firstRecord.confluencesFound.length === 0 ? (
-                  <p className="text-[#8C9B92]">Nenhuma confluência confirmada para o Primeiro Registo.</p>
+                  <p className="text-[#82958B]">Nenhuma confluência confirmada para o Primeiro Registo.</p>
                 ) : (
-                  <ul className="space-y-0.5 text-[#00D68F]">
+                  <ul className="space-y-0.5 text-[#00FF88]">
                     {logic.firstRecord.confluencesFound.slice(0, 5).map((item, idx) => (
                       <li key={idx}>• {item}</li>
                     ))}
@@ -444,30 +473,30 @@ export function LogicaDoPrecoBrainSection({
                 )}
               </div>
 
-              <div className="p-3 rounded bg-[#101512] border border-[#25332B] space-y-1">
-                <span className="text-[#8C9B92] font-medium block">Acompanhamento & Motivo</span>
-                <p className="text-[#8C9B92]">{logic.firstRecord.returnAnalysis.summary}</p>
-                <p className="text-[#F2F7F4] font-medium pt-1 border-t border-[#25332B]">
+              <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+                <span className="text-[#82958B] font-medium block">Acompanhamento & Motivo</span>
+                <p className="text-[#82958B]">{logic.firstRecord.returnAnalysis.summary}</p>
+                <p className="text-[#EAF7F0] font-medium pt-1 border-t border-[rgba(85,125,105,0.2)]">
                   {logic.firstRecord.decisionReason}
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Bloco 2: Dupla Posição */}
+          {/* Dupla Posição */}
           {logic.doublePositionDetail && (
-            <div className="p-4 rounded-lg bg-[#161E19] border border-[#25332B] space-y-3">
+            <div className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+                  <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                     Dupla Posição — {logic.doublePositionDetail.identified ? 'Padrão Identificado' : 'Sem Padrão Ativo'}
                   </h3>
-                  <p className="text-[11px] text-[#8C9B92] mt-0.5">
+                  <p className="text-[11px] text-[#82958B] mt-0.5">
                     Fechamento da 2ª vela no pavio da 1ª, interesse nos pavios, defesas e leitura para a próxima vela.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[11px] text-[#8C9B92]">
+                  <span className="font-mono text-[11px] text-[#82958B]">
                     {logic.doublePositionDetail.nextCandleReading}
                   </span>
                   <DecisionBadge decision={logic.doublePositionDetail.decision} size="sm" />
@@ -475,42 +504,42 @@ export function LogicaDoPrecoBrainSection({
               </div>
 
               <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">Tipo & Estado</span>
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">Tipo & Estado</span>
                   <span
                     className={`font-mono font-semibold mt-0.5 block ${
                       logic.doublePositionDetail.type === 'COMPRA'
-                        ? 'text-[#00D68F]'
+                        ? 'text-[#00FF88]'
                         : logic.doublePositionDetail.type === 'VENDA'
-                        ? 'text-[#FF4D5A]'
-                        : 'text-[#8C9B92]'
+                        ? 'text-[#FF4655]'
+                        : 'text-[#82958B]'
                     }`}
                   >
                     {logic.doublePositionDetail.type} · {logic.doublePositionDetail.state}
                   </span>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">1ª Vela (OHLC)</span>
-                  <span className="font-mono text-[11px] font-semibold text-[#F2F7F4] mt-0.5 block tabular-nums">
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">1ª Vela (OHLC)</span>
+                  <span className="font-mono text-[11px] font-semibold text-[#EAF7F0] mt-0.5 block tabular-nums">
                     {logic.doublePositionDetail.firstCandle
                       ? `A:${fmtPrice(logic.doublePositionDetail.firstCandle.open)} F:${fmtPrice(logic.doublePositionDetail.firstCandle.close)}`
                       : '—'}
                   </span>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">2ª Vela (OHLC)</span>
-                  <span className="font-mono text-[11px] font-semibold text-[#F2F7F4] mt-0.5 block tabular-nums">
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">2ª Vela (OHLC)</span>
+                  <span className="font-mono text-[11px] font-semibold text-[#EAF7F0] mt-0.5 block tabular-nums">
                     {logic.doublePositionDetail.secondCandle
                       ? `A:${fmtPrice(logic.doublePositionDetail.secondCandle.open)} F:${fmtPrice(logic.doublePositionDetail.secondCandle.close)}`
                       : '—'}
                   </span>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">Fechamento da 2ª</span>
-                  <span className="font-mono font-semibold text-[#00D68F] mt-0.5 block truncate">
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">Fechamento da 2ª</span>
+                  <span className="font-mono font-semibold text-[#00FF88] mt-0.5 block truncate">
                     {logic.doublePositionDetail.secondCandleClosedInFirstWick === 'PAVIO_SUPERIOR'
                       ? 'Pavio Superior'
                       : logic.doublePositionDetail.secondCandleClosedInFirstWick === 'PAVIO_INFERIOR'
@@ -519,42 +548,42 @@ export function LogicaDoPrecoBrainSection({
                   </span>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">Interesse nos Pavios</span>
-                  <span className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block">
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">Interesse nos Pavios</span>
+                  <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block">
                     C:{logic.doublePositionDetail.buyerInterest ? 'Sim' : 'Não'} · V:
                     {logic.doublePositionDetail.sellerInterest ? 'Sim' : 'Não'}
                   </span>
                 </div>
 
-                <div className="p-2.5 rounded bg-[#101512] border border-[#25332B]">
-                  <span className="text-[11px] text-[#8C9B92] block">Defesa / Travamento</span>
-                  <span className="font-mono font-semibold text-[#F2F7F4] mt-0.5 block truncate">
+                <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+                  <span className="text-[11px] text-[#82958B] block">Defesa / Travamento</span>
+                  <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block truncate">
                     Rompeu: {logic.doublePositionDetail.brokeDefense} · Trava: {logic.doublePositionDetail.trappedInDefense}
                   </span>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
-                <div className="p-3 rounded bg-[#101512] border border-[#25332B] space-y-1">
-                  <span className="text-[#8C9B92] font-medium block">Pavios & Defesas</span>
-                  <p className="text-[#F2F7F4]">
-                    <span className="text-[#8C9B92]">Superior: </span>
+                <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+                  <span className="text-[#82958B] font-medium block">Pavios & Defesas</span>
+                  <p className="text-[#EAF7F0]">
+                    <span className="text-[#82958B]">Superior: </span>
                     {logic.doublePositionDetail.upperWickReading}
                   </p>
-                  <p className="text-[#F2F7F4]">
-                    <span className="text-[#8C9B92]">Inferior: </span>
+                  <p className="text-[#EAF7F0]">
+                    <span className="text-[#82958B]">Inferior: </span>
                     {logic.doublePositionDetail.lowerWickReading}
                   </p>
-                  <p className="text-[#8C9B92] pt-1 border-t border-[#25332B]">
+                  <p className="text-[#82958B] pt-1 border-t border-[rgba(85,125,105,0.2)]">
                     {logic.doublePositionDetail.defenseIdentified} · {logic.doublePositionDetail.relevantLiquidity}
                   </p>
                 </div>
 
-                <div className="p-3 rounded bg-[#101512] border border-[#25332B] space-y-1">
-                  <span className="text-[#8C9B92] font-medium block">Confluências & Decisão</span>
+                <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+                  <span className="text-[#82958B] font-medium block">Confluências & Decisão</span>
                   {logic.doublePositionDetail.confluencesFound.length > 0 && (
-                    <ul className="space-y-0.5 text-[#00D68F]">
+                    <ul className="space-y-0.5 text-[#00FF88]">
                       {logic.doublePositionDetail.confluencesFound.slice(0, 4).map((c, idx) => (
                         <li key={idx}>• {c}</li>
                       ))}
@@ -567,52 +596,13 @@ export function LogicaDoPrecoBrainSection({
                       ))}
                     </ul>
                   )}
-                  <p className="text-[#F2F7F4] font-medium pt-1 border-t border-[#25332B]">
+                  <p className="text-[#EAF7F0] font-medium pt-1 border-t border-[rgba(85,125,105,0.2)]">
                     {logic.doublePositionDetail.explanation}
                   </p>
                 </div>
               </div>
             </div>
           )}
-
-          {/* Bloco 3: Confluências & Conflitos Gerais */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            <div className="p-3.5 rounded-lg bg-[#161E19] border border-[#25332B] space-y-1.5">
-              <span className="text-[11px] font-medium text-[#8C9B92] block">
-                Confluências Acumuladas (CALL {logic.confluencesBull.length} · PUT {logic.confluencesBear.length})
-              </span>
-              {logic.confluencesBull.length === 0 && logic.confluencesBear.length === 0 ? (
-                <p className="text-[#8C9B92]">Nenhuma confluência suficiente acumulada no momento.</p>
-              ) : (
-                <div className="space-y-1 text-[11px]">
-                  {logic.confluencesBull.slice(0, 4).map((c, idx) => (
-                    <p key={`b-${idx}`} className="text-[#00D68F]">• [CALL] {c}</p>
-                  ))}
-                  {logic.confluencesBear.slice(0, 4).map((c, idx) => (
-                    <p key={`s-${idx}`} className="text-[#FF4D5A]">• [PUT] {c}</p>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="p-3.5 rounded-lg bg-[#161E19] border border-[#25332B] space-y-1.5">
-              <span className="text-[11px] font-medium text-[#8C9B92] block">
-                Contradições & Síntese da Lógica do Preço
-              </span>
-              {logic.conflicts.length > 0 ? (
-                <ul className="space-y-1 text-[11px] text-[#F5C451]">
-                  {logic.conflicts.slice(0, 4).map((conf, idx) => (
-                    <li key={idx}>• {conf}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="text-[11px] text-[#00D68F]">Sem bloqueios ou contradições ativas.</p>
-              )}
-              <p className="text-xs text-[#F2F7F4] font-medium pt-1.5 border-t border-[#25332B] leading-relaxed">
-                {logic.explanation}
-              </p>
-            </div>
-          </div>
         </div>
       )}
     </CollapsiblePanel>
@@ -642,7 +632,7 @@ export function CommandCandleSection({
             <button
               type="button"
               onClick={onOpenThresholds}
-              className="text-xs font-medium text-[#00D68F] hover:underline whitespace-nowrap"
+              className="text-xs font-medium text-[#00FF88] hover:underline whitespace-nowrap"
             >
               Limiares
             </button>
@@ -659,53 +649,53 @@ export function CommandCandleSection({
       ) : (
         <div className="space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="p-3 rounded-lg bg-[#161E19] border border-[#25332B]">
-              <span className="text-[11px] text-[#8C9B92] block">Estado da Vela</span>
-              <span className="text-[#F2F7F4] font-medium mt-1 block">
+            <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)]">
+              <span className="text-[11px] text-[#82958B] block">Estado da Vela</span>
+              <span className="text-[#EAF7F0] font-medium mt-1 block">
                 {commandCandle.currentCandleState}
               </span>
             </div>
 
-            <div className="p-3 rounded-lg bg-[#161E19] border border-[#25332B]">
-              <span className="text-[11px] text-[#8C9B92] block">Direção & Força</span>
-              <span className="font-mono text-[#F2F7F4] font-semibold mt-1 block">
+            <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)]">
+              <span className="text-[11px] text-[#82958B] block">Direção & Força</span>
+              <span className="font-mono text-[#EAF7F0] font-semibold mt-1 block">
                 {commandCandle.identifiedDirection} · {commandCandle.metrics.strengthLabel}
               </span>
-              <span className="font-mono text-[11px] text-[#8C9B92] mt-0.5 block tabular-nums">
+              <span className="font-mono text-[11px] text-[#82958B] mt-0.5 block tabular-nums">
                 Expansão: {commandCandle.metrics.bodyVsLookbackRatio.toFixed(2)}x média
               </span>
             </div>
 
-            <div className="p-3 rounded-lg bg-[#161E19] border border-[#25332B]">
-              <span className="text-[11px] text-[#8C9B92] block">Corpo & Pavios</span>
-              <span className="font-mono text-[#F2F7F4] font-semibold mt-1 block tabular-nums">
+            <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)]">
+              <span className="text-[11px] text-[#82958B] block">Corpo & Pavios</span>
+              <span className="font-mono text-[#EAF7F0] font-semibold mt-1 block tabular-nums">
                 Corpo {commandCandle.metrics.bodyPercent.toFixed(1)}% · Fecho {commandCandle.metrics.closePositionPercent.toFixed(1)}%
               </span>
-              <span className="font-mono text-[11px] text-[#8C9B92] mt-0.5 block tabular-nums">
+              <span className="font-mono text-[11px] text-[#82958B] mt-0.5 block tabular-nums">
                 Sup. {commandCandle.metrics.upperWickPercent.toFixed(1)}% · Inf. {commandCandle.metrics.lowerWickPercent.toFixed(1)}%
               </span>
             </div>
 
-            <div className="p-3 rounded-lg bg-[#161E19] border border-[#25332B]">
-              <span className="text-[11px] text-[#8C9B92] block">Modelo Identificado</span>
-              <span className="text-[#00D68F] font-semibold mt-1 block">
+            <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)]">
+              <span className="text-[11px] text-[#82958B] block">Modelo Identificado</span>
+              <span className="text-[#00FF88] font-semibold mt-1 block">
                 {commandCandle.operationModelLabel}
               </span>
-              <span className="font-mono text-[11px] text-[#8C9B92] mt-0.5 block tabular-nums">
+              <span className="font-mono text-[11px] text-[#82958B] mt-0.5 block tabular-nums">
                 M{timeframeSeconds / 60} · Exp. {durationMinutes}m
               </span>
             </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            <div className="p-3.5 rounded-lg bg-[#161E19] border border-[#25332B] space-y-1.5">
-              <span className="font-medium text-[#00D68F] block">
+            <div className="p-3.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-1.5">
+              <span className="font-medium text-[#00FF88] block">
                 Confirmações Presentes ({commandCandle.presentConfirmations.length})
               </span>
               {commandCandle.presentConfirmations.length === 0 ? (
-                <p className="text-[#8C9B92]">Nenhuma confirmação ativa nesta vela.</p>
+                <p className="text-[#82958B]">Nenhuma confirmação ativa nesta vela.</p>
               ) : (
-                <ul className="space-y-1 text-[#F2F7F4]">
+                <ul className="space-y-1 text-[#EAF7F0]">
                   {commandCandle.presentConfirmations.map((c, idx) => (
                     <li key={idx}>• {c}</li>
                   ))}
@@ -713,14 +703,14 @@ export function CommandCandleSection({
               )}
             </div>
 
-            <div className="p-3.5 rounded-lg bg-[#161E19] border border-[#25332B] space-y-1.5">
+            <div className="p-3.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-1.5">
               <span className="font-medium text-[#F5C451] block">
                 Confirmações em Falta ({commandCandle.missingConfirmations.length})
               </span>
               {commandCandle.missingConfirmations.length === 0 ? (
-                <p className="text-[#00D68F]">Todos os critérios do modelo estão satisfeitos.</p>
+                <p className="text-[#00FF88]">Todos os critérios do modelo estão satisfeitos.</p>
               ) : (
-                <ul className="space-y-1 text-[#8C9B92]">
+                <ul className="space-y-1 text-[#82958B]">
                   {commandCandle.missingConfirmations.map((m, idx) => (
                     <li key={idx}>• {m}</li>
                   ))}
@@ -729,12 +719,12 @@ export function CommandCandleSection({
             </div>
           </div>
 
-          <div className="p-3.5 rounded-lg bg-[#161E19] border border-[#25332B] space-y-1">
-            <p className="text-[#8C9B92]">
-              <span className="text-[#F2F7F4] font-medium">Contexto: </span>
+          <div className="p-3.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-1">
+            <p className="text-[#82958B]">
+              <span className="text-[#EAF7F0] font-medium">Contexto: </span>
               {commandCandle.marketContextSummary} · {commandCandle.timeframeAssessment}
             </p>
-            <p className="text-[#F2F7F4] font-medium pt-1 border-t border-[#25332B]">
+            <p className="text-[#EAF7F0] font-medium pt-1 border-t border-[rgba(85,125,105,0.2)]">
               Decisão ({commandCandle.decision}): {commandCandle.explanation}
             </p>
           </div>
@@ -747,19 +737,19 @@ export function CommandCandleSection({
 export function PatternPerformanceSection({ stats }: { stats?: PatternPerformanceStat[] }) {
   const rows = stats || [];
   return (
-    <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
+    <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
       <div>
-        <h3 className="font-display text-base font-semibold text-[#F2F7F4]">
+        <h3 className="font-display text-base font-semibold text-[#EAF7F0]">
           Desempenho Empírico Registado por Padrão, Ativo e Período
         </h3>
-        <p className="text-xs text-[#8C9B92] mt-0.5">
+        <p className="text-xs text-[#82958B] mt-0.5">
           Estatísticas calculadas exclusivamente a partir das operações liquidadas e guardadas na base de dados local. O bot não altera regras sozinho sem validação explícita.
         </p>
       </div>
 
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">
-          <thead className="border-b border-[#25332B] text-[#8C9B92]">
+          <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
             <tr>
               <th className="py-2.5 pr-3 font-medium">Ativo</th>
               <th className="py-2.5 px-3 font-medium">Período</th>
@@ -770,10 +760,10 @@ export function PatternPerformanceSection({ stats }: { stats?: PatternPerformanc
               <th className="py-2.5 pl-3 font-medium text-right">Acerto Real</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#25332B]/70">
+          <tbody className="divide-y divide-[rgba(85,125,105,0.16)]">
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-6 text-center text-[#8C9B92]">
+                <td colSpan={7} className="py-6 text-center text-[#82958B]">
                   Ainda não existem operações liquidadas associadas a padrões nesta conta.
                 </td>
               </tr>
@@ -781,25 +771,25 @@ export function PatternPerformanceSection({ stats }: { stats?: PatternPerformanc
               rows.slice(0, 25).map((row, idx) => (
                 <tr
                   key={`${row.asset}-${row.timeframeSeconds}-${row.patternTag}-${idx}`}
-                  className="hover:bg-[#161E19]/70 transition-colors"
+                  className="hover:bg-[#101a16]/70 transition-colors"
                 >
-                  <td className="py-2.5 pr-3 font-mono font-semibold text-[#F2F7F4]">
+                  <td className="py-2.5 pr-3 font-mono font-semibold text-[#EAF7F0]">
                     {row.asset}
                   </td>
-                  <td className="py-2.5 px-3 font-mono text-[#8C9B92]">
+                  <td className="py-2.5 px-3 font-mono text-[#82958B]">
                     M{Math.round(row.timeframeSeconds / 60)}
                   </td>
-                  <td className="py-2.5 px-3 font-mono text-[#00D68F]">{row.patternTag}</td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#F2F7F4]">
+                  <td className="py-2.5 px-3 font-mono text-[#00FF88]">{row.patternTag}</td>
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#EAF7F0]">
                     {row.totalSignals}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#F2F7F4]">
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#EAF7F0]">
                     {row.executedTrades}
                   </td>
-                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#F2F7F4]">
+                  <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#EAF7F0]">
                     {row.wins}V / {row.losses}D
                   </td>
-                  <td className="py-2.5 pl-3 font-mono tabular-nums text-right font-semibold text-[#F2F7F4]">
+                  <td className="py-2.5 pl-3 font-mono tabular-nums text-right font-semibold text-[#EAF7F0]">
                     {row.winRatePercent !== null ? `${row.winRatePercent.toFixed(1)}%` : '—'}
                   </td>
                 </tr>
@@ -836,20 +826,20 @@ export function KnowledgeBaseSection({
   const activeOpenId = selectedConceptId ?? openId;
 
   return (
-    <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+    <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <BookOpen className="w-4 h-4 text-[#00D68F] shrink-0" />
+          <BookOpen className="w-4 h-4 text-[#00FF88] shrink-0" />
           <div>
-            <h3 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h3 className="font-display text-base font-semibold text-[#EAF7F0]">
               BASE DE CONHECIMENTO — A Lógica do Preço
             </h3>
-            <p className="text-xs text-[#8C9B92]">
+            <p className="text-xs text-[#82958B]">
               Regras de identificação, validação, anulação e interpretação utilizadas pelo motor de análise.
             </p>
           </div>
         </div>
-        <span className="font-mono text-xs text-[#8C9B92] tabular-nums">
+        <span className="font-mono text-xs text-[#82958B] tabular-nums">
           {filtered.length} módulos
         </span>
       </div>
@@ -866,43 +856,43 @@ export function KnowledgeBaseSection({
             return (
               <div
                 key={concept.id}
-                className="rounded-lg bg-[#161E19] border border-[#25332B] overflow-hidden"
+                className="rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] overflow-hidden"
               >
                 <button
                   type="button"
                   onClick={() => setOpenId(isOpen ? null : concept.id)}
                   aria-expanded={isOpen}
-                  className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#101512]/50 transition-colors"
+                  className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#0a100e]/60 transition-colors"
                 >
                   <div className="min-w-0">
-                    <span className="font-display text-xs sm:text-sm font-semibold text-[#F2F7F4] block">
+                    <span className="font-display text-xs sm:text-sm font-semibold text-[#EAF7F0] block">
                       {concept.name}
                     </span>
-                    <span className="text-[11px] text-[#8C9B92] line-clamp-1">
+                    <span className="text-[11px] text-[#82958B] line-clamp-1">
                       {concept.definition}
                     </span>
                   </div>
                   {isOpen ? (
-                    <ChevronUp className="w-4 h-4 text-[#8C9B92] shrink-0" />
+                    <ChevronUp className="w-4 h-4 text-[#82958B] shrink-0" />
                   ) : (
-                    <ChevronDown className="w-4 h-4 text-[#8C9B92] shrink-0" />
+                    <ChevronDown className="w-4 h-4 text-[#82958B] shrink-0" />
                   )}
                 </button>
 
                 {isOpen && (
-                  <div className="px-4 pb-4 pt-3 border-t border-[#25332B] bg-[#101512] grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  <div className="px-4 pb-4 pt-3 border-t border-[rgba(85,125,105,0.2)] bg-[#0a100e] grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                     <div className="space-y-2">
                       <div>
-                        <p className="font-semibold text-[#00D68F] mb-1">Condições de Identificação</p>
-                        <ul className="space-y-1 text-[#F2F7F4]/90">
+                        <p className="font-semibold text-[#00FF88] mb-1">Condições de Identificação</p>
+                        <ul className="space-y-1 text-[#EAF7F0]/90">
                           {concept.identificationRules.map((r, i) => (
                             <li key={i}>• {r}</li>
                           ))}
                         </ul>
                       </div>
                       <div>
-                        <p className="font-semibold text-[#00A86B] mb-1">Regras Obrigatórias do Motor</p>
-                        <ul className="space-y-1 text-[#F2F7F4]/90">
+                        <p className="font-semibold text-[#00bd78] mb-1">Regras Obrigatórias do Motor</p>
+                        <ul className="space-y-1 text-[#EAF7F0]/90">
                           {concept.requiredConditions.map((r, i) => (
                             <li key={i}>• {r}</li>
                           ))}
@@ -913,22 +903,22 @@ export function KnowledgeBaseSection({
                     <div className="space-y-2">
                       <div>
                         <p className="font-semibold text-[#F5C451] mb-1">Anulação & Indecisão</p>
-                        <ul className="space-y-1 text-[#8C9B92]">
+                        <ul className="space-y-1 text-[#82958B]">
                           {concept.invalidationConditions.map((r, i) => (
                             <li key={i}>• {r}</li>
                           ))}
                         </ul>
                       </div>
-                      <div className="pt-2 border-t border-[#25332B] space-y-1">
-                        <p className="text-[#F2F7F4]">
-                          <span className="text-[#00D68F] font-semibold">Exemplo CALL: </span>
+                      <div className="pt-2 border-t border-[rgba(85,125,105,0.2)] space-y-1">
+                        <p className="text-[#EAF7F0]">
+                          <span className="text-[#00FF88] font-semibold">Exemplo CALL: </span>
                           {concept.bullishInterpretation}
                         </p>
-                        <p className="text-[#F2F7F4]">
-                          <span className="text-[#FF4D5A] font-semibold">Exemplo PUT: </span>
+                        <p className="text-[#EAF7F0]">
+                          <span className="text-[#FF4655] font-semibold">Exemplo PUT: </span>
                           {concept.bearishInterpretation}
                         </p>
-                        <p className="text-[#8C9B92]">
+                        <p className="text-[#82958B]">
                           <span className="text-[#F5C451] font-medium">Indecisão: </span>
                           {concept.indecisionCases}
                         </p>

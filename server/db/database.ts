@@ -5,10 +5,19 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AccountMode,
   AnalysisHistoryItem,
+  AssetAvailabilityStatus,
+  BlockedOperationRecord,
+  BlockedOperationStage,
   BotConfig,
   BrokerId,
+  ConcreteStrategyId,
   EventLogItem,
+  ExecutionStage,
+  ForexCfdConfig,
+  ForexPositionRecord,
+  OperationalMemoryEntry,
   PatternPerformanceStat,
+  StrategyPerformanceMetric,
   TradeRecord,
 } from '../../shared/types.ts';
 
@@ -124,6 +133,68 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_analysis_user_created ON analysis_history(user_key, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS blocked_operations (
+    id TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    direction TEXT,
+    amount REAL NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    account_mode TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    availability_status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_blocked_ops_user_created ON blocked_operations(user_key, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS forex_positions (
+    id TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    broker_order_id TEXT,
+    broker_position_id TEXT,
+    asset TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    volume REAL NOT NULL,
+    leverage REAL NOT NULL,
+    account_mode TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    current_price REAL,
+    stop_loss REAL NOT NULL,
+    take_profit REAL NOT NULL,
+    close_price REAL,
+    status TEXT NOT NULL,
+    unrealized_pnl REAL,
+    realized_pnl REAL NOT NULL DEFAULT 0,
+    confidence_score REAL NOT NULL,
+    confirmations_json TEXT NOT NULL,
+    rejection_reason TEXT,
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_forex_positions_user_opened ON forex_positions(user_key, opened_at DESC);
+
+  CREATE TABLE IF NOT EXISTS operational_memory (
+    id TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    trade_id TEXT,
+    asset TEXT NOT NULL,
+    timeframe_seconds INTEGER NOT NULL,
+    strategy_id TEXT NOT NULL,
+    market_context TEXT NOT NULL,
+    entry_conditions_json TEXT NOT NULL,
+    confidence_score REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    profit REAL NOT NULL DEFAULT 0,
+    execution_stage TEXT NOT NULL,
+    error_message TEXT,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_op_memory_user_created ON operational_memory(user_key, created_at DESC);
 `);
 
 // Safe incremental column migrations for existing databases
@@ -143,7 +214,30 @@ for (const ddl of [
   }
 }
 
+export const DEFAULT_FOREX_CONFIG: ForexCfdConfig = {
+  selectedForexAssets: ['EURUSD', 'GBPUSD', 'USDJPY', 'EURJPY'],
+  activeForexAsset: 'EURUSD',
+  timeframeSeconds: 300,
+  riskPercentPerTrade: 1.0,
+  volumeMode: 'AUTO',
+  fixedVolumeAmount: 10,
+  leverage: 50,
+  stopLossAtrMultiplier: 1.5,
+  takeProfitRiskReward: 2.0,
+  maxConcurrentPositions: 2,
+  dailyLossLimit: 30,
+  dailyProfitTarget: 60,
+  maxDailyTrades: 15,
+  minConfidence: 72,
+  cooldownSeconds: 180,
+};
+
 export const DEFAULT_BOT_CONFIG: BotConfig = {
+  tradingMode: 'BINARY',
+  assetSelectionMode: 'MANUAL',
+  preferredStrategy: 'AUTO',
+  minPayoutPercent: 75,
+  allowDigitalFallback: true,
   selectedAssets: ['EURUSD', 'GBPUSD', 'EURJPY', 'EURUSD-OTC', 'GBPUSD-OTC'],
   activeChartAsset: 'EURUSD',
   timeframeSeconds: 60,
@@ -166,6 +260,7 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
     minBodyExpansionMultiplier: 1.35,
     maxAnomalyMultiplier: 3.2,
   },
+  forexConfig: { ...DEFAULT_FOREX_CONFIG },
 };
 
 export interface StoredSessionRow {
@@ -261,6 +356,7 @@ export function getBotConfig(userKey: string): BotConfig {
     return {
       ...DEFAULT_BOT_CONFIG,
       commandCandleThresholds: { ...DEFAULT_BOT_CONFIG.commandCandleThresholds },
+      forexConfig: { ...DEFAULT_FOREX_CONFIG },
     };
   }
   try {
@@ -268,15 +364,21 @@ export function getBotConfig(userKey: string): BotConfig {
     return {
       ...DEFAULT_BOT_CONFIG,
       ...parsed,
+      tradingMode: parsed.tradingMode === 'FOREX_CFD' ? 'FOREX_CFD' : 'BINARY',
       commandCandleThresholds: {
         ...DEFAULT_BOT_CONFIG.commandCandleThresholds,
         ...(parsed.commandCandleThresholds ?? {}),
+      },
+      forexConfig: {
+        ...DEFAULT_FOREX_CONFIG,
+        ...(parsed.forexConfig ?? {}),
       },
     };
   } catch {
     return {
       ...DEFAULT_BOT_CONFIG,
       commandCandleThresholds: { ...DEFAULT_BOT_CONFIG.commandCandleThresholds },
+      forexConfig: { ...DEFAULT_FOREX_CONFIG },
     };
   }
 }
@@ -566,5 +668,380 @@ export function getPatternPerformanceStats(userKey: string): PatternPerformanceS
     .sort((a, b) => b.executedTrades - a.executedTrades || b.totalSignals - a.totalSignals)
     .slice(0, 40);
 }
+
+export function insertBlockedOperation(userKey: string, record: BlockedOperationRecord): void {
+  const stmt = db.prepare(`
+    INSERT INTO blocked_operations (
+      id, user_key, asset, direction, amount, duration_minutes,
+      account_mode, stage, availability_status, reason, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    record.id,
+    userKey,
+    record.asset,
+    record.direction,
+    record.amount,
+    record.durationMinutes,
+    record.accountMode,
+    record.stage,
+    record.availabilityStatus,
+    record.reason,
+    record.createdAt,
+  );
+}
+
+export function listBlockedOperations(userKey: string, limit = 80): BlockedOperationRecord[] {
+  const stmt = db.prepare(`
+    SELECT * FROM blocked_operations WHERE user_key = ? ORDER BY created_at DESC LIMIT ?
+  `);
+  const rows = stmt.all(userKey, limit) as Array<{
+    id: string;
+    asset: string;
+    direction: BlockedOperationRecord['direction'];
+    amount: number;
+    duration_minutes: number;
+    account_mode: AccountMode;
+    stage: BlockedOperationStage;
+    availability_status: AssetAvailabilityStatus;
+    reason: string;
+    created_at: number;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    asset: r.asset,
+    direction: r.direction ?? null,
+    amount: r.amount,
+    durationMinutes: r.duration_minutes,
+    accountMode: r.account_mode,
+    stage: r.stage,
+    availabilityStatus: r.availability_status,
+    reason: r.reason,
+    createdAt: r.created_at,
+  }));
+}
+
+export function insertForexPosition(userKey: string, pos: ForexPositionRecord): void {
+  const stmt = db.prepare(`
+    INSERT INTO forex_positions (
+      id, user_key, broker_order_id, broker_position_id, asset, direction, volume, leverage,
+      account_mode, entry_price, current_price, stop_loss, take_profit, close_price,
+      status, unrealized_pnl, realized_pnl, confidence_score, confirmations_json, rejection_reason,
+      opened_at, closed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    pos.id,
+    userKey,
+    pos.brokerOrderId,
+    pos.brokerPositionId,
+    pos.asset,
+    pos.direction,
+    pos.volume,
+    pos.leverage,
+    pos.accountMode,
+    pos.entryPrice,
+    pos.currentPrice,
+    pos.stopLoss,
+    pos.takeProfit,
+    pos.closePrice,
+    pos.status,
+    pos.unrealizedPnl,
+    pos.realizedPnl,
+    pos.confidenceScore,
+    JSON.stringify(pos.confirmations),
+    pos.rejectionReason,
+    pos.openedAt,
+    pos.closedAt,
+  );
+}
+
+export function updateForexPosition(
+  positionId: string,
+  updates: {
+    brokerPositionId?: string | null;
+    currentPrice?: number | null;
+    unrealizedPnl?: number | null;
+    realizedPnl?: number;
+    closePrice?: number | null;
+    status?: ForexPositionRecord['status'];
+    closedAt?: number | null;
+    rejectionReason?: string | null;
+  },
+): void {
+  const stmt = db.prepare(`
+    UPDATE forex_positions
+    SET
+      broker_position_id = COALESCE(?, broker_position_id),
+      current_price = COALESCE(?, current_price),
+      unrealized_pnl = COALESCE(?, unrealized_pnl),
+      realized_pnl = COALESCE(?, realized_pnl),
+      close_price = COALESCE(?, close_price),
+      status = COALESCE(?, status),
+      closed_at = COALESCE(?, closed_at),
+      rejection_reason = COALESCE(?, rejection_reason)
+    WHERE id = ?
+  `);
+  stmt.run(
+    updates.brokerPositionId ?? null,
+    updates.currentPrice ?? null,
+    updates.unrealizedPnl ?? null,
+    updates.realizedPnl ?? null,
+    updates.closePrice ?? null,
+    updates.status ?? null,
+    updates.closedAt ?? null,
+    updates.rejectionReason ?? null,
+    positionId,
+  );
+}
+
+export function listForexPositions(userKey: string, limit = 100): ForexPositionRecord[] {
+  const stmt = db.prepare(`
+    SELECT * FROM forex_positions WHERE user_key = ? ORDER BY opened_at DESC LIMIT ?
+  `);
+  const rows = stmt.all(userKey, limit) as Array<{
+    id: string;
+    broker_order_id: string | null;
+    broker_position_id: string | null;
+    asset: string;
+    direction: ForexPositionRecord['direction'];
+    volume: number;
+    leverage: number;
+    account_mode: AccountMode;
+    entry_price: number;
+    current_price: number | null;
+    stop_loss: number;
+    take_profit: number;
+    close_price: number | null;
+    status: ForexPositionRecord['status'];
+    unrealized_pnl: number | null;
+    realized_pnl: number;
+    confidence_score: number;
+    confirmations_json: string;
+    rejection_reason: string | null;
+    opened_at: number;
+    closed_at: number | null;
+  }>;
+  return rows.map((r) => {
+    let confirmations: string[] = [];
+    try {
+      confirmations = JSON.parse(r.confirmations_json) as string[];
+    } catch {
+      confirmations = [];
+    }
+    return {
+      id: r.id,
+      brokerOrderId: r.broker_order_id,
+      brokerPositionId: r.broker_position_id,
+      asset: r.asset,
+      direction: r.direction,
+      volume: r.volume,
+      leverage: r.leverage,
+      accountMode: r.account_mode,
+      entryPrice: r.entry_price,
+      currentPrice: r.current_price,
+      stopLoss: r.stop_loss,
+      takeProfit: r.take_profit,
+      closePrice: r.close_price,
+      status: r.status,
+      unrealizedPnl: r.unrealized_pnl,
+      realizedPnl: r.realized_pnl,
+      confidenceScore: r.confidence_score,
+      confirmations,
+      rejectionReason: r.rejection_reason,
+      openedAt: r.opened_at,
+      closedAt: r.closed_at,
+    };
+  });
+}
+
+const STRATEGY_LABELS: Record<ConcreteStrategyId, string> = {
+  LOGICA_DO_PRECO: 'A Lógica do Preço',
+  PRIMEIRO_REGISTO: 'Primeiro Registo',
+  DUPLA_POSICAO: 'Dupla Posição',
+  VELA_DE_COMANDO: 'Vela de Comando',
+  SMC_ESTRUTURA_LIQUIDEZ: 'Estrutura & Liquidez SMC',
+  ROMPIMENTO_RETESTE: 'Rompimento & Reteste',
+  TENDENCIA_CONFIRMACAO: 'Tendência & Confirmação',
+  WYCKOFF: 'Leitura Wyckoff',
+};
+
+export function getStrategyDisplayName(strategyId: ConcreteStrategyId): string {
+  return STRATEGY_LABELS[strategyId] ?? strategyId;
+}
+
+export function insertOperationalMemory(
+  userKey: string,
+  entry: OperationalMemoryEntry & { tradeId?: string | null },
+): void {
+  const stmt = db.prepare(`
+    INSERT INTO operational_memory (
+      id, user_key, trade_id, asset, timeframe_seconds, strategy_id,
+      market_context, entry_conditions_json, confidence_score,
+      outcome, profit, execution_stage, error_message, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run(
+    entry.id,
+    userKey,
+    entry.tradeId ?? null,
+    entry.asset,
+    entry.timeframeSeconds,
+    entry.strategyId,
+    entry.marketContext,
+    JSON.stringify(entry.entryConditions ?? []),
+    entry.confidenceScore,
+    entry.outcome,
+    entry.profit,
+    entry.executionStage,
+    entry.errorMessage,
+    entry.createdAt,
+  );
+}
+
+export function updateOperationalMemoryByTradeId(
+  tradeId: string,
+  updates: {
+    outcome: OperationalMemoryEntry['outcome'];
+    profit: number;
+    executionStage: ExecutionStage;
+    errorMessage?: string | null;
+  },
+): void {
+  const stmt = db.prepare(`
+    UPDATE operational_memory
+    SET outcome = ?, profit = ?, execution_stage = ?, error_message = COALESCE(?, error_message)
+    WHERE trade_id = ?
+  `);
+  stmt.run(
+    updates.outcome,
+    updates.profit,
+    updates.executionStage,
+    updates.errorMessage ?? null,
+    tradeId,
+  );
+}
+
+export function listOperationalMemory(userKey: string, limit = 120): OperationalMemoryEntry[] {
+  const stmt = db.prepare(`
+    SELECT * FROM operational_memory WHERE user_key = ? ORDER BY created_at DESC LIMIT ?
+  `);
+  const rows = stmt.all(userKey, limit) as Array<{
+    id: string;
+    asset: string;
+    timeframe_seconds: number;
+    strategy_id: ConcreteStrategyId;
+    market_context: string;
+    entry_conditions_json: string;
+    confidence_score: number;
+    outcome: OperationalMemoryEntry['outcome'];
+    profit: number;
+    execution_stage: ExecutionStage;
+    error_message: string | null;
+    created_at: number;
+  }>;
+  return rows.map((r) => {
+    let conditions: string[] = [];
+    try {
+      conditions = JSON.parse(r.entry_conditions_json) as string[];
+    } catch {
+      conditions = [];
+    }
+    return {
+      id: r.id,
+      asset: r.asset,
+      timeframeSeconds: r.timeframe_seconds,
+      strategyId: r.strategy_id,
+      marketContext: r.market_context,
+      entryConditions: conditions,
+      confidenceScore: r.confidence_score,
+      outcome: r.outcome,
+      profit: r.profit,
+      executionStage: r.execution_stage,
+      errorMessage: r.error_message,
+      createdAt: r.created_at,
+    };
+  });
+}
+
+export function getStrategyPerformanceMetrics(userKey: string): StrategyPerformanceMetric[] {
+  const rows = listOperationalMemory(userKey, 500);
+  const buckets = new Map<
+    ConcreteStrategyId,
+    {
+      strategyId: ConcreteStrategyId;
+      totalEntries: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      rejected: number;
+      netProfit: number;
+      grossProfit: number;
+      grossLoss: number;
+      confidenceSum: number;
+    }
+  >();
+
+  for (const r of rows) {
+    let b = buckets.get(r.strategyId);
+    if (!b) {
+      b = {
+        strategyId: r.strategyId,
+        totalEntries: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        rejected: 0,
+        netProfit: 0,
+        grossProfit: 0,
+        grossLoss: 0,
+        confidenceSum: 0,
+      };
+      buckets.set(r.strategyId, b);
+    }
+    b.totalEntries += 1;
+    b.confidenceSum += r.confidenceScore;
+    if (r.outcome === 'WIN') {
+      b.wins += 1;
+      b.grossProfit += Math.max(0, r.profit);
+      b.netProfit += r.profit;
+    } else if (r.outcome === 'LOSS') {
+      b.losses += 1;
+      b.grossLoss += Math.abs(Math.min(0, r.profit));
+      b.netProfit += r.profit;
+    } else if (r.outcome === 'EQUAL') {
+      b.draws += 1;
+    } else if (r.outcome === 'REJECTED') {
+      b.rejected += 1;
+    }
+  }
+
+  return Array.from(buckets.values())
+    .map((b) => {
+      const decided = b.wins + b.losses;
+      return {
+        strategyId: b.strategyId,
+        strategyName: getStrategyDisplayName(b.strategyId),
+        totalEntries: b.totalEntries,
+        wins: b.wins,
+        losses: b.losses,
+        draws: b.draws,
+        rejected: b.rejected,
+        winRatePercent: decided > 0 ? Number(((b.wins / decided) * 100).toFixed(1)) : null,
+        netProfit: Number(b.netProfit.toFixed(2)),
+        avgConfidence: b.totalEntries > 0 ? Number((b.confidenceSum / b.totalEntries).toFixed(1)) : 0,
+        profitFactor:
+          b.grossLoss > 0
+            ? Number((b.grossProfit / b.grossLoss).toFixed(2))
+            : b.grossProfit > 0
+              ? 99
+              : null,
+      };
+    })
+    .sort((a, b) => (b.winRatePercent ?? -1) - (a.winRatePercent ?? -1) || b.wins - a.wins);
+}
+
+
+
 
 

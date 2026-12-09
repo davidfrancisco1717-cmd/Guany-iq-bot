@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { AccountMode, BotConfig, BrokerId } from './shared/types.ts';
+import type { AccountMode, BotConfig, BrokerId, StrategyId, TradingEngineMode } from './shared/types.ts';
 import {
   decryptSecret,
   deleteSessionByToken,
@@ -19,6 +20,18 @@ import { QuotexClient } from './server/quotex/QuotexClient.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+function readAppVersion(): string {
+  try {
+    const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw) as { version?: string };
+    return pkg.version || '2.0.0';
+  } catch {
+    return '2.0.0';
+  }
+}
+
+const APP_VERSION = readAppVersion();
 
 const botManager = new BotManager();
 
@@ -141,7 +154,12 @@ async function bootstrapServer() {
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'GUANY IQ BOT', timestamp: Date.now() });
+    res.json({
+      ok: true,
+      service: 'GUANY IQ BOT',
+      version: APP_VERSION,
+      timestamp: Date.now(),
+    });
   });
 
   // Option A: Broker email/password OR direct legitimate SSID token (IQ Option / Quotex)
@@ -272,14 +290,30 @@ async function bootstrapServer() {
 
   app.post('/api/account/switch', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const body = (req.body || {}) as { mode?: unknown; confirmPhrase?: unknown };
-      const mode = body.mode === 'REAL' ? 'REAL' : body.mode === 'PRACTICE' ? 'PRACTICE' : null;
+      const body = (req.body || {}) as {
+        mode?: unknown;
+        confirmPhrase?: unknown;
+        balanceId?: unknown;
+      };
+      const mode: AccountMode | null =
+        body.mode === 'REAL'
+          ? 'REAL'
+          : body.mode === 'PRACTICE'
+            ? 'PRACTICE'
+            : body.mode === 'TOURNAMENT'
+              ? 'TOURNAMENT'
+              : null;
       if (!mode) {
-        res.status(400).json({ error: 'Tipo de conta inválido. Escolha PRACTICE ou REAL.' });
+        res.status(400).json({ error: 'Tipo de conta inválido. Escolha PRACTICE, REAL ou TOURNAMENT.' });
         return;
       }
       const confirmPhrase = typeof body.confirmPhrase === 'string' ? body.confirmPhrase : undefined;
-      req.runtime!.switchAccount(mode as AccountMode, confirmPhrase);
+      const rawBalanceId = Number(body.balanceId);
+      const balanceId =
+        body.balanceId !== undefined && Number.isFinite(rawBalanceId) && rawBalanceId > 0
+          ? rawBalanceId
+          : undefined;
+      req.runtime!.switchAccount(mode, confirmPhrase, balanceId);
       res.json(req.runtime!.getSnapshot());
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -317,16 +351,49 @@ async function bootstrapServer() {
 
   app.post('/api/bot/control', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const body = (req.body || {}) as { action?: unknown };
+      const body = (req.body || {}) as { action?: unknown; engine?: unknown };
       const action = String(body.action || '');
-      if (action === 'start') req.runtime!.startBot();
-      else if (action === 'pause') req.runtime!.pauseBot();
-      else if (action === 'stop') req.runtime!.stopBot();
-      else if (action === 'emergency_stop') req.runtime!.emergencyStop();
-      else {
-        res.status(400).json({ error: 'Comando de controlo inválido.' });
+      const engine: TradingEngineMode =
+        body.engine === 'FOREX_CFD'
+          ? 'FOREX_CFD'
+          : body.engine === 'BINARY'
+            ? 'BINARY'
+            : (req.runtime!.getSnapshot().config.tradingMode ?? 'BINARY');
+
+      if (action === 'emergency_stop') {
+        req.runtime!.emergencyStop();
+      } else if (engine === 'FOREX_CFD') {
+        if (action === 'start') req.runtime!.startForexBot();
+        else if (action === 'pause') req.runtime!.pauseForexBot();
+        else if (action === 'stop') req.runtime!.stopForexBot();
+        else {
+          res.status(400).json({ error: 'Comando de controlo inválido.' });
+          return;
+        }
+      } else {
+        if (action === 'start') req.runtime!.startBot();
+        else if (action === 'pause') req.runtime!.pauseBot();
+        else if (action === 'stop') req.runtime!.stopBot();
+        else {
+          res.status(400).json({ error: 'Comando de controlo inválido.' });
+          return;
+        }
+      }
+      res.json(req.runtime!.getSnapshot());
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/forex/close', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { positionId?: unknown };
+      const positionId = typeof body.positionId === 'string' ? body.positionId.trim() : '';
+      if (!positionId) {
+        res.status(400).json({ error: 'Identificador da posição Forex CFD em falta.' });
         return;
       }
+      await req.runtime!.closeForexPosition(positionId);
       res.json(req.runtime!.getSnapshot());
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -335,11 +402,24 @@ async function bootstrapServer() {
 
   app.post('/api/market/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const body = (req.body || {}) as { asset?: unknown };
+      const body = (req.body || {}) as { asset?: unknown; engine?: unknown };
+      const engine: TradingEngineMode =
+        body.engine === 'FOREX_CFD'
+          ? 'FOREX_CFD'
+          : body.engine === 'BINARY'
+            ? 'BINARY'
+            : (req.runtime!.getSnapshot().config.tradingMode ?? 'BINARY');
+      const snap = req.runtime!.getSnapshot();
       const asset = typeof body.asset === 'string' && body.asset.trim()
         ? body.asset.trim()
-        : req.runtime!.getSnapshot().config.activeChartAsset;
-      await req.runtime!.primeChartCandles(asset);
+        : engine === 'FOREX_CFD'
+          ? (snap.config.forexConfig?.activeForexAsset || 'EURUSD')
+          : snap.config.activeChartAsset;
+      if (engine === 'FOREX_CFD') {
+        await req.runtime!.primeForexCandles(asset);
+      } else {
+        await req.runtime!.primeChartCandles(asset);
+      }
       res.json(req.runtime!.getSnapshot());
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -352,6 +432,52 @@ async function bootstrapServer() {
 
   app.get('/api/logic/stats', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ stats: getPatternPerformanceStats(req.runtime!.userKey) });
+  });
+
+  app.post('/api/backtest/run', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        asset?: unknown;
+        timeframeSeconds?: unknown;
+        durationMinutes?: unknown;
+        strategyFilter?: unknown;
+      };
+
+      const allowedStrategies = new Set<StrategyId>([
+        'AUTO',
+        'LOGICA_DO_PRECO',
+        'PRIMEIRO_REGISTO',
+        'DUPLA_POSICAO',
+        'VELA_DE_COMANDO',
+        'SMC_ESTRUTURA_LIQUIDEZ',
+        'ROMPIMENTO_RETESTE',
+        'TENDENCIA_CONFIRMACAO',
+        'WYCKOFF',
+      ]);
+
+      const asset = typeof body.asset === 'string' && body.asset.trim() ? body.asset.trim() : undefined;
+      const rawTf = Number(body.timeframeSeconds);
+      const timeframeSeconds =
+        body.timeframeSeconds !== undefined && [60, 120, 300].includes(rawTf) ? rawTf : undefined;
+      const rawDur = Number(body.durationMinutes);
+      const durationMinutes =
+        body.durationMinutes !== undefined && [1, 2, 5, 15].includes(rawDur) ? rawDur : undefined;
+      const strategyFilter =
+        typeof body.strategyFilter === 'string' && allowedStrategies.has(body.strategyFilter as StrategyId)
+          ? (body.strategyFilter as StrategyId)
+          : undefined;
+
+      const report = await req.runtime!.runBacktest({
+        asset,
+        timeframeSeconds,
+        durationMinutes,
+        strategyFilter,
+      });
+
+      res.json({ report, snapshot: req.runtime!.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   if (!IS_PROD) {

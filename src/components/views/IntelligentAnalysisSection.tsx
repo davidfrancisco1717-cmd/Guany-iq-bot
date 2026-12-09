@@ -1,6 +1,6 @@
 import { CheckCircle2, Clock, RefreshCw, XCircle } from 'lucide-react';
 import type { SessionSnapshot } from '../../../shared/types.ts';
-import { DecisionBadge, EmptyState } from '../ui/TerminalPrimitives.tsx';
+import { CollapsiblePanel, DecisionBadge, EmptyState } from '../ui/TerminalPrimitives.tsx';
 
 interface IntelligentAnalysisSectionProps {
   snapshot: SessionSnapshot;
@@ -23,20 +23,20 @@ export function IntelligentAnalysisSection({
 
   if (!analysis || !logic) {
     return (
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-5 space-y-4">
+      <section className="terminal-panel rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               Análise Inteligente em 8 Etapas ({activeAsset})
             </h2>
-            <p className="text-xs text-[#8C9B92]">
+            <p className="text-xs text-[#82958B]">
               Linha temporal completa desde a receção dos dados até à decisão final.
             </p>
           </div>
           <button
             type="button"
             onClick={() => onRefreshAnalysis(activeAsset)}
-            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#00D68F] text-[#080B0A] text-xs font-bold flex items-center gap-1.5"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#00FF88] text-[#050807] text-xs font-bold flex items-center gap-1.5"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Atualizar Leitura</span>
@@ -96,7 +96,7 @@ export function IntelligentAnalysisSection({
         logic.doublePositionDetail.identified
           ? `Dupla Posição (${logic.doublePositionDetail.type})`
           : null,
-        logic.triplePosition.detected ? `Tripla Posição` : null,
+        logic.triplePosition.detected ? 'Tripla Posição' : null,
         logic.finalRateCandle.detected ? `Final de Taxa (${logic.finalRateCandle.side})` : null,
       ]
         .filter(Boolean)
@@ -170,16 +170,18 @@ export function IntelligentAnalysisSection({
     },
   ];
 
+  const approvedCount = analysis.priceAction.decisionChecks.filter((c) => c.passed).length;
+
   return (
     <div className="space-y-5">
       {/* Summary Header */}
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="font-display text-base sm:text-lg font-semibold text-[#F2F7F4]">
+          <h2 className="font-display text-base sm:text-lg font-semibold text-[#EAF7F0]">
             Pipeline de Análise Inteligente — {activeAsset}
           </h2>
-          <p className="text-xs text-[#8C9B92] mt-0.5">
-            Transparência total das 8 etapas executadas antes de emitir CALL, PUT ou AGUARDAR.
+          <p className="text-xs text-[#82958B] mt-0.5">
+            Transparência das 8 etapas executadas antes de emitir CALL, PUT ou AGUARDAR.
           </p>
         </div>
 
@@ -188,47 +190,47 @@ export function IntelligentAnalysisSection({
           <button
             type="button"
             onClick={() => onRefreshAnalysis(activeAsset)}
-            className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#25332B] bg-[#161E19] hover:border-[#00D68F] text-xs font-medium text-[#F2F7F4] flex items-center gap-1.5"
+            className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] hover:border-[#00f5a0] text-xs font-medium text-[#EAF7F0] flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-[#00D68F]" />
+            <RefreshCw className="w-3.5 h-3.5 text-[#00FF88]" />
             <span>Reanalisar</span>
           </button>
         </div>
       </section>
 
       {/* 8-Stage Timeline */}
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
         <div className="space-y-3">
           {stages.map((stage) => (
             <div
               key={stage.step}
-              className="p-4 rounded-lg bg-[#161E19] border border-[#25332B] flex flex-col md:flex-row md:items-start justify-between gap-3"
+              className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] flex flex-col md:flex-row md:items-start justify-between gap-3"
             >
               <div className="flex items-start gap-3 min-w-0">
                 <div className="mt-0.5 shrink-0">
                   {stage.passed ? (
-                    <CheckCircle2 className="w-4 h-4 text-[#00D68F]" />
+                    <CheckCircle2 className="w-4 h-4 text-[#00FF88]" />
                   ) : stage.step === 8 && analysis.direction === 'AGUARDAR' ? (
                     <Clock className="w-4 h-4 text-[#F5C451]" />
                   ) : (
-                    <XCircle className="w-4 h-4 text-[#8C9B92]" />
+                    <XCircle className="w-4 h-4 text-[#82958B]" />
                   )}
                 </div>
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-[#00D68F] tabular-nums">
+                    <span className="font-mono text-xs font-bold text-[#00FF88] tabular-nums">
                       0{stage.step}.
                     </span>
-                    <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+                    <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                       {stage.title}
                     </h3>
                   </div>
-                  <p className="text-xs text-[#F2F7F4]/90 leading-relaxed">{stage.summary}</p>
-                  <p className="text-[11px] text-[#8C9B92] leading-relaxed">{stage.detail}</p>
+                  <p className="text-xs text-[#EAF7F0]/90 leading-relaxed">{stage.summary}</p>
+                  <p className="text-[11px] text-[#82958B] leading-relaxed">{stage.detail}</p>
                 </div>
               </div>
 
-              <span className="font-mono text-[11px] font-semibold text-[#F2F7F4] md:text-right shrink-0">
+              <span className="font-mono text-[11px] font-semibold text-[#EAF7F0] md:text-right shrink-0">
                 {stage.statusText}
               </span>
             </div>
@@ -236,38 +238,33 @@ export function IntelligentAnalysisSection({
         </div>
       </section>
 
-      {/* 10-Step Price Action Checklist */}
+      {/* Collapsible 10-Step Structural Checklist */}
       {analysis.priceAction.decisionChecks.length > 0 && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="font-display text-base font-semibold text-[#F2F7F4]">
-                Verificação Estrutural de Price Action (10 Critérios)
-              </h3>
-              <p className="text-xs text-[#8C9B92]">
-                Estrutura, liquidez e zonas de reação antes de validar qualquer ordem.
-              </p>
-            </div>
-            <span className="font-mono text-xs text-[#00D68F] tabular-nums">
-              {analysis.priceAction.decisionChecks.filter((c) => c.passed).length} / 10 aprovados
+        <CollapsiblePanel
+          title="Verificação Estrutural de Price Action (10 Critérios)"
+          subtitle="Detalhes técnicos de estrutura, liquidez e zonas de reação"
+          defaultOpen={false}
+          rightSlot={
+            <span className="font-mono text-xs text-[#00FF88] tabular-nums">
+              {approvedCount} / 10 aprovados
             </span>
-          </div>
-
+          }
+        >
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {analysis.priceAction.decisionChecks.map((chk) => (
               <div
                 key={chk.step}
-                className="p-3 rounded-lg bg-[#161E19] border border-[#25332B] flex items-start justify-between gap-3 text-xs"
+                className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] flex items-start justify-between gap-3 text-xs"
               >
                 <div>
-                  <p className="font-medium text-[#F2F7F4]">
+                  <p className="font-medium text-[#EAF7F0]">
                     {chk.step}. {chk.question}
                   </p>
-                  <p className="text-[#8C9B92] mt-0.5">{chk.answer}</p>
+                  <p className="text-[#82958B] mt-0.5">{chk.answer}</p>
                 </div>
                 <span
                   className={`font-mono text-[11px] font-semibold shrink-0 ${
-                    chk.passed ? 'text-[#00D68F]' : 'text-[#8C9B92]'
+                    chk.passed ? 'text-[#00FF88]' : 'text-[#82958B]'
                   }`}
                 >
                   {chk.passed ? 'OK' : 'FALHA'}
@@ -275,7 +272,7 @@ export function IntelligentAnalysisSection({
               </div>
             ))}
           </div>
-        </section>
+        </CollapsiblePanel>
       )}
     </div>
   );

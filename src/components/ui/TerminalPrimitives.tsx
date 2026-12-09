@@ -16,9 +16,7 @@ export function PanelCard({
   className?: string;
 }) {
   return (
-    <section
-      className={`bg-[#101512] border border-[#25332B] rounded-lg ${className}`}
-    >
+    <section className={`terminal-panel ${className}`}>
       {children}
     </section>
   );
@@ -37,21 +35,21 @@ export function KpiCard({
 }) {
   const valueColor =
     tone === 'positive'
-      ? 'text-[#00D68F]'
+      ? 'text-[#00FF88]'
       : tone === 'negative'
-      ? 'text-[#FF4D5A]'
+      ? 'text-[#FF4655]'
       : tone === 'warning'
       ? 'text-[#F5C451]'
-      : 'text-[#F2F7F4]';
+      : 'text-[#EAF7F0]';
 
   return (
-    <div className="bg-[#101512] border border-[#25332B] rounded-lg p-3.5 sm:p-4 flex flex-col justify-between min-w-0">
-      <p className="text-xs text-[#8C9B92] truncate">{label}</p>
+    <div className="terminal-panel p-3.5 sm:p-4 flex flex-col justify-between min-w-0">
+      <p className="text-xs text-[#82958B] truncate">{label}</p>
       <p className={`font-mono text-lg sm:text-xl font-bold mt-1.5 tabular-nums truncate ${valueColor}`}>
         {value}
       </p>
       {detail && (
-        <p className="font-mono text-[11px] text-[#8C9B92] mt-1 tabular-nums truncate" title={detail}>
+        <p className="font-mono text-[11px] text-[#82958B] mt-1 tabular-nums truncate" title={detail}>
           {detail}
         </p>
       )}
@@ -68,9 +66,9 @@ export function DecisionBadge({
 }) {
   const styles =
     decision === 'CALL'
-      ? 'bg-[#00D68F]/12 text-[#00D68F] border-[#00D68F]/40'
+      ? 'bg-[#00FF88]/12 text-[#00FF88] border-[#00FF88]/40'
       : decision === 'PUT'
-      ? 'bg-[#FF4D5A]/12 text-[#FF4D5A] border-[#FF4D5A]/40'
+      ? 'bg-[#FF4655]/12 text-[#FF4655] border-[#FF4655]/40'
       : 'bg-[#F5C451]/12 text-[#F5C451] border-[#F5C451]/40';
 
   const sizeClass =
@@ -103,27 +101,27 @@ export function StatusIndicator({
 }) {
   const textColor =
     tone === 'green'
-      ? 'text-[#00D68F]'
+      ? 'text-[#00FF88]'
       : tone === 'red'
-      ? 'text-[#FF4D5A]'
+      ? 'text-[#FF4655]'
       : tone === 'yellow'
       ? 'text-[#F5C451]'
-      : 'text-[#8C9B92]';
+      : 'text-[#82958B]';
 
   const dotColor =
     tone === 'green'
-      ? 'bg-[#00D68F]'
+      ? 'bg-[#00FF88]'
       : tone === 'red'
-      ? 'bg-[#FF4D5A]'
+      ? 'bg-[#FF4655]'
       : tone === 'yellow'
       ? 'bg-[#F5C451]'
-      : 'bg-[#8C9B92]';
+      : 'bg-[#82958B]';
 
   return (
     <span className={`inline-flex items-center gap-2 text-xs font-medium whitespace-nowrap ${textColor}`}>
       <span
         className={`w-2 h-2 rounded-full shrink-0 ${dotColor} ${
-          live ? 'shadow-[0_0_8px_rgba(0,214,143,0.75)]' : ''
+          live ? 'shadow-[0_0_8px_rgba(0,255,136,0.75)]' : ''
         }`}
         aria-hidden="true"
       />
@@ -142,9 +140,9 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="bg-[#161E19]/60 border border-[#25332B] rounded-lg px-5 py-8 text-center space-y-2.5">
-      <p className="font-display text-sm font-semibold text-[#F2F7F4]">{title}</p>
-      <p className="text-xs text-[#8C9B92] max-w-md mx-auto leading-relaxed">{description}</p>
+    <div className="bg-[#0B1510]/70 border border-[rgba(105,155,125,0.2)] rounded-xl px-5 py-7 text-center space-y-2">
+      <p className="font-display text-sm font-semibold text-[#EAF7F0]">{title}</p>
+      <p className="text-xs text-[#82958B] max-w-md mx-auto leading-relaxed">{description}</p>
       {action && <div className="pt-2">{action}</div>}
     </div>
   );
@@ -166,25 +164,25 @@ export function CollapsiblePanel({
   const [open, setOpen] = useState(defaultOpen);
 
   return (
-    <section className="bg-[#101512] border border-[#25332B] rounded-lg overflow-hidden">
-      <div className="px-4 py-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-b border-[#25332B]/80">
+    <section className="terminal-panel overflow-hidden">
+      <div className="px-4 py-3 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-b border-[rgba(85,125,105,0.2)]">
         <button
           type="button"
           onClick={() => setOpen((prev) => !prev)}
           aria-expanded={open}
-          className="flex items-center gap-3 text-left min-w-0 flex-1 min-h-[40px]"
+          className="flex items-center gap-2.5 text-left min-w-0 flex-1 min-h-[38px]"
         >
           {open ? (
-            <ChevronUp className="w-4 h-4 text-[#8C9B92] shrink-0" />
+            <ChevronUp className="w-4 h-4 text-[#00F5A0] shrink-0" />
           ) : (
-            <ChevronDown className="w-4 h-4 text-[#8C9B92] shrink-0" />
+            <ChevronDown className="w-4 h-4 text-[#82958B] shrink-0" />
           )}
           <div className="min-w-0">
-            <h3 className="font-display text-sm sm:text-base font-semibold text-[#F2F7F4] truncate">
+            <h3 className="font-display text-sm font-semibold text-[#EAF7F0] truncate">
               {title}
             </h3>
             {subtitle && (
-              <p className="text-xs text-[#8C9B92] truncate mt-0.5">{subtitle}</p>
+              <p className="text-xs text-[#82958B] truncate mt-0.5">{subtitle}</p>
             )}
           </div>
         </button>

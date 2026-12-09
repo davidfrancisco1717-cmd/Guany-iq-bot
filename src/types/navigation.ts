@@ -8,6 +8,7 @@ export type TerminalSectionId =
   | 'historico'
   | 'aprendizagem'
   | 'risco'
+  | 'diagnostico'
   | 'configuracoes';
 
 export interface TerminalVisualPrefs {
@@ -126,6 +127,12 @@ export const TERMINAL_NAV_ITEMS: Array<{
     label: 'Gestão de risco',
     shortLabel: 'Risco',
     description: 'Limites diários, exposição, pausas e controlo da execução automática',
+  },
+  {
+    id: 'diagnostico',
+    label: 'Diagnóstico do Robô',
+    shortLabel: 'Diagnóstico',
+    description: 'Telemetria em tempo real, mercados abertos, ciclo de execução, memória e backtest',
   },
   {
     id: 'configuracoes',

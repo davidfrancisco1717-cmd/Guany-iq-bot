@@ -1,14 +1,23 @@
 import { useMemo, useState } from 'react';
-import { ArrowDownRight, ArrowUpRight } from 'lucide-react';
-import type { SessionSnapshot, TradeRecord } from '../../../shared/types.ts';
+import { ArrowDownRight, ArrowUpRight, ShieldAlert, X } from 'lucide-react';
+import type {
+  BlockedOperationRecord,
+  ForexPositionRecord,
+  SessionSnapshot,
+  TradeRecord,
+} from '../../../shared/types.ts';
 import { EmptyState, KpiCard } from '../ui/TerminalPrimitives.tsx';
 
 export function OperationsSection({
   snapshot,
   compactTables = false,
+  actionBusy = false,
+  onCloseForexPosition,
 }: {
   snapshot: SessionSnapshot;
   compactTables?: boolean;
+  actionBusy?: boolean;
+  onCloseForexPosition?: (positionId: string) => void;
 }) {
   const [filter, setFilter] = useState<'ALL' | 'OPEN' | 'WIN' | 'LOSS' | 'REJECTED'>('ALL');
   const currency = snapshot.activeBalance?.currency || 'USD';
@@ -21,6 +30,10 @@ export function OperationsSection({
   const completedTrades = useMemo(
     () => snapshot.trades.filter((t) => t.status !== 'OPEN'),
     [snapshot.trades],
+  );
+  const blockedOperations = useMemo(
+    () => snapshot.blockedOperations || [],
+    [snapshot.blockedOperations],
   );
 
   const filteredCompleted = useMemo(() => {
@@ -54,22 +67,22 @@ export function OperationsSection({
           detail="Resultados liquidados reais"
         />
         <KpiCard
-          label="Modo de Conta"
-          value={snapshot.accountMode}
-          tone={snapshot.accountMode === 'REAL' ? 'negative' : 'positive'}
-          detail={snapshot.botStatus === 'RUNNING' ? 'Robô ativo' : 'Robô parado'}
+          label="Bloqueadas (Indisponibilidade)"
+          value={String(blockedOperations.length)}
+          tone={blockedOperations.length > 0 ? 'warning' : 'neutral'}
+          detail="Registo separado · sem impacto no risco"
         />
       </section>
 
       {/* Open Operations */}
       {(filter === 'ALL' || filter === 'OPEN') && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
+        <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+              <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
                 Operações em Andamento ({openTrades.length})
               </h2>
-              <p className="text-xs text-[#8C9B92]">
+              <p className="text-xs text-[#82958B]">
                 Ordens abertas na {brokerLabel} a aguardar expiração e liquidação real.
               </p>
             </div>
@@ -86,20 +99,44 @@ export function OperationsSection({
         </section>
       )}
 
+      {/* Blocked Operations by Unavailability (Separate Record) */}
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0] flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-[#F5C451]" />
+              <span>Operações Bloqueadas por Indisponibilidade ({blockedOperations.length})</span>
+            </h2>
+            <p className="text-xs text-[#82958B]">
+              Registo separado de tentativas bloqueadas antes da compra quando o ativo estava fechado, indisponível ou sem confirmação da {brokerLabel}.
+            </p>
+          </div>
+        </div>
+
+        {blockedOperations.length === 0 ? (
+          <EmptyState
+            title="Nenhum bloqueio por indisponibilidade registado"
+            description="Quando um ativo selecionado estiver fechado, indisponível para a expiração ou em estado desconhecido, o bloqueio será registado aqui com o motivo."
+          />
+        ) : (
+          <BlockedOperationsTable records={blockedOperations} compact={compactTables} />
+        )}
+      </section>
+
       {/* Completed Operations */}
       {filter !== 'OPEN' && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+        <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+              <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
                 Operações Concluídas ({filteredCompleted.length})
               </h2>
-              <p className="text-xs text-[#8C9B92]">
+              <p className="text-xs text-[#82958B]">
                 Exclusivamente resultados reais liquidados pela {brokerLabel}.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#161E19] border border-[#25332B] rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
               {(
                 [
                   ['ALL', 'Todas'],
@@ -115,8 +152,8 @@ export function OperationsSection({
                   onClick={() => setFilter(key)}
                   className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
                     filter === key
-                      ? 'bg-[#00D68F] text-[#080B0A] font-semibold'
-                      : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+                      ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                      : 'text-[#82958B] hover:text-[#EAF7F0]'
                   }`}
                 >
                   {label}
@@ -135,6 +172,118 @@ export function OperationsSection({
           )}
         </section>
       )}
+
+      {/* Forex CFD Positions */}
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+        <div>
+          <h2 className="font-display text-base font-semibold text-[#00FF88]">
+            Posições Forex CFD ({(snapshot.forexPositions ?? []).length})
+          </h2>
+          <p className="text-xs text-[#82958B]">
+            Posições BUY/SELL com Stop Loss, Take Profit, volume calculado e acompanhamento de PnL em tempo real.
+          </p>
+        </div>
+
+        {(snapshot.forexPositions ?? []).length === 0 ? (
+          <EmptyState
+            title="Sem posições Forex CFD registadas"
+            description="Quando o motor Forex CFD abrir uma posição confirmada pela corretora, ela aparecerá aqui."
+          />
+        ) : (
+          <ForexPositionsTable
+            positions={snapshot.forexPositions ?? []}
+            currency={currency}
+            compact={compactTables}
+            actionBusy={actionBusy}
+            onClose={onCloseForexPosition}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function BlockedOperationsTable({
+  records,
+  compact,
+}: {
+  records: BlockedOperationRecord[];
+  compact: boolean;
+}) {
+  const py = compact ? 'py-2' : 'py-2.5';
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-xs">
+        <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
+          <tr>
+            <th className="py-2.5 pr-3 font-medium">Horário</th>
+            <th className="py-2.5 px-3 font-medium">Ativo</th>
+            <th className="py-2.5 px-3 font-medium">Direção</th>
+            <th className="py-2.5 px-3 font-medium">Etapa</th>
+            <th className="py-2.5 px-3 font-medium">Estado</th>
+            <th className="py-2.5 pl-3 font-medium">Motivo do Bloqueio</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[rgba(85,125,105,0.16)]">
+          {records.map((rec) => {
+            const stageLabel =
+              rec.stage === 'PRE_ORDER'
+                ? 'Pré-ordem'
+                : rec.stage === 'BROKER_REJECTED'
+                ? 'Rejeição corretora'
+                : 'Pré-análise';
+            const statusLabel =
+              rec.availabilityStatus === 'UNKNOWN' ? 'DESCONHECIDO' : 'INDISPONÍVEL';
+            const statusColor =
+              rec.availabilityStatus === 'UNKNOWN' ? 'text-[#F5C451]' : 'text-[#FF4655]';
+
+            return (
+              <tr key={rec.id} className="hover:bg-[#101a16]/70 transition-colors">
+                <td className={`${py} pr-3 font-mono tabular-nums text-[#82958B] whitespace-nowrap`}>
+                  {new Date(rec.createdAt).toLocaleString('pt-PT', {
+                    day: '2-digit',
+                    month: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}
+                </td>
+                <td className={`${py} px-3 font-mono font-semibold text-[#EAF7F0] whitespace-nowrap`}>
+                  {rec.asset}
+                  <span className="text-[10px] font-normal text-[#82958B] ml-1.5">
+                    {rec.durationMinutes}m · {rec.accountMode}
+                  </span>
+                </td>
+                <td className={`${py} px-3 font-mono whitespace-nowrap`}>
+                  {rec.direction ? (
+                    <span
+                      className={
+                        rec.direction === 'CALL'
+                          ? 'text-[#00FF88] font-semibold'
+                          : rec.direction === 'PUT'
+                          ? 'text-[#FF4655] font-semibold'
+                          : 'text-[#82958B]'
+                      }
+                    >
+                      {rec.direction}
+                    </span>
+                  ) : (
+                    <span className="text-[#82958B]">—</span>
+                  )}
+                </td>
+                <td className={`${py} px-3 font-mono text-[#EAF7F0] whitespace-nowrap`}>
+                  {stageLabel}
+                </td>
+                <td className={`${py} px-3 font-mono font-semibold whitespace-nowrap ${statusColor}`}>
+                  {statusLabel}
+                </td>
+                <td className={`${py} pl-3 text-[#EAF7F0] min-w-[240px]`}>{rec.reason}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -153,7 +302,7 @@ function TradesTable({
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-left text-xs">
-        <thead className="border-b border-[#25332B] text-[#8C9B92]">
+        <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
           <tr>
             <th className="py-2.5 pr-3 font-medium">Horário</th>
             <th className="py-2.5 px-3 font-medium">Ativo</th>
@@ -164,7 +313,7 @@ function TradesTable({
             <th className="py-2.5 pl-3 font-medium text-right">Lucro / Prejuízo</th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-[#25332B]/70">
+        <tbody className="divide-y divide-[rgba(85,125,105,0.16)]">
           {trades.map((trade) => {
             const statusLabel =
               trade.status === 'WIN'
@@ -179,16 +328,16 @@ function TradesTable({
 
             const statusColor =
               trade.status === 'WIN'
-                ? 'text-[#00D68F]'
+                ? 'text-[#00FF88]'
                 : trade.status === 'LOSS'
-                ? 'text-[#FF4D5A]'
+                ? 'text-[#FF4655]'
                 : trade.status === 'REJECTED'
                 ? 'text-[#F5C451]'
-                : 'text-[#8C9B92]';
+                : 'text-[#82958B]';
 
             return (
-              <tr key={trade.id} className="hover:bg-[#161E19]/70 transition-colors">
-                <td className={`${py} pr-3 font-mono tabular-nums text-[#8C9B92] whitespace-nowrap`}>
+              <tr key={trade.id} className="hover:bg-[#101a16]/70 transition-colors">
+                <td className={`${py} pr-3 font-mono tabular-nums text-[#82958B] whitespace-nowrap`}>
                   {new Date(trade.openedAt).toLocaleString('pt-PT', {
                     day: '2-digit',
                     month: '2-digit',
@@ -197,16 +346,16 @@ function TradesTable({
                     second: '2-digit',
                   })}
                 </td>
-                <td className={`${py} px-3 font-mono font-semibold text-[#F2F7F4] whitespace-nowrap`}>
+                <td className={`${py} px-3 font-mono font-semibold text-[#EAF7F0] whitespace-nowrap`}>
                   {trade.asset}
-                  <span className="text-[10px] font-normal text-[#8C9B92] ml-1.5">
+                  <span className="text-[10px] font-normal text-[#82958B] ml-1.5">
                     {trade.accountMode}
                   </span>
                 </td>
                 <td className={`${py} px-3 font-mono font-semibold whitespace-nowrap`}>
                   <span
                     className={`inline-flex items-center gap-1 ${
-                      trade.direction === 'CALL' ? 'text-[#00D68F]' : 'text-[#FF4D5A]'
+                      trade.direction === 'CALL' ? 'text-[#00FF88]' : 'text-[#FF4655]'
                     }`}
                   >
                     {trade.direction === 'CALL' ? (
@@ -217,17 +366,17 @@ function TradesTable({
                     {trade.direction}
                   </span>
                 </td>
-                <td className={`${py} px-3 font-mono tabular-nums text-right text-[#F2F7F4] whitespace-nowrap`}>
+                <td className={`${py} px-3 font-mono tabular-nums text-right text-[#EAF7F0] whitespace-nowrap`}>
                   {trade.amount.toFixed(2)} {currency}
                 </td>
-                <td className={`${py} px-3 font-mono tabular-nums text-right text-[#8C9B92] whitespace-nowrap`}>
+                <td className={`${py} px-3 font-mono tabular-nums text-right text-[#82958B] whitespace-nowrap`}>
                   {trade.durationMinutes} min
                 </td>
                 <td className={`${py} px-3 whitespace-nowrap`}>
                   <span className={`font-mono font-semibold ${statusColor}`}>{statusLabel}</span>
                   {trade.rejectionReason && (
                     <span
-                      className="block text-[11px] text-[#8C9B92] max-w-[200px] truncate"
+                      className="block text-[11px] text-[#82958B] max-w-[200px] truncate"
                       title={trade.rejectionReason}
                     >
                       {trade.rejectionReason}
@@ -237,14 +386,137 @@ function TradesTable({
                 <td
                   className={`${py} pl-3 font-mono tabular-nums font-semibold text-right whitespace-nowrap ${
                     trade.profit > 0
-                      ? 'text-[#00D68F]'
+                      ? 'text-[#00FF88]'
                       : trade.profit < 0
-                      ? 'text-[#FF4D5A]'
-                      : 'text-[#8C9B92]'
+                      ? 'text-[#FF4655]'
+                      : 'text-[#82958B]'
                   }`}
                 >
                   {trade.profit > 0 ? '+' : ''}
                   {trade.profit.toFixed(2)} {currency}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function ForexPositionsTable({
+  positions,
+  currency,
+  compact,
+  actionBusy,
+  onClose,
+}: {
+  positions: ForexPositionRecord[];
+  currency: string;
+  compact: boolean;
+  actionBusy: boolean;
+  onClose?: (positionId: string) => void;
+}) {
+  const py = compact ? 'py-2' : 'py-3';
+  const fmt = (v: number | null) =>
+    v === null || !Number.isFinite(v) ? '—' : v < 20 ? v.toFixed(5) : v.toFixed(2);
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-xs">
+        <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
+          <tr>
+            <th className="py-2.5 pr-3 font-medium">Horário</th>
+            <th className="py-2.5 px-3 font-medium">Par</th>
+            <th className="py-2.5 px-3 font-medium">Direção</th>
+            <th className="py-2.5 px-3 font-medium">Entrada / Atual</th>
+            <th className="py-2.5 px-3 font-medium">SL / TP</th>
+            <th className="py-2.5 px-3 font-medium text-right">Volume</th>
+            <th className="py-2.5 px-3 font-medium">Estado</th>
+            <th className="py-2.5 px-3 font-medium text-right">PnL</th>
+            <th className="py-2.5 pl-3 font-medium text-right">Ação</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[rgba(85,125,105,0.16)]">
+          {positions.map((pos) => {
+            const pnl = pos.status === 'OPEN' ? (pos.unrealizedPnl ?? 0) : pos.realizedPnl;
+            const isClosed =
+              pos.status === 'CLOSED_TP' ||
+              pos.status === 'CLOSED_SL' ||
+              pos.status === 'CLOSED_MANUAL' ||
+              pos.status === 'CLOSED_AUTO';
+            return (
+              <tr key={pos.id} className="hover:bg-[#101a16]/70 transition-colors">
+                <td className={`${py} pr-3 font-mono tabular-nums text-[#82958B] whitespace-nowrap`}>
+                  {new Date(pos.openedAt).toLocaleString('pt-PT', {
+                    day: '2-digit',
+                    month: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </td>
+                <td className={`${py} px-3 font-mono font-semibold text-[#EAF7F0] whitespace-nowrap`}>
+                  {pos.asset}
+                </td>
+                <td className={`${py} px-3 font-mono font-semibold whitespace-nowrap`}>
+                  <span className={pos.direction === 'BUY' ? 'text-[#00FF88]' : 'text-[#FF4655]'}>
+                    {pos.direction}
+                  </span>
+                </td>
+                <td className={`${py} px-3 font-mono tabular-nums text-[#EAF7F0] whitespace-nowrap`}>
+                  {fmt(pos.entryPrice)} / {fmt(isClosed ? pos.closePrice : pos.currentPrice)}
+                </td>
+                <td className={`${py} px-3 font-mono tabular-nums whitespace-nowrap`}>
+                  <span className="text-[#FF4655]">{fmt(pos.stopLoss)}</span>
+                  {' / '}
+                  <span className="text-[#00FF88]">{fmt(pos.takeProfit)}</span>
+                </td>
+                <td className={`${py} px-3 font-mono tabular-nums text-right text-[#EAF7F0] whitespace-nowrap`}>
+                  {pos.volume.toFixed(2)} {currency} ({pos.leverage}x)
+                </td>
+                <td className={`${py} px-3 whitespace-nowrap`} title={pos.rejectionReason || undefined}>
+                  <span
+                    className={`font-mono font-semibold ${
+                      pos.status === 'OPEN'
+                        ? 'text-[#00FF88]'
+                        : pos.status === 'REJECTED'
+                          ? 'text-[#F5C451]'
+                          : 'text-[#82958B]'
+                    }`}
+                  >
+                    {pos.status === 'OPEN'
+                      ? 'ABERTA'
+                      : pos.status === 'REJECTED'
+                        ? 'REJEITADA'
+                        : pos.status === 'CLOSED_TP'
+                          ? 'FECHADA (TP)'
+                          : pos.status === 'CLOSED_SL'
+                            ? 'FECHADA (SL)'
+                            : 'FECHADA'}
+                  </span>
+                </td>
+                <td
+                  className={`${py} px-3 font-mono tabular-nums font-semibold text-right whitespace-nowrap ${
+                    pnl > 0 ? 'text-[#00FF88]' : pnl < 0 ? 'text-[#FF4655]' : 'text-[#82958B]'
+                  }`}
+                >
+                  {pnl > 0 ? '+' : ''}
+                  {pnl.toFixed(2)} {currency}
+                </td>
+                <td className={`${py} pl-3 text-right whitespace-nowrap`}>
+                  {pos.status === 'OPEN' && onClose ? (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => onClose(pos.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#FF4655]/45 bg-[#FF4655]/12 hover:bg-[#FF4655]/25 text-[#FF8A94] font-mono text-[11px]"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Fechar</span>
+                    </button>
+                  ) : (
+                    <span className="text-[#82958B]">—</span>
+                  )}
                 </td>
               </tr>
             );

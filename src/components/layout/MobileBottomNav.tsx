@@ -32,7 +32,7 @@ export function MobileBottomNav({
   return (
     <nav
       aria-label="Navegação rápida móvel"
-      className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#101512]/95 backdrop-blur border-t border-[#25332B] grid grid-cols-5 h-14"
+      className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0a100e]/95 backdrop-blur-md border-t border-[rgba(85,125,105,0.22)] grid grid-cols-5 h-14"
     >
       {items.map(({ id, label, Icon }) => {
         const isActive = activeSection === id;
@@ -42,7 +42,7 @@ export function MobileBottomNav({
             type="button"
             onClick={() => onSelectSection(id)}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
-              isActive ? 'text-[#00D68F]' : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+              isActive ? 'text-[#00FF88]' : 'text-[#82958B] hover:text-[#EAF7F0]'
             }`}
           >
             <Icon className="w-4 h-4" />
@@ -53,7 +53,7 @@ export function MobileBottomNav({
       <button
         type="button"
         onClick={onOpenFullMenu}
-        className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-[#8C9B92] hover:text-[#F2F7F4] transition-colors"
+        className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-[#82958B] hover:text-[#EAF7F0] transition-colors"
       >
         <Menu className="w-4 h-4" />
         <span>Menu</span>

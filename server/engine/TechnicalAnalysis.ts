@@ -2,16 +2,18 @@ import type {
   Candle,
   CommandCandleAnalysis,
   CommandCandleThresholds,
+  ConcreteStrategyId,
   ConfidenceBreakdownItem,
   IndicatorSnapshot,
   LogicaDoPrecoSnapshot,
   PriceActionSnapshot,
-  TradeDirection,
+  StrategyId,
   TradeSignalAnalysis,
 } from '../../shared/types.ts';
 import { DEFAULT_COMMAND_CANDLE_THRESHOLDS, evaluateCommandCandleModule } from './CommandCandle.ts';
 import { evaluateLogicaDoPreco } from './ConfluenceDecision.ts';
 import { analyzePriceAction } from './PriceAction.ts';
+import { evaluateAllStrategies, evaluateWyckoff } from './StrategyOrchestrator.ts';
 
 function calcEMA(values: number[], period: number): number[] {
   if (values.length === 0) return [];
@@ -382,6 +384,8 @@ export function analyzeMarketCandles(params: {
   minConfidence: number;
   serverTimestampSec?: number;
   commandCandleThresholds?: CommandCandleThresholds;
+  preferredStrategy?: StrategyId;
+  strategyMemoryBonus?: Partial<Record<ConcreteStrategyId, number>>;
 }): TradeSignalAnalysis {
   const {
     asset,
@@ -391,6 +395,8 @@ export function analyzeMarketCandles(params: {
     minConfidence,
     serverTimestampSec,
     commandCandleThresholds = DEFAULT_COMMAND_CANDLE_THRESHOLDS,
+    preferredStrategy = 'AUTO',
+    strategyMemoryBonus,
   } = params;
   const sorted = [...candles].sort((a, b) => a.from - b.from);
   const lastCandle = sorted[sorted.length - 1];
@@ -400,7 +406,15 @@ export function analyzeMarketCandles(params: {
   // Consider candles fresh if latest candle is within 3.5x timeframe (allows slight broker delay)
   const dataFresh = Boolean(lastCandle) && sorted.length >= 40 && lastAgeSec <= timeframeSeconds * 3.5;
 
-  if (sorted.length < 40 || !lastCandle) {
+  // Strip currently forming (unclosed) candle so pattern/command/wyckoff readers never misread a 1-second 0%-body candle as a Doji
+  const lastIsForming =
+    Boolean(lastCandle) &&
+    sorted.length >= 41 &&
+    (lastCandle.to > refNowSec + 1 || refNowSec - lastCandle.from < timeframeSeconds - 2);
+  const closedCandles = lastIsForming ? sorted.slice(0, -1) : sorted;
+  const evalCandle = closedCandles[closedCandles.length - 1];
+
+  if (sorted.length < 40 || !lastCandle || !evalCandle) {
     const fallbackPrice = lastCandle?.close ?? 0;
     return {
       asset,
@@ -438,7 +452,7 @@ export function analyzeMarketCandles(params: {
     };
   }
 
-  const closes = sorted.map((c) => c.close);
+  const closes = closedCandles.map((c) => c.close);
   const ema9Series = calcEMA(closes, 9);
   const ema21Series = calcEMA(closes, 21);
   const ema9 = ema9Series[ema9Series.length - 1];
@@ -447,11 +461,11 @@ export function analyzeMarketCandles(params: {
   const rsi14 = calcRSI(closes, 14);
   const macd = calcMACD(closes);
   const bb = calcBollinger(closes, 20, 2);
-  const atr14 = calcATR(sorted, 14);
+  const atr14 = calcATR(closedCandles, 14);
   const price = lastCandle.close;
 
-  const atrPct = price > 0 ? (atr14 / price) * 100 : 0;
-  const currentRange = lastCandle.max - lastCandle.min;
+  const atrPct = evalCandle.close > 0 ? (atr14 / evalCandle.close) * 100 : 0;
+  const currentRange = evalCandle.max - evalCandle.min;
   let volatilityState: IndicatorSnapshot['volatilityState'] = 'IDEAL';
   if (bb.bandwidthPercent < 0.012 || atrPct < 0.0018) {
     volatilityState = 'BAIXA';
@@ -461,7 +475,7 @@ export function analyzeMarketCandles(params: {
 
   // Primary Brain: Price Action + Liquidity + SMC + 10-step Binary Decision Gate
   const paResult = analyzePriceAction({
-    candles: sorted,
+    candles: closedCandles,
     atr: atr14,
     timeframeSeconds,
     durationMinutes,
@@ -478,7 +492,7 @@ export function analyzeMarketCandles(params: {
 
   // Integrated Brain: VELA DE COMANDO (Models A, B, C)
   const commandCandle = evaluateCommandCandleModule({
-    candles: sorted,
+    candles: closedCandles,
     atr: atr14,
     timeframeSeconds,
     durationMinutes,
@@ -487,85 +501,6 @@ export function analyzeMarketCandles(params: {
     priceAction,
     thresholds: commandCandleThresholds,
   });
-
-  // Reconcile combined binary decision without allowing contradictions or safety bypasses
-  let finalDirection: TradeDirection | 'AGUARDAR' = paResult.direction;
-  let finalConfidence = paResult.confidenceScore;
-  const confirmedIndicators = [...paResult.confirmedReasons];
-  const rejectionReasons = [...paResult.rejectionReasons];
-
-  const directConflict =
-    paResult.direction !== 'AGUARDAR' &&
-    commandCandle.decision !== 'AGUARDAR' &&
-    paResult.direction !== commandCandle.decision;
-
-  const commandBlocksEntry = commandCandle.missingConfirmations.some(
-    (m) =>
-      m.includes('Entrada bloqueada por') ||
-      m.includes('Contradição') ||
-      !commandCandle.expirationCompatible,
-  );
-
-  if (directConflict) {
-    finalDirection = 'AGUARDAR';
-    finalConfidence = Math.min(paResult.confidenceScore, 55);
-    rejectionReasons.unshift(
-      `Conflito entre Price Action (${paResult.direction}) e Vela de Comando (${commandCandle.decision}) — NÃO ENTRAR.`,
-    );
-  } else if (commandCandle.decision !== 'AGUARDAR' && paResult.direction === commandCandle.decision) {
-    finalDirection = commandCandle.decision;
-    finalConfidence = Math.min(
-      100,
-      Math.round(paResult.confidenceScore * 0.55 + commandCandle.confidenceContribution * 0.45 + 8),
-    );
-    confirmedIndicators.unshift(
-      `Vela de Comando (${commandCandle.operationModelLabel}): ${commandCandle.explanation}`,
-    );
-  } else if (commandCandle.decision !== 'AGUARDAR' && paResult.direction === 'AGUARDAR') {
-    const cmdDir = commandCandle.decision;
-    const isReversal = commandCandle.operationModel === 'MODELO_C_REVERSAO';
-    const structuralConflict =
-      !isReversal &&
-      ((cmdDir === 'CALL' && priceAction.marketState === 'TENDÊNCIA DE BAIXA') ||
-        (cmdDir === 'PUT' && priceAction.marketState === 'TENDÊNCIA DE ALTA'));
-    const blockedByFakeout = !isReversal && priceAction.fakeoutDetected;
-
-    if (
-      dataFresh &&
-      volatilityState === 'IDEAL' &&
-      commandCandle.expirationCompatible &&
-      !structuralConflict &&
-      !blockedByFakeout
-    ) {
-      const combined = Math.min(
-        100,
-        Math.round(commandCandle.confidenceContribution * 0.72 + paResult.confidenceScore * 0.28),
-      );
-      if (combined >= minConfidence) {
-        finalDirection = cmdDir;
-        finalConfidence = combined;
-        confirmedIndicators.unshift(
-          `Vela de Comando (${commandCandle.operationModelLabel}): ${commandCandle.presentConfirmations.join(' · ')}`,
-        );
-        rejectionReasons.length = 0;
-        priceAction.explanation.decisionSummary = commandCandle.explanation;
-      } else {
-        finalConfidence = combined;
-        rejectionReasons.unshift(
-          `Vela de Comando (${commandCandle.operationModelLabel}) com confluência ${combined}/100 abaixo do mínimo (${minConfidence}/100).`,
-        );
-      }
-    }
-  } else if (paResult.direction !== 'AGUARDAR' && commandCandle.decision === 'AGUARDAR') {
-    if (commandBlocksEntry || !dataFresh || volatilityState !== 'IDEAL') {
-      finalDirection = 'AGUARDAR';
-      finalConfidence = Math.min(paResult.confidenceScore, 60);
-      rejectionReasons.unshift(
-        commandCandle.missingConfirmations[0] || 'Vela de Comando bloqueou entrada por falta de contexto/barreira.',
-      );
-      priceAction.explanation.decisionSummary = `NÃO ENTRAR: ${rejectionReasons[0]}`;
-    }
-  }
 
   // Integrated Brain: CÉREBRO — A LÓGICA DO PREÇO (Módulos 1–18, candles fechados)
   const logicaDoPreco = evaluateLogicaDoPreco({
@@ -580,45 +515,12 @@ export function analyzeMarketCandles(params: {
     serverTimestampSec,
   });
 
-  // Reconcile Ebook Brain (LogicaDoPreco) with PriceAction & CommandCandle
-  const logicFinalRateBlock =
-    logicaDoPreco.finalRateCandle.detected &&
-    logicaDoPreco.finalRateCandle.candleTime === logicaDoPreco.lastClosedCandleTime;
-  const logicDirectClash =
-    finalDirection !== 'AGUARDAR' &&
-    logicaDoPreco.decision !== 'AGUARDAR' &&
-    logicaDoPreco.decision !== finalDirection;
-
-  if (logicDirectClash) {
-    finalDirection = 'AGUARDAR';
-    finalConfidence = Math.min(finalConfidence, 55);
-    rejectionReasons.unshift(
-      `Conflito entre Cérebro A Lógica do Preço (${logicaDoPreco.decision}) e leitura anterior — AGUARDAR.`,
-    );
-  } else if (finalDirection !== 'AGUARDAR' && logicFinalRateBlock) {
-    finalDirection = 'AGUARDAR';
-    finalConfidence = Math.min(finalConfidence, 60);
-    rejectionReasons.unshift(
-      'Vela Final de Taxa encerrou o último candle fechado — aguardar confirmação da nova posição (Módulo 3).',
-    );
-  } else if (finalDirection === 'AGUARDAR' && logicaDoPreco.decision !== 'AGUARDAR') {
-    finalDirection = logicaDoPreco.decision;
-    finalConfidence = Math.max(finalConfidence, logicaDoPreco.confidenceScore);
-    const confluencesList =
-      logicaDoPreco.decision === 'CALL'
-        ? logicaDoPreco.confluencesBull
-        : logicaDoPreco.confluencesBear;
-    confirmedIndicators.unshift(
-      `Lógica do Preço (${logicaDoPreco.marketCycleLabel}): ${confluencesList.slice(0, 3).join(' · ')}`,
-    );
-    rejectionReasons.length = 0;
-    priceAction.explanation.decisionSummary = logicaDoPreco.explanation;
-  } else if (finalDirection !== 'AGUARDAR' && logicaDoPreco.decision === finalDirection) {
-    finalConfidence = Math.min(100, Math.round(finalConfidence * 0.6 + logicaDoPreco.confidenceScore * 0.4 + 6));
-    confirmedIndicators.unshift(
-      `Confluência Lógica do Preço (${logicaDoPreco.marketCycleLabel}): ${logicaDoPreco.explanation}`,
-    );
-  }
+  // Integrated Brain: LEITURA WYCKOFF (Acumulação, Distribuição, Spring, Upthrust, SOS/SOW)
+  const wyckoff = evaluateWyckoff({
+    candles: closedCandles,
+    priceAction,
+    atr: atr14,
+  });
 
   const supportZone = priceAction.keyZones.find((z) => z.kind === 'DEMAND' || z.kind === 'SUPPORT');
   const resistanceZone = priceAction.keyZones.find((z) => z.kind === 'SUPPLY' || z.kind === 'RESISTANCE');
@@ -642,14 +544,43 @@ export function analyzeMarketCandles(params: {
     bbLower: bb.lower,
     bbBandwidthPercent: bb.bandwidthPercent,
     atr14,
-    supportLevel: supportZone?.midpoint ?? priceAction.nearestSSL ?? lastCandle.min,
-    resistanceLevel: resistanceZone?.midpoint ?? priceAction.nearestBSL ?? lastCandle.max,
+    supportLevel: supportZone?.midpoint ?? priceAction.nearestSSL ?? evalCandle.min,
+    resistanceLevel: resistanceZone?.midpoint ?? priceAction.nearestBSL ?? evalCandle.max,
     trend,
     structure: `${priceAction.marketState} (${priceAction.structureTag})`,
     volatilityState,
   };
 
-  // Map key weighted breakdown for UI summary from the Price Action checks + Command Candle + Lógica do Preço
+  // Unified Strategy Orchestrator: evaluates all 8 independent strategies & selects best valid setup without deadlock
+  const orchestrated = evaluateAllStrategies({
+    candles: closedCandles,
+    priceAction,
+    priceActionDirection: paResult.direction,
+    priceActionScore: paResult.confidenceScore,
+    indicators,
+    commandCandle,
+    logicaDoPreco,
+    wyckoff,
+    dataFresh,
+    minConfidence,
+    timeframeSeconds,
+    durationMinutes,
+    preferredStrategy,
+    strategyMemoryBonus,
+  });
+
+  const finalDirection = orchestrated.finalDirection;
+  const finalConfidence = orchestrated.finalConfidence;
+  const confirmedIndicators = orchestrated.confirmedIndicators;
+  const rejectionReasons = orchestrated.rejectionReasons;
+
+  if (finalDirection !== 'AGUARDAR') {
+    priceAction.explanation.decisionSummary = `[${orchestrated.selected.strategyName}] ${orchestrated.selected.reason}`;
+  } else {
+    priceAction.explanation.decisionSummary = `NÃO ENTRAR (${finalConfidence}/100 · ${orchestrated.selected.strategyName}): ${rejectionReasons[0] || orchestrated.selected.reason}`;
+  }
+
+  // Map key weighted breakdown for UI summary from the Price Action checks + Command Candle + Lógica do Preço + Wyckoff
   const weights = [18, 10, 18, 12, 12, 14, 8, 8, 0, 0];
   const breakdown: ConfidenceBreakdownItem[] = priceAction.decisionChecks.map((chk, idx) => ({
     criterion: `${chk.step}. ${chk.question.replace('?', '')}`,
@@ -681,6 +612,15 @@ export function analyzeMarketCandles(params: {
     passed: logicaDoPreco.doublePositionDetail.decision !== 'AGUARDAR',
     detail: `${logicaDoPreco.doublePositionDetail.identified ? `${logicaDoPreco.doublePositionDetail.type} (${logicaDoPreco.doublePositionDetail.nextCandleReading})` : 'Sem Dupla Posição'} · ${logicaDoPreco.doublePositionDetail.decision}`,
   });
+  breakdown.push({
+    criterion: '15. Estrutura & Evento Wyckoff',
+    weight: 20,
+    passed: wyckoff.event !== 'NENHUM',
+    detail: `${wyckoff.phaseLabel} · ${wyckoff.eventLabel}`,
+  });
+
+  const checksPassedCount = orchestrated.decisionChecks11.filter((c) => c.passed).length;
+  const diagnosticsSummary = `${orchestrated.selected.strategyName} · ${checksPassedCount}/11 critérios · ${finalDirection === 'AGUARDAR' ? (rejectionReasons[0] || 'A aguardar') : `SINAL ${finalDirection} (${finalConfidence}%)`}`;
 
   return {
     asset,
@@ -698,5 +638,11 @@ export function analyzeMarketCandles(params: {
     priceAction,
     commandCandle,
     logicaDoPreco,
+    strategyUsed: orchestrated.selected.strategyId,
+    strategyName: orchestrated.selected.strategyName,
+    strategyCandidates: orchestrated.candidates,
+    wyckoff,
+    decisionChecks11: orchestrated.decisionChecks11,
+    diagnosticsSummary,
   };
 }

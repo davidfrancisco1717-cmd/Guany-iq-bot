@@ -2,10 +2,14 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import type {
   AccountMode,
+  BacktestReport,
   BotConfig,
   CommandCandleThresholds,
+  ForexCfdConfig,
   KnowledgeConceptEntry,
   SessionSnapshot,
+  StrategyId,
+  TradingEngineMode,
 } from '../../shared/types.ts';
 import { apiClient } from '../api/client.ts';
 import {
@@ -19,6 +23,7 @@ import { MobileBottomNav } from './layout/MobileBottomNav.tsx';
 import { SidebarNav } from './layout/SidebarNav.tsx';
 import { TopHeader } from './layout/TopHeader.tsx';
 import { RealAccountModal } from './RealAccountModal.tsx';
+import { DiagnosticsSection } from './views/DiagnosticsSection.tsx';
 import { HistoryStatsSection } from './views/HistoryStatsSection.tsx';
 import { IntelligentAnalysisSection } from './views/IntelligentAnalysisSection.tsx';
 import { KnowledgeLearningSection } from './views/KnowledgeLearningSection.tsx';
@@ -38,6 +43,24 @@ const DEFAULT_THRESHOLDS: CommandCandleThresholds = {
   maxClosePositionPutPercent: 20,
   minBodyExpansionMultiplier: 1.35,
   maxAnomalyMultiplier: 3.2,
+};
+
+const DEFAULT_FOREX_CONFIG_UI: ForexCfdConfig = {
+  activeForexAsset: 'EURUSD',
+  selectedForexAssets: ['EURUSD', 'GBPUSD', 'USDJPY'],
+  timeframeSeconds: 300,
+  volumeMode: 'AUTO',
+  fixedVolumeAmount: 10,
+  riskPercentPerTrade: 1.5,
+  leverage: 50,
+  stopLossAtrMultiplier: 1.8,
+  takeProfitRiskReward: 2.0,
+  maxConcurrentPositions: 2,
+  dailyLossLimit: 50,
+  dailyProfitTarget: 100,
+  maxDailyTrades: 15,
+  minConfidence: 70,
+  cooldownSeconds: 120,
 };
 
 interface DashboardViewProps {
@@ -83,22 +106,40 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
 
   const [draftConfig, setDraftConfig] = useState<BotConfig>({
     ...snapshot.config,
+    tradingMode: snapshot.config.tradingMode ?? 'BINARY',
+    assetSelectionMode: snapshot.config.assetSelectionMode ?? 'MANUAL',
+    preferredStrategy: snapshot.config.preferredStrategy ?? 'AUTO',
+    minPayoutPercent: snapshot.config.minPayoutPercent ?? 75,
+    allowDigitalFallback: snapshot.config.allowDigitalFallback ?? true,
     cooldownSeconds: snapshot.config.cooldownSeconds ?? 60,
     maxExposureAmount: snapshot.config.maxExposureAmount ?? 10,
     commandCandleThresholds: {
       ...DEFAULT_THRESHOLDS,
       ...(snapshot.config.commandCandleThresholds ?? {}),
     },
+    forexConfig: {
+      ...DEFAULT_FOREX_CONFIG_UI,
+      ...(snapshot.config.forexConfig ?? {}),
+    },
   });
 
   useEffect(() => {
     setDraftConfig({
       ...snapshot.config,
+      tradingMode: snapshot.config.tradingMode ?? 'BINARY',
+      assetSelectionMode: snapshot.config.assetSelectionMode ?? 'MANUAL',
+      preferredStrategy: snapshot.config.preferredStrategy ?? 'AUTO',
+      minPayoutPercent: snapshot.config.minPayoutPercent ?? 75,
+      allowDigitalFallback: snapshot.config.allowDigitalFallback ?? true,
       cooldownSeconds: snapshot.config.cooldownSeconds ?? 60,
       maxExposureAmount: snapshot.config.maxExposureAmount ?? 10,
       commandCandleThresholds: {
         ...DEFAULT_THRESHOLDS,
         ...(snapshot.config.commandCandleThresholds ?? {}),
+      },
+      forexConfig: {
+        ...DEFAULT_FOREX_CONFIG_UI,
+        ...(snapshot.config.forexConfig ?? {}),
       },
     });
   }, [snapshot.config]);
@@ -114,11 +155,15 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     });
   };
 
-  const executeBotControl = async (action: 'start' | 'pause' | 'stop' | 'emergency_stop') => {
+  const executeBotControl = async (
+    action: 'start' | 'pause' | 'stop' | 'emergency_stop',
+    engine?: TradingEngineMode,
+  ) => {
     setFeedback(null);
     setActionBusy(true);
     try {
-      const next = await apiClient.controlBot(action);
+      const targetEngine = engine ?? snapshot.config.tradingMode ?? 'BINARY';
+      const next = await apiClient.controlBot(action, targetEngine);
       onSnapshotChange(next);
       if (action === 'emergency_stop') {
         setFeedback({
@@ -133,30 +178,39 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     }
   };
 
-  const handleControl = (action: 'start' | 'pause' | 'stop' | 'emergency_stop') => {
+  const handleControl = (
+    action: 'start' | 'pause' | 'stop' | 'emergency_stop',
+    engine?: TradingEngineMode,
+  ) => {
     if (action === 'emergency_stop') {
       setConfirmAction({
         type: 'emergency_stop',
         title: 'Confirmar Paragem de Emergência',
         message:
-          'Esta ação interrompe imediatamente o robô automático e bloqueia qualquer nova ordem até reativação manual.',
+          'Esta ação interrompe imediatamente os motores automáticos (Binárias e Forex CFD) e bloqueia qualquer nova ordem até reativação manual.',
         confirmLabel: 'Ativar Paragem de Emergência',
         tone: 'danger',
       });
       return;
     }
-    void executeBotControl(action);
+    void executeBotControl(action, engine);
   };
 
-  const executeSwitchMode = async (mode: AccountMode) => {
+  const executeSwitchMode = async (mode: AccountMode, balanceId?: number) => {
     setFeedback(null);
     setActionBusy(true);
     try {
-      const next = await apiClient.switchAccount(mode);
+      const next = await apiClient.switchAccount(mode, undefined, balanceId);
       onSnapshotChange(next);
+      const label =
+        mode === 'REAL'
+          ? 'REAL'
+          : mode === 'TOURNAMENT'
+            ? `TORNEIO (${next.activeBalance?.tournamentName || next.activeBalance?.label || 'Ativo'})`
+            : 'DEMO (PRACTICE)';
       setFeedback({
         type: 'success',
-        text: `Conta alterada para ${mode === 'REAL' ? 'REAL' : 'DEMO (PRACTICE)'}.`,
+        text: `Conta alterada para ${label}.`,
       });
     } catch (err) {
       notifyError(err);
@@ -165,9 +219,12 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     }
   };
 
-  const handleSwitchMode = (mode: AccountMode) => {
+  const handleSwitchMode = (mode: AccountMode, balanceId?: number) => {
     setFeedback(null);
-    if (mode === snapshot.accountMode) return;
+    const sameMode = mode === snapshot.accountMode;
+    const sameBalance =
+      balanceId === undefined || balanceId === snapshot.activeBalance?.id;
+    if (sameMode && sameBalance) return;
     if (mode === 'REAL' && (!snapshot.realAccountConfirmed || !snapshot.demoValidated)) {
       setRealModalOpen(true);
       return;
@@ -183,7 +240,28 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
       });
       return;
     }
-    void executeSwitchMode(mode);
+    void executeSwitchMode(mode, balanceId);
+  };
+
+  const handleRefreshBalances = async () => {
+    setFeedback(null);
+    setActionBusy(true);
+    try {
+      const next = await apiClient.getState();
+      onSnapshotChange(next);
+      const tCount = next.balances.filter((b) => b.mode === 'TOURNAMENT').length;
+      setFeedback({
+        type: 'success',
+        text:
+          tCount > 0
+            ? `Saldos atualizados (${tCount} conta(s) de torneio detetada(s)).`
+            : 'Saldos atualizados a partir da corretora.',
+      });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const handleSaveConfig = async (e?: FormEvent) => {
@@ -240,22 +318,73 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
   };
 
   const handleChartAssetChange = async (assetName: string) => {
-    const nextSelected = draftConfig.selectedAssets.includes(assetName)
-      ? draftConfig.selectedAssets
-      : [...draftConfig.selectedAssets, assetName];
+    const nextSelected = [
+      assetName,
+      ...draftConfig.selectedAssets.filter((a) => a !== assetName),
+    ];
     await handlePatchConfig({
       selectedAssets: nextSelected,
       activeChartAsset: assetName,
     });
   };
 
-  const handleAnalyzeAsset = async (assetName: string) => {
+  const handleAnalyzeAsset = async (assetName: string, engine?: TradingEngineMode) => {
     setFeedback(null);
     try {
-      const next = await apiClient.analyzeAsset(assetName);
+      const next = await apiClient.analyzeAsset(assetName, engine);
       onSnapshotChange(next);
     } catch (err) {
       notifyError(err);
+    }
+  };
+
+  const handleForexAssetChange = async (assetName: string) => {
+    const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
+    const nextSelected = [
+      assetName,
+      ...baseFx.selectedForexAssets.filter((a) => a !== assetName),
+    ];
+    await handlePatchConfig({
+      forexConfig: {
+        ...baseFx,
+        activeForexAsset: assetName,
+        selectedForexAssets: nextSelected,
+      },
+    });
+  };
+
+  const handleToggleForexAsset = async (assetName: string) => {
+    const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
+    const exists = baseFx.selectedForexAssets.includes(assetName);
+    const nextSelected = exists
+      ? baseFx.selectedForexAssets.filter((a) => a !== assetName)
+      : [...baseFx.selectedForexAssets, assetName];
+    if (nextSelected.length === 0) {
+      setFeedback({ type: 'error', text: 'Selecione pelo menos um par Forex CFD.' });
+      return;
+    }
+    await handlePatchConfig({
+      forexConfig: {
+        ...baseFx,
+        selectedForexAssets: nextSelected,
+        activeForexAsset: nextSelected.includes(baseFx.activeForexAsset)
+          ? baseFx.activeForexAsset
+          : nextSelected[0],
+      },
+    });
+  };
+
+  const handleCloseForexPosition = async (positionId: string) => {
+    setFeedback(null);
+    setActionBusy(true);
+    try {
+      const next = await apiClient.closeForexPosition(positionId);
+      onSnapshotChange(next);
+      setFeedback({ type: 'success', text: 'Posição Forex CFD encerrada na corretora.' });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -276,6 +405,18 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
   const handleUpdateVisualPrefs = (next: TerminalVisualPrefs) => {
     setVisualPrefs(next);
     saveVisualPrefs(next);
+  };
+
+  const handleRunBacktest = async (params: {
+    asset?: string;
+    timeframeSeconds?: number;
+    durationMinutes?: number;
+    strategyFilter?: StrategyId;
+  }): Promise<BacktestReport | null> => {
+    setFeedback(null);
+    const res = await apiClient.runBacktest(params);
+    onSnapshotChange(res.snapshot);
+    return res.report;
   };
 
   const handleRequestLogout = () => {
@@ -306,8 +447,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
   };
 
   return (
-    <div className="min-h-screen bg-[#080B0A] text-[#F2F7F4] flex overflow-x-hidden">
-      {/* Persistent Desktop Sidebar + Mobile Drawer */}
+    <div className="min-h-screen bg-[#050807] text-[#EAF7F0] flex overflow-x-hidden">
       <SidebarNav
         activeSection={activeSection}
         onSelectSection={(section) => setActiveSection(section)}
@@ -319,7 +459,6 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         onLogout={handleRequestLogout}
       />
 
-      {/* Main Content Workspace */}
       <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-8">
         <TopHeader
           sectionTitle={activeNavMeta.label}
@@ -327,43 +466,38 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
           connectionStatus={snapshot.connectionStatus}
           botStatus={snapshot.botStatus}
           accountMode={snapshot.accountMode}
+          activeBalance={snapshot.activeBalance}
           events={snapshot.events}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenSettings={() => setActiveSection('configuracoes')}
-          onOpenAccountSwitch={() =>
-            handleSwitchMode(snapshot.accountMode === 'REAL' ? 'PRACTICE' : 'REAL')
-          }
+          onOpenAccountSwitch={() => setActiveSection('configuracoes')}
           onOpenAllEvents={() => setActiveSection('historico')}
         />
 
-        <main className="flex-1 w-full max-w-[1480px] mx-auto px-3 sm:px-6 pt-4 sm:pt-5 space-y-5 min-w-0">
-          {/* Section Context Bar on Mobile + Subtle Description */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#25332B]/70 pb-3">
-            <div className="min-w-0">
-              <h1 className="font-display text-lg sm:text-xl font-semibold text-[#F2F7F4] tracking-tight truncate">
+        <main
+          className={`flex-1 w-full max-w-[1480px] mx-auto px-3 sm:px-6 pt-4 sm:pt-5 space-y-4 min-w-0 ${
+            activeSection === 'painel' ? 'dashboard-workspace' : ''
+          }`}
+        >
+          {/* Compact header only on secondary sections (Painel stays ultra-clean) */}
+          {activeSection !== 'painel' && (
+            <div className="flex items-center justify-between gap-2 border-b border-[rgba(85,125,105,0.22)] pb-3">
+              <h1 className="font-display text-lg sm:text-xl font-semibold text-[#EAF7F0] tracking-tight truncate">
                 {activeNavMeta.label}
               </h1>
-              <p className="text-xs text-[#8C9B92] mt-0.5">{activeNavMeta.description}</p>
-            </div>
-            <div className="flex items-center gap-2 font-mono text-[11px] text-[#8C9B92]">
-              <span>{snapshot.broker === 'QUOTEX' ? 'QUOTEX' : 'IQ OPTION'}</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#F2F7F4]">
-                {snapshot.activeBalance
-                  ? `${snapshot.activeBalance.amount.toFixed(2)} ${snapshot.activeBalance.currency}`
-                  : '—'}
+              <span className="font-mono text-[11px] text-[#82958B] shrink-0">
+                {snapshot.broker === 'QUOTEX' ? 'QUOTEX' : 'IQ OPTION'}
               </span>
             </div>
-          </div>
+          )}
 
-          {/* Feedback Alert */}
           {feedback && (
             <div
               role="status"
               className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-3 ${
                 feedback.type === 'error'
-                  ? 'bg-[#FF4D5A]/12 border-[#FF4D5A]/40 text-[#FF4D5A]'
-                  : 'bg-[#00D68F]/12 border-[#00D68F]/40 text-[#00D68F]'
+                  ? 'bg-[#FF4655]/12 border-[#FF4655]/40 text-[#FF4655]'
+                  : 'bg-[#00FF88]/10 border-[#00f5a0]/40 text-[#00FF88]'
               }`}
             >
               <span className="font-medium">{feedback.text}</span>
@@ -377,16 +511,34 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
             </div>
           )}
 
-          {/* Active Section View */}
           {activeSection === 'painel' && (
             <MainDashboardSection
               snapshot={snapshot}
               actionBusy={actionBusy}
               visualPrefs={visualPrefs}
               onControlBot={handleControl}
+              onChangeTradingMode={(mode) => void handlePatchConfig({ tradingMode: mode })}
               onChangeChartAsset={handleChartAssetChange}
               onChangeTimeframe={(tf) => void handlePatchConfig({ timeframeSeconds: tf })}
               onChangeDuration={(dur) => void handlePatchConfig({ durationMinutes: dur })}
+              onChangeAssetSelectionMode={(mode) =>
+                void handlePatchConfig(
+                  { assetSelectionMode: mode },
+                  mode === 'AUTO'
+                    ? 'Seleção automática de pares ativada.'
+                    : 'Seleção manual de pares ativada.',
+                )
+              }
+              onChangePreferredStrategy={(strategy) =>
+                void handlePatchConfig({ preferredStrategy: strategy })
+              }
+              onChangeForexAsset={(assetName) => void handleForexAssetChange(assetName)}
+              onChangeForexTimeframe={(tf) => {
+                const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
+                void handlePatchConfig({ forexConfig: { ...baseFx, timeframeSeconds: tf } });
+              }}
+              onCloseForexPosition={(posId) => void handleCloseForexPosition(posId)}
+              onSwitchAccount={handleSwitchMode}
               onRefreshAnalysis={handleAnalyzeAsset}
               onNavigate={(section) => setActiveSection(section)}
             />
@@ -396,8 +548,19 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
             <MarketSection
               snapshot={snapshot}
               onToggleAsset={handleToggleAsset}
+              onToggleForexAsset={(assetName) => void handleToggleForexAsset(assetName)}
               onOpenAssetInChart={(assetName) => {
                 void handleChartAssetChange(assetName);
+                setActiveSection('painel');
+              }}
+              onSelectForexPair={(assetName) => {
+                void handlePatchConfig({
+                  tradingMode: 'FOREX_CFD',
+                  forexConfig: {
+                    ...(draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI),
+                    activeForexAsset: assetName,
+                  },
+                });
                 setActiveSection('painel');
               }}
               onAnalyzeAsset={handleAnalyzeAsset}
@@ -423,7 +586,12 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
           )}
 
           {activeSection === 'operacoes' && (
-            <OperationsSection snapshot={snapshot} compactTables={visualPrefs.compactTables} />
+            <OperationsSection
+              snapshot={snapshot}
+              compactTables={visualPrefs.compactTables}
+              actionBusy={actionBusy}
+              onCloseForexPosition={(posId) => void handleCloseForexPosition(posId)}
+            />
           )}
 
           {activeSection === 'historico' && <HistoryStatsSection snapshot={snapshot} />}
@@ -447,6 +615,15 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
             />
           )}
 
+          {activeSection === 'diagnostico' && (
+            <DiagnosticsSection
+              snapshot={snapshot}
+              actionBusy={actionBusy}
+              onRunBacktest={handleRunBacktest}
+              onAnalyzeAsset={(assetName) => void handleAnalyzeAsset(assetName, 'BINARY')}
+            />
+          )}
+
           {activeSection === 'configuracoes' && (
             <SettingsSection
               snapshot={snapshot}
@@ -455,8 +632,9 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
               actionBusy={actionBusy}
               onUpdateVisualPrefs={handleUpdateVisualPrefs}
               onSwitchAccount={handleSwitchMode}
+              onRefreshBalances={() => void handleRefreshBalances()}
               onResetDemoBalance={handleResetDemoBalance}
-              onToggleAsset={handleToggleAsset}
+              onOpenMarketSection={() => setActiveSection('mercado')}
               onUpdateTimeframe={(tf) => void handlePatchConfig({ timeframeSeconds: tf })}
               onUpdateDuration={(dur) => void handlePatchConfig({ durationMinutes: dur })}
               onUpdateMinConfidence={(val) =>
@@ -465,6 +643,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
                   `Confluência mínima atualizada para ${val}/100.`,
                 )
               }
+              onUpdateConfig={(patch, msg) => void handlePatchConfig(patch, msg)}
               onOpenRiskSection={(section) => setActiveSection(section)}
               onLogout={handleRequestLogout}
             />
@@ -472,14 +651,12 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         </main>
       </div>
 
-      {/* Compact Mobile Bottom Navigation */}
       <MobileBottomNav
         activeSection={activeSection}
         onSelectSection={(section) => setActiveSection(section)}
         onOpenFullMenu={() => setMobileMenuOpen(true)}
       />
 
-      {/* Explicit REAL Account Activation Gate */}
       <RealAccountModal
         open={realModalOpen}
         demoValidated={snapshot.demoValidated}
@@ -497,25 +674,24 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         onClose={() => setRealModalOpen(false)}
       />
 
-      {/* Confirmation Dialog for Critical Terminal Actions */}
       {confirmAction && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="confirm-action-title"
-            className="w-full max-w-md bg-[#101512] border border-[#25332B] rounded-lg overflow-hidden shadow-2xl"
+            className="w-full max-w-md terminal-panel rounded-lg overflow-hidden shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-[#25332B] flex items-center justify-between gap-3">
+            <div className="px-5 py-4 border-b border-[rgba(85,125,105,0.22)] flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <AlertTriangle
                   className={`w-4 h-4 ${
-                    confirmAction.tone === 'danger' ? 'text-[#FF4D5A]' : 'text-[#F5C451]'
+                    confirmAction.tone === 'danger' ? 'text-[#FF4655]' : 'text-[#F5C451]'
                   }`}
                 />
                 <h3
                   id="confirm-action-title"
-                  className="font-display text-sm font-semibold text-[#F2F7F4]"
+                  className="font-display text-sm font-semibold text-[#EAF7F0]"
                 >
                   {confirmAction.title}
                 </h3>
@@ -524,18 +700,18 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
                 type="button"
                 onClick={() => setConfirmAction(null)}
                 aria-label="Fechar confirmação"
-                className="text-[#8C9B92] hover:text-[#F2F7F4] p-1"
+                className="text-[#82958B] hover:text-[#EAF7F0] p-1"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 space-y-4">
-              <p className="text-xs text-[#F2F7F4]/90 leading-relaxed">{confirmAction.message}</p>
+              <p className="text-xs text-[#EAF7F0]/90 leading-relaxed">{confirmAction.message}</p>
               <div className="flex items-center justify-end gap-2.5">
                 <button
                   type="button"
                   onClick={() => setConfirmAction(null)}
-                  className="min-h-[40px] px-4 py-2 rounded-lg border border-[#25332B] bg-[#161E19] text-xs font-medium text-[#F2F7F4] hover:border-[#8C9B92]"
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-xs font-medium text-[#EAF7F0] hover:border-[#82958B]"
                 >
                   Cancelar
                 </button>
@@ -544,8 +720,8 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
                   onClick={() => void handleConfirmModalAction()}
                   className={`min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
                     confirmAction.tone === 'danger'
-                      ? 'bg-[#FF4D5A] text-white hover:bg-[#FF4D5A]/90'
-                      : 'bg-[#F5C451] text-[#080B0A] hover:bg-[#F5C451]/90'
+                      ? 'bg-[#FF4655] text-white hover:bg-[#FF4655]/90'
+                      : 'bg-[#F5C451] text-[#050807] hover:bg-[#F5C451]/90'
                   }`}
                 >
                   {confirmAction.confirmLabel}

@@ -1,10 +1,13 @@
 import type {
   AccountMode,
+  BacktestReport,
   BotConfig,
   BrokerId,
   KnowledgeConceptEntry,
   PatternPerformanceStat,
   SessionSnapshot,
+  StrategyId,
+  TradingEngineMode,
 } from '../../shared/types.ts';
 
 export interface LoginResponse {
@@ -18,15 +21,66 @@ export interface LoginResponse {
   errorCode?: string;
 }
 
+export interface HealthStatus {
+  ok: boolean;
+  service: string;
+  version: string;
+  timestamp: number;
+}
+
+const SESSION_STORAGE_KEY = 'guany_iq_session_token';
+
 class ApiClient {
   private token: string | null = null;
 
-  setToken(token: string | null): void {
+  setToken(token: string | null, persist = false): void {
     this.token = token;
+    if (typeof window === 'undefined') return;
+    try {
+      if (token && persist) {
+        window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  }
+
+  restoreStoredToken(): string | null {
+    if (typeof window === 'undefined') return null;
+    try {
+      const saved = window.localStorage.getItem(SESSION_STORAGE_KEY);
+      if (saved && saved.trim()) {
+        this.token = saved.trim();
+        return this.token;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  }
+
+  clearStoredToken(): void {
+    this.token = null;
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
   }
 
   getToken(): string | null {
     return this.token;
+  }
+
+  async checkHealth(): Promise<HealthStatus> {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (!res.ok) {
+      throw new Error(`Servidor indisponível (HTTP ${res.status})`);
+    }
+    return (await res.json()) as HealthStatus;
   }
 
   private async request<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -50,6 +104,7 @@ class ApiClient {
     email: string,
     password: string,
     broker: BrokerId = 'IQ_OPTION',
+    rememberSession = false,
   ): Promise<LoginResponse> {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
@@ -61,12 +116,16 @@ class ApiClient {
       throw new Error(data.error || `Falha na autenticação (HTTP ${res.status})`);
     }
     if (data.token) {
-      this.token = data.token;
+      this.setToken(data.token, rememberSession);
     }
     return data;
   }
 
-  async loginWithSsid(ssid: string, broker: BrokerId = 'IQ_OPTION'): Promise<LoginResponse> {
+  async loginWithSsid(
+    ssid: string,
+    broker: BrokerId = 'IQ_OPTION',
+    rememberSession = false,
+  ): Promise<LoginResponse> {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -77,7 +136,7 @@ class ApiClient {
       throw new Error(data.error || `Falha ao validar SSID (HTTP ${res.status})`);
     }
     if (data.token) {
-      this.token = data.token;
+      this.setToken(data.token, rememberSession);
     }
     return data;
   }
@@ -87,6 +146,7 @@ class ApiClient {
     code: string,
     email?: string,
     broker: BrokerId = 'IQ_OPTION',
+    rememberSession = false,
   ): Promise<LoginResponse> {
     const res = await fetch('/api/auth/verify-2fa', {
       method: 'POST',
@@ -98,7 +158,7 @@ class ApiClient {
       throw new Error(data.error || 'Código 2FA inválido ou expirado.');
     }
     if (data.token) {
-      this.token = data.token;
+      this.setToken(data.token, rememberSession);
     }
     return data;
   }
@@ -109,7 +169,7 @@ class ApiClient {
         await this.request('/api/auth/logout', { method: 'POST' });
       }
     } finally {
-      this.token = null;
+      this.clearStoredToken();
     }
   }
 
@@ -117,10 +177,18 @@ class ApiClient {
     return this.request<SessionSnapshot>('/api/state');
   }
 
-  async switchAccount(mode: AccountMode, confirmPhrase?: string): Promise<SessionSnapshot> {
+  async switchAccount(
+    mode: AccountMode,
+    confirmPhrase?: string,
+    balanceId?: number,
+  ): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/account/switch', {
       method: 'POST',
-      body: JSON.stringify({ mode, confirmPhrase }),
+      body: JSON.stringify({
+        mode,
+        confirmPhrase,
+        ...(balanceId !== undefined ? { balanceId } : {}),
+      }),
     });
   }
 
@@ -143,17 +211,27 @@ class ApiClient {
     });
   }
 
-  async controlBot(action: 'start' | 'pause' | 'stop' | 'emergency_stop'): Promise<SessionSnapshot> {
+  async controlBot(
+    action: 'start' | 'pause' | 'stop' | 'emergency_stop',
+    engine?: TradingEngineMode,
+  ): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/bot/control', {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, engine }),
     });
   }
 
-  async analyzeAsset(asset: string): Promise<SessionSnapshot> {
+  async closeForexPosition(positionId: string): Promise<SessionSnapshot> {
+    return this.request<SessionSnapshot>('/api/forex/close', {
+      method: 'POST',
+      body: JSON.stringify({ positionId }),
+    });
+  }
+
+  async analyzeAsset(asset: string, engine?: TradingEngineMode): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/market/analyze', {
       method: 'POST',
-      body: JSON.stringify({ asset }),
+      body: JSON.stringify({ asset, engine }),
     });
   }
 
@@ -165,6 +243,18 @@ class ApiClient {
   async getPatternStats(): Promise<PatternPerformanceStat[]> {
     const res = await this.request<{ stats: PatternPerformanceStat[] }>('/api/logic/stats');
     return res.stats;
+  }
+
+  async runBacktest(params?: {
+    asset?: string;
+    timeframeSeconds?: number;
+    durationMinutes?: number;
+    strategyFilter?: StrategyId;
+  }): Promise<{ report: BacktestReport; snapshot: SessionSnapshot }> {
+    return this.request<{ report: BacktestReport; snapshot: SessionSnapshot }>('/api/backtest/run', {
+      method: 'POST',
+      body: JSON.stringify(params ?? {}),
+    });
   }
 
   connectWebSocket(

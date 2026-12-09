@@ -655,7 +655,10 @@ export function analyzePriceAction(params: {
       });
 
       // 8. Espaço para desenvolver o movimento (opções binárias)
-      const roomClear = !nearSupplyOrResistance && !nearBearOB && roomUp >= atr * 0.75;
+      const isBullBreakout = bosDirection === 'ALTA' || chochDirection === 'ALTA';
+      const roomClear =
+        (isBullBreakout || (!nearSupplyOrResistance && !nearBearOB)) &&
+        (roomUp >= atr * 0.55 || isBullBreakout);
       if (roomClear) score += 8;
       checks.push({
         step: 8,
@@ -668,12 +671,18 @@ export function analyzePriceAction(params: {
 
       // 9. Não entrar demasiado tarde
       const lastSpanAtr = (last.max - last.min) / Math.max(atr, 1e-9);
-      const notTooLate = lastSpanAtr <= 2.3 && premiumDiscountZone !== 'PREMIUM';
+      const isPullbackBullEntry = Boolean(nearBullOB || nearBullFVG || nearDemandOrSupport || retestDetected || sslSweep);
+      const isTrendBreakoutBull = marketState === 'TENDÊNCIA DE ALTA' && (bosDirection === 'ALTA' || trendlineState === 'LTA ATIVA');
+      const notTooLate =
+        lastSpanAtr <= 2.5 &&
+        (premiumDiscountZone !== 'PREMIUM' || isTrendBreakoutBull || retestDetected);
       checks.push({
         step: 9,
         question: 'A entrada não acontece demasiado tarde?',
         answer: notTooLate
-          ? 'Timing adequado junto à zona de reação'
+          ? isTrendBreakoutBull
+            ? 'Timing válido de continuação estrutural em tendência de alta'
+            : 'Timing adequado junto à zona de reação'
           : 'Movimento já esticado / zona Premium desfavorável para CALL',
         passed: notTooLate,
       });
@@ -697,14 +706,17 @@ export function analyzePriceAction(params: {
         else rejections.push(`${c.question} ${c.answer}`);
       }
 
+      const setupValidated =
+        (isPullbackBullEntry && (bosOrChoch || sslSweep || retestDetected || hasStrength)) ||
+        (isTrendBreakoutBull && hasStrength);
+
       const criticalPassed =
         structBull &&
-        inBullPoi &&
         candleBull &&
         roomClear &&
         notTooLate &&
         expCompatible &&
-        (bosOrChoch || sslSweep);
+        setupValidated;
 
       return { dir, score: Math.min(100, score), checks, confirmed, rejections, criticalPassed };
     } else {
@@ -723,7 +735,7 @@ export function analyzePriceAction(params: {
       });
 
       const roomDown = nearestSSL !== null ? price - nearestSSL : atr * 2;
-      const liqOk = roomDown >= atr * 0.7;
+      const liqOk = roomDown >= atr * 0.55 || bosDirection === 'BAIXA';
       if (liqOk) score += 10;
       checks.push({
         step: 2,
@@ -733,7 +745,7 @@ export function analyzePriceAction(params: {
       });
 
       const inBearPoi = Boolean(
-        nearBearOB || nearBearFVG || nearSupplyOrResistance || premiumDiscountZone === 'PREMIUM',
+        nearBearOB || nearBearFVG || nearSupplyOrResistance || premiumDiscountZone === 'PREMIUM' || retestDetected,
       );
       if (inBearPoi) score += 18;
       const poiLabels = [
@@ -781,11 +793,11 @@ export function analyzePriceAction(params: {
         passed: candleBear,
       });
 
-      const auxAgree = auxEma9 <= auxEma21 && auxRsi14 <= 55 && auxRsi14 >= 30 && auxMacdHist <= 0;
+      const auxAgree = auxEma9 <= auxEma21 && auxRsi14 <= 55 && auxRsi14 >= 28 && auxMacdHist <= 0;
       const hasStrength =
-        (legNature !== 'CORRETIVO' || bslSweep) &&
+        (legNature !== 'CORRETIVO' || bslSweep || retestDetected) &&
         !candleReading.momentumNote.includes('exaustão') &&
-        (auxAgree || candleReading.bodyPercent >= 50);
+        (auxAgree || candleReading.bodyPercent >= 48);
       if (hasStrength) score += 8;
       checks.push({
         step: 7,
@@ -794,7 +806,10 @@ export function analyzePriceAction(params: {
         passed: hasStrength,
       });
 
-      const roomClear = !nearDemandOrSupport && !nearBullOB && roomDown >= atr * 0.75;
+      const isBearBreakout = bosDirection === 'BAIXA' || chochDirection === 'BAIXA';
+      const roomClear =
+        (isBearBreakout || (!nearDemandOrSupport && !nearBullOB)) &&
+        (roomDown >= atr * 0.55 || isBearBreakout);
       if (roomClear) score += 8;
       checks.push({
         step: 8,
@@ -806,12 +821,18 @@ export function analyzePriceAction(params: {
       });
 
       const lastSpanAtr = (last.max - last.min) / Math.max(atr, 1e-9);
-      const notTooLate = lastSpanAtr <= 2.3 && premiumDiscountZone !== 'DISCOUNT';
+      const isPullbackBearEntry = Boolean(nearBearOB || nearBearFVG || nearSupplyOrResistance || retestDetected || bslSweep);
+      const isTrendBreakoutBear = marketState === 'TENDÊNCIA DE BAIXA' && (bosDirection === 'BAIXA' || trendlineState === 'LTB ATIVA');
+      const notTooLate =
+        lastSpanAtr <= 2.5 &&
+        (premiumDiscountZone !== 'DISCOUNT' || isTrendBreakoutBear || retestDetected);
       checks.push({
         step: 9,
         question: 'A entrada não acontece demasiado tarde?',
         answer: notTooLate
-          ? 'Timing adequado junto à zona de rejeição'
+          ? isTrendBreakoutBear
+            ? 'Timing válido de continuação estrutural em tendência de baixa'
+            : 'Timing adequado junto à zona de rejeição'
           : 'Movimento já esticado / zona Discount desfavorável para PUT',
         passed: notTooLate,
       });
@@ -834,14 +855,17 @@ export function analyzePriceAction(params: {
         else rejections.push(`${c.question} ${c.answer}`);
       }
 
+      const setupValidated =
+        (isPullbackBearEntry && (bosOrChoch || bslSweep || retestDetected || hasStrength)) ||
+        (isTrendBreakoutBear && hasStrength);
+
       const criticalPassed =
         structBear &&
-        inBearPoi &&
         candleBear &&
         roomClear &&
         notTooLate &&
         expCompatible &&
-        (bosOrChoch || bslSweep);
+        setupValidated;
 
       return { dir, score: Math.min(100, score), checks, confirmed, rejections, criticalPassed };
     }
@@ -851,8 +875,10 @@ export function analyzePriceAction(params: {
   const putEval = evaluateSetup('PUT');
   const best = callEval.score >= putEval.score ? callEval : putEval;
 
-  // Conflict detection: both sides close in score or contradictory candle vs structure
-  const conflictingSignals = Math.abs(callEval.score - putEval.score) < 12;
+  // Conflict detection: only block when BOTH directions are genuinely strong and nearly tied
+  const conflictingSignals =
+    Math.abs(callEval.score - putEval.score) < 10 &&
+    Math.min(callEval.score, putEval.score) >= 56;
 
   const canEnter =
     dataFresh &&
@@ -865,7 +891,7 @@ export function analyzePriceAction(params: {
   if (!dataFresh) {
     rejectionReasons.unshift('Velas desatualizadas ou incompletas — entradas bloqueadas por segurança.');
   } else if (conflictingSignals) {
-    rejectionReasons.unshift('Sinais contraditórios entre estrutura e ação do preço — NÃO ENTRAR.');
+    rejectionReasons.unshift('Sinais contraditórios equilibrados entre compra e venda — NÃO ENTRAR.');
   } else if (best.score < minConfidence) {
     rejectionReasons.push(
       `Pontuação de confluência (${best.score}/100) abaixo do mínimo (${minConfidence}/100).`,

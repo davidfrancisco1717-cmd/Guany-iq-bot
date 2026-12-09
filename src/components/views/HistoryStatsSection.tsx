@@ -76,7 +76,6 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
     });
   }, [snapshot.patternStats, assetFilter, patternFilter]);
 
-  // Aggregations exclusively from filteredTrades & filteredSignals
   const settledTrades = filteredTrades.filter((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL');
   const wins = settledTrades.filter((t) => t.status === 'WIN').length;
   const losses = settledTrades.filter((t) => t.status === 'LOSS').length;
@@ -133,18 +132,18 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
   return (
     <div className="space-y-5">
       {/* Global Filters */}
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               Histórico e Estatísticas Reais
             </h2>
-            <p className="text-xs text-[#8C9B92] mt-0.5">
+            <p className="text-xs text-[#82958B] mt-0.5">
               Cálculos baseados exclusivamente nos sinais e operações efetivamente registados.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#161E19] border border-[#25332B] rounded-lg">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
             {(
               [
                 ['stats', 'Estatísticas'],
@@ -159,8 +158,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                 onClick={() => setActiveSubView(id)}
                 className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
                   activeSubView === id
-                    ? 'bg-[#00D68F] text-[#080B0A] font-semibold'
-                    : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+                    ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                    : 'text-[#82958B] hover:text-[#EAF7F0]'
                 }`}
               >
                 {label}
@@ -171,21 +170,21 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div>
-            <label className="block text-[11px] text-[#8C9B92] mb-1">Data</label>
+            <label className="block text-[11px] text-[#82958B] mb-1">Data</label>
             <input
               type="date"
               value={dateFilter}
               onChange={(e) => setDateFilter(e.target.value)}
-              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#161E19] border border-[#25332B] font-mono text-xs text-[#F2F7F4]"
+              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] font-mono text-xs text-[#EAF7F0]"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8C9B92] mb-1">Ativo</label>
+            <label className="block text-[11px] text-[#82958B] mb-1">Ativo</label>
             <select
               value={assetFilter}
               onChange={(e) => setAssetFilter(e.target.value)}
-              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#161E19] border border-[#25332B] font-mono text-xs text-[#F2F7F4]"
+              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] font-mono text-xs text-[#EAF7F0]"
             >
               <option value="ALL">Todos os ativos</option>
               {uniqueAssets.map((a) => (
@@ -197,13 +196,13 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8C9B92] mb-1">Direção</label>
+            <label className="block text-[11px] text-[#82958B] mb-1">Direção</label>
             <select
               value={directionFilter}
               onChange={(e) =>
                 setDirectionFilter(e.target.value as 'ALL' | 'CALL' | 'PUT' | 'AGUARDAR')
               }
-              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#161E19] border border-[#25332B] font-mono text-xs text-[#F2F7F4]"
+              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] font-mono text-xs text-[#EAF7F0]"
             >
               <option value="ALL">Todas direções</option>
               <option value="CALL">CALL</option>
@@ -213,11 +212,11 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
           </div>
 
           <div>
-            <label className="block text-[11px] text-[#8C9B92] mb-1">Padrão</label>
+            <label className="block text-[11px] text-[#82958B] mb-1">Padrão</label>
             <select
               value={patternFilter}
               onChange={(e) => setPatternFilter(e.target.value)}
-              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#161E19] border border-[#25332B] font-mono text-xs text-[#F2F7F4]"
+              className="w-full min-h-[38px] px-3 py-1.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] font-mono text-xs text-[#EAF7F0]"
             >
               <option value="ALL">Todos os padrões</option>
               {uniquePatterns.map((p) => (
@@ -247,7 +246,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
         <KpiCard
           label="Operações Filtradas"
           value={String(filteredTrades.length)}
-          detail={`Período selecionado`}
+          detail="Período selecionado"
         />
         <KpiCard
           label="Sinais Registados"
@@ -258,10 +257,9 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
 
       {activeSubView === 'stats' && (
         <div className="space-y-5">
-          {/* Performance by Day & Asset */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+            <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+              <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                 Desempenho por Dia
               </h3>
               {byDay.length === 0 ? (
@@ -272,7 +270,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                    <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                       <tr>
                         <th className="py-2 pr-3 font-medium">Data</th>
                         <th className="py-2 px-3 font-medium text-right">Ops</th>
@@ -281,27 +279,27 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                         <th className="py-2 pl-3 font-medium text-right">Lucro/Prej.</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#25332B]/70 font-mono tabular-nums">
+                    <tbody className="divide-y divide-[rgba(85,125,105,0.16)] font-mono tabular-nums">
                       {byDay.map((row) => {
                         const wr =
                           row.wins + row.losses > 0
                             ? `${((row.wins / (row.wins + row.losses)) * 100).toFixed(1)}%`
                             : '—';
                         return (
-                          <tr key={row.day} className="hover:bg-[#161E19]/60">
-                            <td className="py-2.5 pr-3 text-[#F2F7F4]">{row.day}</td>
-                            <td className="py-2.5 px-3 text-right text-[#8C9B92]">{row.trades}</td>
-                            <td className="py-2.5 px-3 text-right text-[#F2F7F4]">
+                          <tr key={row.day} className="hover:bg-[#101a16]/60">
+                            <td className="py-2.5 pr-3 text-[#EAF7F0]">{row.day}</td>
+                            <td className="py-2.5 px-3 text-right text-[#82958B]">{row.trades}</td>
+                            <td className="py-2.5 px-3 text-right text-[#EAF7F0]">
                               {row.wins}V / {row.losses}D
                             </td>
-                            <td className="py-2.5 px-3 text-right text-[#F2F7F4]">{wr}</td>
+                            <td className="py-2.5 px-3 text-right text-[#EAF7F0]">{wr}</td>
                             <td
                               className={`py-2.5 pl-3 text-right font-semibold ${
                                 row.profit > 0
-                                  ? 'text-[#00D68F]'
+                                  ? 'text-[#00FF88]'
                                   : row.profit < 0
-                                  ? 'text-[#FF4D5A]'
-                                  : 'text-[#8C9B92]'
+                                  ? 'text-[#FF4655]'
+                                  : 'text-[#82958B]'
                               }`}
                             >
                               {row.profit > 0 ? '+' : ''}
@@ -316,8 +314,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               )}
             </section>
 
-            <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+            <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+              <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                 Resultados por Ativo
               </h3>
               {byAsset.length === 0 ? (
@@ -328,7 +326,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                    <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                       <tr>
                         <th className="py-2 pr-3 font-medium">Ativo</th>
                         <th className="py-2 px-3 font-medium text-right">Ops</th>
@@ -337,27 +335,27 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                         <th className="py-2 pl-3 font-medium text-right">Lucro/Prej.</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#25332B]/70 font-mono tabular-nums">
+                    <tbody className="divide-y divide-[rgba(85,125,105,0.16)] font-mono tabular-nums">
                       {byAsset.map((row) => {
                         const wr =
                           row.wins + row.losses > 0
                             ? `${((row.wins / (row.wins + row.losses)) * 100).toFixed(1)}%`
                             : '—';
                         return (
-                          <tr key={row.asset} className="hover:bg-[#161E19]/60">
-                            <td className="py-2.5 pr-3 font-semibold text-[#F2F7F4]">{row.asset}</td>
-                            <td className="py-2.5 px-3 text-right text-[#8C9B92]">{row.total}</td>
-                            <td className="py-2.5 px-3 text-right text-[#F2F7F4]">
+                          <tr key={row.asset} className="hover:bg-[#101a16]/60">
+                            <td className="py-2.5 pr-3 font-semibold text-[#EAF7F0]">{row.asset}</td>
+                            <td className="py-2.5 px-3 text-right text-[#82958B]">{row.total}</td>
+                            <td className="py-2.5 px-3 text-right text-[#EAF7F0]">
                               {row.wins}V / {row.losses}D
                             </td>
-                            <td className="py-2.5 px-3 text-right text-[#F2F7F4]">{wr}</td>
+                            <td className="py-2.5 px-3 text-right text-[#EAF7F0]">{wr}</td>
                             <td
                               className={`py-2.5 pl-3 text-right font-semibold ${
                                 row.profit > 0
-                                  ? 'text-[#00D68F]'
+                                  ? 'text-[#00FF88]'
                                   : row.profit < 0
-                                  ? 'text-[#FF4D5A]'
-                                  : 'text-[#8C9B92]'
+                                  ? 'text-[#FF4655]'
+                                  : 'text-[#82958B]'
                               }`}
                             >
                               {row.profit > 0 ? '+' : ''}
@@ -373,10 +371,9 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
             </section>
           </div>
 
-          {/* Results by Timeframe & Pattern */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+            <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+              <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                 Resultados por Período Gráfico
               </h3>
               {byTimeframe.length === 0 ? (
@@ -387,7 +384,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                    <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                       <tr>
                         <th className="py-2 pr-3 font-medium">Período</th>
                         <th className="py-2 px-3 font-medium text-right">Sinais</th>
@@ -395,22 +392,22 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                         <th className="py-2 pl-3 font-medium text-right">Acerto Real</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#25332B]/70 font-mono tabular-nums">
+                    <tbody className="divide-y divide-[rgba(85,125,105,0.16)] font-mono tabular-nums">
                       {byTimeframe.map((row) => {
                         const wr =
                           row.wins + row.losses > 0
                             ? `${((row.wins / (row.wins + row.losses)) * 100).toFixed(1)}%`
                             : '—';
                         return (
-                          <tr key={row.tf} className="hover:bg-[#161E19]/60">
-                            <td className="py-2.5 pr-3 font-semibold text-[#F2F7F4]">
+                          <tr key={row.tf} className="hover:bg-[#101a16]/60">
+                            <td className="py-2.5 pr-3 font-semibold text-[#EAF7F0]">
                               M{Math.round(row.tf / 60)}
                             </td>
-                            <td className="py-2.5 px-3 text-right text-[#8C9B92]">{row.signals}</td>
-                            <td className="py-2.5 px-3 text-right text-[#F2F7F4]">
+                            <td className="py-2.5 px-3 text-right text-[#82958B]">{row.signals}</td>
+                            <td className="py-2.5 px-3 text-right text-[#EAF7F0]">
                               {row.wins}V / {row.losses}D
                             </td>
-                            <td className="py-2.5 pl-3 text-right text-[#00D68F]">{wr}</td>
+                            <td className="py-2.5 pl-3 text-right text-[#00FF88]">{wr}</td>
                           </tr>
                         );
                       })}
@@ -420,8 +417,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               )}
             </section>
 
-            <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-              <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+            <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+              <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
                 Resultados por Padrão
               </h3>
               {filteredPatternStats.length === 0 ? (
@@ -432,7 +429,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                    <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                       <tr>
                         <th className="py-2 pr-3 font-medium">Padrão</th>
                         <th className="py-2 px-3 font-medium">Ativo</th>
@@ -440,17 +437,17 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                         <th className="py-2 pl-3 font-medium text-right">Acerto</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#25332B]/70 font-mono tabular-nums">
+                    <tbody className="divide-y divide-[rgba(85,125,105,0.16)] font-mono tabular-nums">
                       {filteredPatternStats.slice(0, 15).map((st, idx) => (
-                        <tr key={`${st.asset}-${st.patternTag}-${idx}`} className="hover:bg-[#161E19]/60">
-                          <td className="py-2.5 pr-3 text-[#00D68F]">{st.patternTag}</td>
-                          <td className="py-2.5 px-3 text-[#F2F7F4]">
+                        <tr key={`${st.asset}-${st.patternTag}-${idx}`} className="hover:bg-[#101a16]/60">
+                          <td className="py-2.5 pr-3 text-[#00FF88]">{st.patternTag}</td>
+                          <td className="py-2.5 px-3 text-[#EAF7F0]">
                             {st.asset} · M{Math.round(st.timeframeSeconds / 60)}
                           </td>
-                          <td className="py-2.5 px-3 text-right text-[#F2F7F4]">
+                          <td className="py-2.5 px-3 text-right text-[#EAF7F0]">
                             {st.wins}V / {st.losses}D
                           </td>
-                          <td className="py-2.5 pl-3 text-right text-[#F2F7F4]">
+                          <td className="py-2.5 pl-3 text-right text-[#EAF7F0]">
                             {st.winRatePercent !== null ? `${st.winRatePercent.toFixed(1)}%` : '—'}
                           </td>
                         </tr>
@@ -465,8 +462,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
       )}
 
       {activeSubView === 'signals' && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-          <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+        <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+          <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
             Histórico de Sinais ({filteredSignals.length})
           </h3>
           {filteredSignals.length === 0 ? (
@@ -477,7 +474,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                   <tr>
                     <th className="py-2 pr-3 font-medium">Data / Hora</th>
                     <th className="py-2 px-3 font-medium">Ativo</th>
@@ -488,40 +485,40 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                     <th className="py-2 pl-3 font-medium">Resumo</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#25332B]/70">
+                <tbody className="divide-y divide-[rgba(85,125,105,0.16)]">
                   {filteredSignals.slice(0, 60).map((h) => (
-                    <tr key={h.id} className="hover:bg-[#161E19]/60">
-                      <td className="py-2.5 pr-3 font-mono tabular-nums text-[#8C9B92] whitespace-nowrap">
+                    <tr key={h.id} className="hover:bg-[#101a16]/60">
+                      <td className="py-2.5 pr-3 font-mono tabular-nums text-[#82958B] whitespace-nowrap">
                         {new Date(h.createdAt).toLocaleString('pt-PT')}
                       </td>
-                      <td className="py-2.5 px-3 font-mono font-semibold text-[#F2F7F4] whitespace-nowrap">
+                      <td className="py-2.5 px-3 font-mono font-semibold text-[#EAF7F0] whitespace-nowrap">
                         {h.asset}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[#8C9B92] whitespace-nowrap">
+                      <td className="py-2.5 px-3 font-mono text-[#82958B] whitespace-nowrap">
                         M{Math.round(h.timeframeSeconds / 60)} · {h.durationMinutes}m
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         <DecisionBadge decision={h.direction} size="sm" />
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-[#8C9B92] max-w-[200px] truncate">
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-[#82958B] max-w-[200px] truncate">
                         {(h.patternsIdentified || []).join(', ') || '—'}
                       </td>
                       <td className="py-2.5 px-3 font-mono whitespace-nowrap">
                         <span
                           className={
                             h.outcome === 'WIN'
-                              ? 'text-[#00D68F]'
+                              ? 'text-[#00FF88]'
                               : h.outcome === 'LOSS'
-                              ? 'text-[#FF4D5A]'
+                              ? 'text-[#FF4655]'
                               : h.outcome === 'REJECTED'
                               ? 'text-[#F5C451]'
-                              : 'text-[#8C9B92]'
+                              : 'text-[#82958B]'
                           }
                         >
                           {h.outcome}
                         </span>
                       </td>
-                      <td className="py-2.5 pl-3 text-[#8C9B92] max-w-xs truncate" title={h.explanationSummary}>
+                      <td className="py-2.5 pl-3 text-[#82958B] max-w-xs truncate" title={h.explanationSummary}>
                         {h.explanationSummary}
                       </td>
                     </tr>
@@ -534,8 +531,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
       )}
 
       {activeSubView === 'trades' && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-3">
-          <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+        <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-3">
+          <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
             Histórico de Operações ({filteredTrades.length})
           </h3>
           {filteredTrades.length === 0 ? (
@@ -546,7 +543,7 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
-                <thead className="border-b border-[#25332B] text-[#8C9B92]">
+                <thead className="border-b border-[rgba(85,125,105,0.22)] text-[#82958B]">
                   <tr>
                     <th className="py-2 pr-3 font-medium">Data / Hora</th>
                     <th className="py-2 px-3 font-medium">Ativo</th>
@@ -556,31 +553,31 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                     <th className="py-2 pl-3 font-medium text-right">Lucro/Prej.</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#25332B]/70 font-mono tabular-nums">
+                <tbody className="divide-y divide-[rgba(85,125,105,0.16)] font-mono tabular-nums">
                   {filteredTrades.map((t) => (
-                    <tr key={t.id} className="hover:bg-[#161E19]/60">
-                      <td className="py-2.5 pr-3 text-[#8C9B92] whitespace-nowrap">
+                    <tr key={t.id} className="hover:bg-[#101a16]/60">
+                      <td className="py-2.5 pr-3 text-[#82958B] whitespace-nowrap">
                         {new Date(t.openedAt).toLocaleString('pt-PT')}
                       </td>
-                      <td className="py-2.5 px-3 font-semibold text-[#F2F7F4] whitespace-nowrap">
+                      <td className="py-2.5 px-3 font-semibold text-[#EAF7F0] whitespace-nowrap">
                         {t.asset} ({t.accountMode})
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span className={t.direction === 'CALL' ? 'text-[#00D68F]' : 'text-[#FF4D5A]'}>
+                        <span className={t.direction === 'CALL' ? 'text-[#00FF88]' : 'text-[#FF4655]'}>
                           {t.direction}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 text-right text-[#F2F7F4] whitespace-nowrap">
+                      <td className="py-2.5 px-3 text-right text-[#EAF7F0] whitespace-nowrap">
                         {t.amount.toFixed(2)} {currency}
                       </td>
-                      <td className="py-2.5 px-3 text-[#8C9B92] whitespace-nowrap">{t.status}</td>
+                      <td className="py-2.5 px-3 text-[#82958B] whitespace-nowrap">{t.status}</td>
                       <td
                         className={`py-2.5 pl-3 text-right font-semibold whitespace-nowrap ${
                           t.profit > 0
-                            ? 'text-[#00D68F]'
+                            ? 'text-[#00FF88]'
                             : t.profit < 0
-                            ? 'text-[#FF4D5A]'
-                            : 'text-[#8C9B92]'
+                            ? 'text-[#FF4655]'
+                            : 'text-[#82958B]'
                         }`}
                       >
                         {t.profit > 0 ? '+' : ''}
@@ -596,12 +593,12 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
       )}
 
       {activeSubView === 'events' && (
-        <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+        <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="font-display text-sm font-semibold text-[#F2F7F4]">
+            <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
               Registo de Eventos do Terminal
             </h3>
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#161E19] border border-[#25332B] rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
               {(
                 [
                   ['ALL', 'Todos'],
@@ -618,8 +615,8 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                   onClick={() => setEventCategory(key)}
                   className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
                     eventCategory === key
-                      ? 'bg-[#00D68F] text-[#080B0A] font-semibold'
-                      : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+                      ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                      : 'text-[#82958B] hover:text-[#EAF7F0]'
                   }`}
                 >
                   {label}
@@ -628,9 +625,9 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
             </div>
           </div>
 
-          <div className="divide-y divide-[#25332B]/70 max-h-[480px] overflow-y-auto">
+          <div className="divide-y divide-[rgba(85,125,105,0.16)] max-h-[480px] overflow-y-auto">
             {filteredEvents.length === 0 ? (
-              <p className="py-8 text-center text-xs text-[#8C9B92]">Nenhum evento registado.</p>
+              <p className="py-8 text-center text-xs text-[#82958B]">Nenhum evento registado.</p>
             ) : (
               filteredEvents.map((ev) => (
                 <div key={ev.id} className="py-2.5 flex items-start justify-between gap-4 text-xs">
@@ -638,19 +635,19 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                     <span
                       className={`font-mono text-[11px] uppercase w-16 shrink-0 ${
                         ev.level === 'error'
-                          ? 'text-[#FF4D5A]'
+                          ? 'text-[#FF4655]'
                           : ev.level === 'warn'
                           ? 'text-[#F5C451]'
                           : ev.level === 'success'
-                          ? 'text-[#00D68F]'
-                          : 'text-[#8C9B92]'
+                          ? 'text-[#00FF88]'
+                          : 'text-[#82958B]'
                       }`}
                     >
                       {ev.category}
                     </span>
-                    <span className="text-[#F2F7F4]">{ev.message}</span>
+                    <span className="text-[#EAF7F0]">{ev.message}</span>
                   </div>
-                  <span className="font-mono text-[11px] text-[#8C9B92] shrink-0 tabular-nums">
+                  <span className="font-mono text-[11px] text-[#82958B] shrink-0 tabular-nums">
                     {new Date(ev.createdAt).toLocaleTimeString('pt-PT')}
                   </span>
                 </div>

@@ -4,6 +4,7 @@ import {
   BookOpen,
   CandlestickChart as CandlestickIcon,
   Cpu,
+  Gauge,
   History,
   LayoutDashboard,
   LogOut,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { BrokerId, ConnectionStatus } from '../../../shared/types.ts';
 import { TERMINAL_NAV_ITEMS, type TerminalSectionId } from '../../types/navigation.ts';
+import { GuanyBrandLogo } from '../DigitalBullVisual.tsx';
 import { StatusIndicator } from '../ui/TerminalPrimitives.tsx';
 
 const SECTION_ICONS: Record<TerminalSectionId, typeof LayoutDashboard> = {
@@ -26,6 +28,7 @@ const SECTION_ICONS: Record<TerminalSectionId, typeof LayoutDashboard> = {
   historico: History,
   aprendizagem: BookOpen,
   risco: Shield,
+  diagnostico: Gauge,
   configuracoes: Settings,
 };
 
@@ -53,14 +56,12 @@ export function SidebarNav({
   const brokerLabel = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
 
   const navContent = (
-    <div className="flex flex-col h-full bg-[#101512] border-r border-[#25332B]">
+    <div className="flex flex-col h-full bg-[#0a100e]/95 backdrop-blur-md border-r border-[rgba(85,125,105,0.22)]">
       {/* Brand header */}
-      <div className="h-16 px-5 border-b border-[#25332B] flex items-center justify-between gap-3 shrink-0">
+      <div className="h-16 px-5 border-b border-[rgba(85,125,105,0.22)] flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-7 h-7 rounded bg-[#00D68F]/15 border border-[#00D68F]/40 flex items-center justify-center shrink-0">
-            <span className="font-mono text-xs font-bold text-[#00D68F]">GQ</span>
-          </div>
-          <span className="font-display text-sm font-bold tracking-tight text-[#F2F7F4] whitespace-nowrap truncate">
+          <GuanyBrandLogo className="w-7 h-7 shrink-0" />
+          <span className="font-display text-sm font-extrabold italic tracking-wide text-[#EAF7F0] whitespace-nowrap truncate">
             GUANY IQ BOT
           </span>
         </div>
@@ -68,7 +69,7 @@ export function SidebarNav({
           type="button"
           onClick={onCloseMobile}
           aria-label="Fechar menu"
-          className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center text-[#8C9B92] hover:text-[#F2F7F4]"
+          className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center text-[#82958B] hover:text-[#EAF7F0]"
         >
           <X className="w-5 h-5" />
         </button>
@@ -88,14 +89,14 @@ export function SidebarNav({
                 onCloseMobile();
               }}
               aria-current={isActive ? 'page' : undefined}
-              className={`w-full min-h-[44px] px-3 py-2.5 rounded-lg flex items-center gap-3 text-left text-[13px] font-medium transition-colors duration-150 ${
+              className={`w-full min-h-[42px] px-3 py-2 rounded-lg flex items-center gap-3 text-left text-[13px] font-medium transition-colors duration-150 ${
                 isActive
-                  ? 'bg-[#161E19] text-[#00D68F] border border-[#25332B]'
-                  : 'text-[#8C9B92] hover:text-[#F2F7F4] hover:bg-[#161E19]/60 border border-transparent'
+                  ? 'bg-[#101a16] text-[#00FF88] border border-[rgba(0,245,160,0.32)] shadow-[0_0_20px_-10px_rgba(0,245,160,0.35)]'
+                  : 'text-[#82958B] hover:text-[#EAF7F0] hover:bg-[#101a16]/70 border border-transparent'
               }`}
             >
               <Icon
-                className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#00D68F]' : 'text-[#8C9B92]'}`}
+                className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#00FF88]' : 'text-[#82958B]'}`}
               />
               <span className="truncate">{item.label}</span>
             </button>
@@ -104,10 +105,10 @@ export function SidebarNav({
       </nav>
 
       {/* Account footer */}
-      <div className="p-4 border-t border-[#25332B] space-y-3 shrink-0 bg-[#080B0A]/40">
+      <div className="p-4 border-t border-[rgba(85,125,105,0.22)] space-y-3 shrink-0 bg-[#050807]/60">
         <div className="space-y-1 min-w-0">
           <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-mono font-semibold text-[#F2F7F4]">{brokerLabel}</span>
+            <span className="font-mono font-semibold text-[#EAF7F0]">{brokerLabel}</span>
             <StatusIndicator
               label={
                 connectionStatus === 'CONNECTED'
@@ -130,7 +131,7 @@ export function SidebarNav({
               live={connectionStatus === 'CONNECTED'}
             />
           </div>
-          <p className="text-[11px] text-[#8C9B92] truncate" title={userEmail}>
+          <p className="text-[11px] text-[#82958B] truncate" title={userEmail}>
             {userEmail}
           </p>
         </div>
@@ -138,23 +139,26 @@ export function SidebarNav({
         <button
           type="button"
           onClick={onLogout}
-          className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-[#25332B] hover:border-[#FF4D5A]/50 bg-[#161E19] text-xs font-medium text-[#F2F7F4] hover:text-[#FF4D5A] flex items-center justify-center gap-2 transition-colors"
+          className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] hover:border-[#FF4655]/50 bg-[#101a16] text-xs font-medium text-[#EAF7F0] hover:text-[#FF4655] flex items-center justify-center gap-2 transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Terminar Sessão</span>
         </button>
+
+        <div className="flex items-center justify-between text-[11px] font-mono text-[#7B9487] pt-0.5">
+          <span>GUANY IQ BOT</span>
+          <span>v2.0.0</span>
+        </div>
       </div>
     </div>
   );
 
   return (
     <>
-      {/* Desktop fixed sidebar */}
       <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
         {navContent}
       </aside>
 
-      {/* Mobile collapsible drawer */}
       {mobileOpen && (
         <div className="lg:hidden fixed inset-0 z-50 flex">
           <div

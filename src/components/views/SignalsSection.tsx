@@ -99,37 +99,37 @@ export function SignalsSection({
   }, [rows, directionFilter, statusFilter]);
 
   const statusTone = (status: SignalStatusLabel) => {
-    if (status === 'confirmado') return 'text-[#00D68F]';
-    if (status === 'concluído') return 'text-[#F2F7F4]';
-    if (status === 'cancelado') return 'text-[#FF4D5A]';
+    if (status === 'confirmado') return 'text-[#00FF88]';
+    if (status === 'concluído') return 'text-[#EAF7F0]';
+    if (status === 'cancelado') return 'text-[#FF4655]';
     return 'text-[#F5C451]';
   };
 
   return (
     <div className="space-y-5">
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               Sinais Gerados pelo Motor
             </h2>
-            <p className="text-xs text-[#8C9B92] mt-0.5">
+            <p className="text-xs text-[#82958B] mt-0.5">
               Registo objetivo das leituras reais sem previsões absolutas nem probabilidades inventadas.
             </p>
           </div>
           <button
             type="button"
             onClick={() => onAnalyzeAsset(snapshot.config.activeChartAsset)}
-            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#25332B] bg-[#161E19] hover:border-[#00D68F] text-xs font-medium text-[#F2F7F4] flex items-center gap-1.5"
+            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] hover:border-[#00f5a0] text-xs font-medium text-[#EAF7F0] flex items-center gap-1.5"
           >
-            <RefreshCw className="w-3.5 h-3.5 text-[#00D68F]" />
+            <RefreshCw className="w-3.5 h-3.5 text-[#00FF88]" />
             <span>Gerar Leitura Atual</span>
           </button>
         </div>
 
         {/* Filters */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#161E19] border border-[#25332B] rounded-lg">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
             {(['ALL', 'CALL', 'PUT', 'AGUARDAR'] as const).map((dir) => (
               <button
                 key={dir}
@@ -137,8 +137,8 @@ export function SignalsSection({
                 onClick={() => setDirectionFilter(dir)}
                 className={`px-3 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
                   directionFilter === dir
-                    ? 'bg-[#00D68F] text-[#080B0A] font-semibold'
-                    : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+                    ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                    : 'text-[#82958B] hover:text-[#EAF7F0]'
                 }`}
               >
                 {dir === 'ALL' ? 'Todas Direções' : dir}
@@ -146,7 +146,7 @@ export function SignalsSection({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#161E19] border border-[#25332B] rounded-lg">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101a16] border border-[rgba(85,125,105,0.22)] rounded-lg">
             {(['ALL', 'pendente', 'confirmado', 'cancelado', 'concluído'] as const).map((st) => (
               <button
                 key={st}
@@ -154,8 +154,8 @@ export function SignalsSection({
                 onClick={() => setStatusFilter(st)}
                 className={`px-3 py-1.5 rounded text-xs font-medium capitalize transition-colors whitespace-nowrap ${
                   statusFilter === st
-                    ? 'bg-[#00D68F] text-[#080B0A] font-semibold'
-                    : 'text-[#8C9B92] hover:text-[#F2F7F4]'
+                    ? 'bg-[#00FF88] text-[#050807] font-semibold'
+                    : 'text-[#82958B] hover:text-[#EAF7F0]'
                 }`}
               >
                 {st === 'ALL' ? 'Todos Estados' : st}
@@ -174,15 +174,15 @@ export function SignalsSection({
             {filtered.slice(0, 40).map((sig) => (
               <article
                 key={sig.id}
-                className="p-4 rounded-lg bg-[#161E19] border border-[#25332B] space-y-2.5 text-xs"
+                className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-2.5 text-xs"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="font-mono text-sm font-bold text-[#F2F7F4]">
+                    <span className="font-mono text-sm font-bold text-[#EAF7F0]">
                       {sig.asset}
                     </span>
                     <DecisionBadge decision={sig.direction} size="sm" />
-                    <span className="font-mono text-[11px] text-[#8C9B92] tabular-nums">
+                    <span className="font-mono text-[11px] text-[#82958B] tabular-nums">
                       M{Math.round(sig.timeframeSeconds / 60)} · Exp. {sig.durationMinutes}m ·{' '}
                       {new Date(sig.timestamp).toLocaleTimeString('pt-PT')}
                     </span>
@@ -194,18 +194,18 @@ export function SignalsSection({
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
                   <div>
-                    <span className="text-[#8C9B92] block">Padrões Identificados</span>
-                    <span className="font-mono text-[#F2F7F4]">
+                    <span className="text-[#82958B] block">Padrões Identificados</span>
+                    <span className="font-mono text-[#EAF7F0]">
                       {sig.patterns.length > 0 ? sig.patterns.slice(0, 4).join(', ') : 'Sem padrão dominante'}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[#8C9B92] block">Confluências</span>
-                    <span className="text-[#F2F7F4]">{sig.confluences}</span>
+                    <span className="text-[#82958B] block">Confluências</span>
+                    <span className="text-[#EAF7F0]">{sig.confluences}</span>
                   </div>
                   <div>
-                    <span className="text-[#8C9B92] block">Justificação</span>
-                    <span className="text-[#F2F7F4]">{sig.justification}</span>
+                    <span className="text-[#82958B] block">Justificação</span>
+                    <span className="text-[#EAF7F0]">{sig.justification}</span>
                   </div>
                 </div>
               </article>

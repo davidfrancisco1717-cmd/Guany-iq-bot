@@ -428,15 +428,15 @@ export function evaluateCommandCandleModule(params: {
     expirationCompatible = false;
     timeframeAssessment += ` — Volatilidade ${volatilityState} incompatível para entrada segura.`;
   } else if (operationModel === 'MODELO_B_RETESTE') {
-    if (expSec < timeframeSeconds || expSec > timeframeSeconds * 2) {
+    if (expSec < timeframeSeconds || expSec > timeframeSeconds * 3) {
       expirationCompatible = false;
-      timeframeAssessment += ` — Reteste exige expiração entre ${timeframeSeconds / 60}m e ${(timeframeSeconds * 2) / 60}m.`;
+      timeframeAssessment += ` — Reteste exige expiração entre ${timeframeSeconds / 60}m e ${(timeframeSeconds * 3) / 60}m.`;
     } else {
-      timeframeAssessment += ' — Expiração curta compatível com rejeição de reteste.';
+      timeframeAssessment += ' — Expiração compatível com rejeição de reteste.';
     }
-  } else if (expSec < timeframeSeconds || expSec > timeframeSeconds * 3) {
+  } else if (expSec < timeframeSeconds || expSec > timeframeSeconds * 5) {
     expirationCompatible = false;
-    timeframeAssessment += ` — Recomenda-se expiração de ${timeframeSeconds / 60}m a ${(timeframeSeconds * 3) / 60}m para este período gráfico.`;
+    timeframeAssessment += ` — Recomenda-se expiração de ${timeframeSeconds / 60}m a ${(timeframeSeconds * 5) / 60}m para este período gráfico.`;
   } else {
     timeframeAssessment += ' — Janela de expiração compatível com a duração do impulso.';
   }

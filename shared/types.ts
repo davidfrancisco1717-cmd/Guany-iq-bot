@@ -1,17 +1,52 @@
 export type BrokerId = 'IQ_OPTION' | 'QUOTEX';
-export type AccountMode = 'PRACTICE' | 'REAL';
+export type AccountMode = 'PRACTICE' | 'REAL' | 'TOURNAMENT';
+export type TradingEngineMode = 'BINARY' | 'FOREX_CFD';
 export type ConnectionStatus = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR';
 export type BotStatus = 'STOPPED' | 'RUNNING' | 'PAUSED' | 'EMERGENCY_STOP';
 export type TradeDirection = 'CALL' | 'PUT';
+export type ForexDirection = 'BUY' | 'SELL';
 export type TradeStatus = 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED';
+export type ForexPositionStatus =
+  | 'OPEN'
+  | 'CLOSED_TP'
+  | 'CLOSED_SL'
+  | 'CLOSED_MANUAL'
+  | 'CLOSED_AUTO'
+  | 'REJECTED';
 
 export interface BrokerBalance {
   id: number;
-  type: number; // 1 = REAL, 4 = PRACTICE
+  type: number; // 1 = REAL, 2 = TOURNAMENT, 4 = PRACTICE
   mode: AccountMode;
   amount: number;
   currency: string;
+  tournamentId?: number | null;
+  tournamentName?: string | null;
+  label?: string;
 }
+
+export type AssetAvailabilityStatus = 'AVAILABLE' | 'UNAVAILABLE' | 'UNKNOWN';
+export type BlockedOperationStage = 'PRE_ANALYSIS' | 'PRE_ORDER' | 'BROKER_REJECTED';
+
+export type AssetSelectionMode = 'MANUAL' | 'AUTO';
+export type StrategyId =
+  | 'AUTO'
+  | 'LOGICA_DO_PRECO'
+  | 'PRIMEIRO_REGISTO'
+  | 'DUPLA_POSICAO'
+  | 'VELA_DE_COMANDO'
+  | 'SMC_ESTRUTURA_LIQUIDEZ'
+  | 'ROMPIMENTO_RETESTE'
+  | 'TENDENCIA_CONFIRMACAO'
+  | 'WYCKOFF';
+export type ConcreteStrategyId = Exclude<StrategyId, 'AUTO'>;
+export type ExecutionStage =
+  | 'SINAL_IDENTIFICADO'
+  | 'ORDEM_ENVIADA'
+  | 'ORDEM_ACEITE'
+  | 'OPERACAO_EXECUTADA'
+  | 'ORDEM_REJEITADA';
+export type MarketModality = 'turbo' | 'binary' | 'digital' | 'forex';
 
 export interface AssetMarketInfo {
   id: number;
@@ -19,7 +54,38 @@ export interface AssetMarketInfo {
   category: 'FOREX' | 'OTC' | 'CRYPTO' | 'COMMODITIES';
   isOpen: boolean;
   payoutPercent: number | null;
-  optionType: 'turbo' | 'binary' | 'closed';
+  optionType: 'turbo' | 'binary' | 'digital' | 'closed' | 'unknown';
+  availabilityStatus: AssetAvailabilityStatus;
+  availabilityReason?: string;
+  turboOpen?: boolean;
+  binaryOpen?: boolean;
+  digitalOpen?: boolean;
+  turboPayoutPercent?: number | null;
+  binaryPayoutPercent?: number | null;
+  digitalPayoutPercent?: number | null;
+  supportedModalities?: MarketModality[];
+  otc?: boolean;
+  scheduleOpenNow?: boolean;
+  binarySupported?: boolean;
+  cfdSupported?: boolean;
+  cfdAvailabilityStatus?: AssetAvailabilityStatus;
+  cfdReason?: string;
+  cfdAvailableLeverages?: number[];
+  cfdMinAmount?: number | null;
+  lastCheckedAt?: number;
+}
+
+export interface BlockedOperationRecord {
+  id: string;
+  asset: string;
+  direction: TradeDirection | 'AGUARDAR' | null;
+  amount: number;
+  durationMinutes: number;
+  accountMode: AccountMode;
+  stage: BlockedOperationStage;
+  availabilityStatus: AssetAvailabilityStatus;
+  reason: string;
+  createdAt: number;
 }
 
 export interface Candle {
@@ -100,6 +166,42 @@ export interface DecisionCheckItem {
   question: string;
   answer: string;
   passed: boolean;
+}
+
+export type WyckoffPhase =
+  | 'ACUMULACAO'
+  | 'DISTRIBUICAO'
+  | 'TENDENCIA_MARKUP'
+  | 'TENDENCIA_MARKDOWN'
+  | 'INDEFINIDO';
+
+export type WyckoffEvent = 'SPRING' | 'UPTHRUST' | 'SOS' | 'SOW' | 'TEST' | 'NENHUM';
+
+export interface WyckoffSnapshot {
+  phase: WyckoffPhase;
+  phaseLabel: string;
+  event: WyckoffEvent;
+  eventLabel: string;
+  rangeHigh: number | null;
+  rangeLow: number | null;
+  bias: 'ALTA' | 'BAIXA' | 'NEUTRO';
+  volumeConfirmed: boolean;
+  summary: string;
+}
+
+export interface StrategyCandidateResult {
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  direction: TradeDirection | 'AGUARDAR';
+  confidenceScore: number;
+  valid: boolean;
+  identification: string;
+  confirmation: string;
+  entryCriteria: string;
+  invalidationCriteria: string;
+  riskNote: string;
+  reason: string;
+  confirmCount: number;
 }
 
 export interface PriceActionSnapshot {
@@ -553,6 +655,12 @@ export interface TradeSignalAnalysis {
   priceAction: PriceActionSnapshot;
   commandCandle: CommandCandleAnalysis;
   logicaDoPreco: LogicaDoPrecoSnapshot;
+  strategyUsed?: ConcreteStrategyId;
+  strategyName?: string;
+  strategyCandidates?: StrategyCandidateResult[];
+  wyckoff?: WyckoffSnapshot;
+  decisionChecks11?: DecisionCheckItem[];
+  diagnosticsSummary?: string;
 }
 
 export interface TradeRecord {
@@ -595,7 +703,98 @@ export interface AnalysisHistoryItem {
   createdAt: number;
 }
 
+export interface ForexCfdConfig {
+  selectedForexAssets: string[];
+  activeForexAsset: string;
+  timeframeSeconds: number; // 60, 300, 900, 3600
+  riskPercentPerTrade: number; // 0.25 to 10%
+  volumeMode: 'AUTO' | 'FIXED';
+  fixedVolumeAmount: number;
+  leverage: number;
+  stopLossAtrMultiplier: number;
+  takeProfitRiskReward: number;
+  maxConcurrentPositions: number;
+  dailyLossLimit: number;
+  dailyProfitTarget: number;
+  maxDailyTrades: number;
+  minConfidence: number; // 60-95
+  cooldownSeconds: number;
+}
+
+export interface ForexIntelligenceAnalysis {
+  asset: string;
+  timeframeSeconds: number;
+  timestamp: number;
+  dataFresh: boolean;
+  currentPrice: number;
+  trend: 'ALTA' | 'BAIXA' | 'LATERAL';
+  structure: 'HH/HL' | 'LH/LL' | 'LATERAL' | 'TRANSIÇÃO';
+  supportLevel: number;
+  resistanceLevel: number;
+  breakoutState:
+    | 'ROMPIMENTO_ALTA'
+    | 'ROMPIMENTO_BAIXA'
+    | 'FALSO_ROMPIMENTO_ALTA'
+    | 'FALSO_ROMPIMENTO_BAIXA'
+    | 'RETESTE_SUPORTE'
+    | 'RETESTE_RESISTENCIA'
+    | 'NENHUM';
+  retestDetected: boolean;
+  commandCandleDirection: 'ALTA' | 'BAIXA' | 'NEUTRO';
+  commandCandleStrength: CommandCandleStrength;
+  liquidityZoneSummary: string;
+  volatilityState: 'IDEAL' | 'BAIXA' | 'EXTREMA';
+  atr14: number;
+  direction: ForexDirection | 'AGUARDAR';
+  confidenceScore: number;
+  suggestedStopLoss: number | null;
+  suggestedTakeProfit: number | null;
+  riskRewardRatio: number | null;
+  confirmations: string[];
+  rejectionReasons: string[];
+  summary: string;
+}
+
+export interface ForexPositionRecord {
+  id: string;
+  brokerOrderId: string | null;
+  brokerPositionId: string | null;
+  asset: string;
+  direction: ForexDirection;
+  volume: number;
+  leverage: number;
+  accountMode: AccountMode;
+  entryPrice: number;
+  currentPrice: number | null;
+  stopLoss: number;
+  takeProfit: number;
+  closePrice: number | null;
+  status: ForexPositionStatus;
+  unrealizedPnl: number | null;
+  realizedPnl: number;
+  confidenceScore: number;
+  confirmations: string[];
+  rejectionReason: string | null;
+  openedAt: number;
+  closedAt: number | null;
+}
+
+export interface ForexRiskStats {
+  dailyProfitLoss: number;
+  totalTradesToday: number;
+  winsToday: number;
+  lossesToday: number;
+  openPositionsCount: number;
+  dailyLossRemaining: number;
+  dailyProfitRemaining: number;
+}
+
 export interface BotConfig {
+  tradingMode?: TradingEngineMode;
+  assetSelectionMode?: AssetSelectionMode;
+  preferredStrategy?: StrategyId;
+  minPayoutPercent?: number;
+  allowDigitalFallback?: boolean;
   selectedAssets: string[];
   activeChartAsset: string;
   timeframeSeconds: number; // 60, 120, 300
@@ -610,6 +809,140 @@ export interface BotConfig {
   cooldownSeconds?: number; // Pause between trades on same asset / cycle (seconds)
   maxExposureAmount?: number; // Total simultaneous open stake cap
   commandCandleThresholds: CommandCandleThresholds;
+  forexConfig?: ForexCfdConfig;
+}
+
+export interface PairDiagnosticEntry {
+  asset: string;
+  category: AssetMarketInfo['category'];
+  otc: boolean;
+  isOpen: boolean;
+  modalitiesOpen: MarketModality[];
+  payoutPercent: number | null;
+  qualityScore: number;
+  opportunityFound: boolean;
+  signalConfirmed: boolean;
+  direction: TradeDirection | 'AGUARDAR';
+  confidenceScore: number;
+  selectedStrategy: ConcreteStrategyId | null;
+  decisionChecksPassed: number;
+  rejectionReasons: string[];
+  lastAnalyzedAt: number;
+}
+
+export interface ExecutionLifecycleRecord {
+  id: string;
+  asset: string;
+  stage: ExecutionStage;
+  modality: MarketModality | 'unknown';
+  strategyId: ConcreteStrategyId | null;
+  direction: TradeDirection | ForexDirection | null;
+  message: string;
+  orderId?: string | null;
+  timestamp: number;
+}
+
+export interface BotDiagnostics {
+  updatedAt: number;
+  connectionStatus: ConnectionStatus;
+  brokerLabel: string;
+  assetSelectionMode: AssetSelectionMode;
+  activeSelectedAsset: string | null;
+  activeStrategy: StrategyId;
+  marketsDetectedTotal: number;
+  marketsOpenTotal: number;
+  turboOpenCount: number;
+  binaryOpenCount: number;
+  digitalOpenCount: number;
+  forexCfdOpenCount: number;
+  otcOpenCount: number;
+  tradableAssetsCount: number;
+  pairsAnalyzedCount: number;
+  opportunitiesFoundCount: number;
+  signalsConfirmedCount: number;
+  signalsRejectedCount: number;
+  ordersSentCount: number;
+  ordersAcceptedCount: number;
+  ordersRejectedCount: number;
+  pairDiagnostics: PairDiagnosticEntry[];
+  recentLifecycle: ExecutionLifecycleRecord[];
+}
+
+export interface OperationalMemoryEntry {
+  id: string;
+  asset: string;
+  timeframeSeconds: number;
+  strategyId: ConcreteStrategyId;
+  marketContext: string;
+  entryConditions: string[];
+  confidenceScore: number;
+  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'PENDING';
+  profit: number;
+  executionStage: ExecutionStage;
+  errorMessage: string | null;
+  createdAt: number;
+}
+
+export interface StrategyPerformanceMetric {
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  totalEntries: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  rejected: number;
+  winRatePercent: number | null;
+  netProfit: number;
+  avgConfidence: number;
+  profitFactor: number | null;
+}
+
+export interface BacktestBucketMetric {
+  label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRatePercent: number;
+  netProfit: number;
+  profitFactor: number;
+}
+
+export interface BacktestReport {
+  id: string;
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  strategyFilter: StrategyId;
+  candlesTotal: number;
+  inSampleCandles: number;
+  outOfSampleCandles: number;
+  overallWinRatePercent: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  netProfit: number;
+  maxDrawdownPercent: number;
+  profitFactor: number;
+  avgRiskReward: number;
+  inSampleMetrics: {
+    trades: number;
+    winRatePercent: number;
+    netProfit: number;
+    profitFactor: number;
+  };
+  outOfSampleMetrics: {
+    trades: number;
+    winRatePercent: number;
+    netProfit: number;
+    profitFactor: number;
+    maxDrawdownPercent: number;
+  };
+  byStrategy: BacktestBucketMetric[];
+  byContext: BacktestBucketMetric[];
+  highPrecisionValidated: boolean;
+  validationNote: string;
+  generatedAt: number;
 }
 
 export interface RiskStats {
@@ -648,14 +981,25 @@ export interface SessionSnapshot {
   botStatus: BotStatus;
   botStopReason: string | null;
   currentlyAnalyzingAsset: string | null;
+  forexBotStatus: BotStatus;
+  forexStopReason: string | null;
+  forexCurrentlyAnalyzingAsset: string | null;
   config: BotConfig;
   riskStats: RiskStats;
+  forexRiskStats: ForexRiskStats;
   availableAssets: AssetMarketInfo[];
   latestAnalysis: Record<string, TradeSignalAnalysis>;
+  latestForexAnalysis: Record<string, ForexIntelligenceAnalysis>;
   chartCandles: Record<string, Candle[]>;
   trades: TradeRecord[];
+  forexPositions: ForexPositionRecord[];
+  blockedOperations: BlockedOperationRecord[];
   analysisHistory: AnalysisHistoryItem[];
   events: EventLogItem[];
   patternStats?: PatternPerformanceStat[];
+  diagnostics?: BotDiagnostics;
+  operationalMemory?: OperationalMemoryEntry[];
+  strategyMetrics?: StrategyPerformanceMetric[];
+  lastBacktestReport?: BacktestReport | null;
   serverTimestamp: number;
 }

@@ -7,36 +7,54 @@
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-    --bg-canvas: #080B0A;
-    --bg-panel: #101512;
-    --bg-surface: #161E19;
-    --accent-primary: #00D68F;
-    --accent-secondary: #00A86B;
-    --text-primary: #F2F7F4;
-    --text-secondary: #8C9B92;
-    --semantic-loss: #FF4D5A;
+    --bg-canvas: #050807;
+    --bg-panel: #0a100e;
+    --bg-surface: #101a16;
+    --accent-primary: #00f5a0;
+    --accent-neon: #00FF88;
+    --accent-secondary: #00bd78;
+    --text-primary: #eaf7f0;
+    --text-secondary: #82958b;
+    --semantic-loss: #FF4655;
     --semantic-warn: #F5C451;
-    --border-subtle: #25332B;
+    --border-subtle: rgba(85, 125, 105, 0.22);
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background: #050807;
   }
 
   html {
     font-family: var(--font-sans);
-    background-color: var(--bg-canvas);
     color: var(--text-primary);
     color-scheme: dark;
   }
 
   body {
-    background-color: var(--bg-canvas);
+    background-color: #050807;
     color: var(--text-primary);
     overflow-x: hidden;
+    background-image:
+      radial-gradient(ellipse at 72% -18%, rgba(0, 245, 160, 0.10), transparent 42%),
+      radial-gradient(ellipse at 0% 55%, rgba(0, 130, 90, 0.055), transparent 35%),
+      linear-gradient(rgba(255, 255, 255, 0.012) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.012) 1px, transparent 1px);
+    background-size: auto, auto, 42px 42px, 42px 42px;
   }
 
-  h1, h2, h3, h4, .font-display {
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
     font-family: var(--font-display);
   }
 
-  .font-mono, .tabular-nums {
+  .font-mono,
+  .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
@@ -44,22 +62,24 @@
     font-family: var(--font-mono);
   }
 
+  button,
+  input,
+  select,
+  textarea {
+    transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+  }
+
+  button:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #00D68F;
+    outline: 2px solid #00f5a0;
     outline-offset: 2px;
-  }
-}
-
-/* Smooth reduced-motion support */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
   }
 }
 
@@ -70,14 +90,198 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #080B0A;
+  background: #050807;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #25332B;
+  background: rgba(85, 125, 105, 0.35);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #354A3E;
+  background: rgba(0, 245, 160, 0.45);
 }
+
+/* GUANY IQ BOT — FUTURE TERMINAL UI */
+header.sticky {
+  background: rgba(5, 10, 8, 0.88) !important;
+  border-color: rgba(0, 245, 160, 0.15) !important;
+  backdrop-filter: blur(22px);
+  box-shadow: 0 8px 35px rgba(0, 0, 0, 0.22);
+}
+
+main {
+  animation: guany-enter 0.32s ease both;
+}
+
+.dashboard-workspace {
+  gap: 1rem !important;
+}
+
+.terminal-panel,
+.execution-bar,
+.chart-panel,
+.decision-panel {
+  background: linear-gradient(145deg, rgba(13, 23, 18, 0.96), rgba(7, 13, 11, 0.99));
+  border: 1px solid rgba(105, 155, 125, 0.20);
+  border-radius: 14px;
+  box-shadow: 0 14px 42px rgba(0, 0, 0, 0.22), inset 0 1px rgba(255, 255, 255, 0.025);
+}
+
+.execution-bar {
+  padding: 12px 16px;
+}
+
+.chart-panel {
+  min-height: 460px;
+}
+
+.decision-panel {
+  position: relative;
+  overflow: hidden;
+}
+
+.decision-panel:before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(0, 245, 160, 0.65), transparent);
+}
+
+.chart-panel > div:first-child {
+  background: rgba(4, 10, 7, 0.55);
+}
+
+select,
+input:not([type='checkbox']):not([type='radio']):not([type='range']),
+textarea {
+  background-color: #0b1510;
+  border-color: rgba(112, 155, 130, 0.24);
+  border-radius: 9px;
+}
+
+.execution-bar button {
+  border-radius: 9px;
+  letter-spacing: 0.01em;
+}
+
+.execution-bar button:first-child {
+  box-shadow: 0 0 20px rgba(0, 245, 160, 0.16);
+}
+
+@keyframes guany-enter {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 1023px) {
+  .chart-panel {
+    min-height: 360px;
+  }
+  .execution-bar {
+    gap: 10px;
+  }
+  main {
+    padding-top: 12px !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .chart-panel {
+    min-height: 320px;
+  }
+  .execution-bar {
+    padding: 12px;
+  }
+  .execution-bar button {
+    min-width: 0;
+    padding-inline: 10px;
+    font-size: 11px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  main {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* GUANY IQ BOT — LOGIN PORTAL ACCENTS */
+.guany-login-canvas {
+  background-color: #020805;
+  background-image:
+    radial-gradient(ellipse 65% 48% at 24% 46%, rgba(0, 255, 145, 0.09), transparent 62%),
+    radial-gradient(ellipse 50% 45% at 84% 28%, rgba(0, 168, 107, 0.08), transparent 60%),
+    linear-gradient(rgba(0, 255, 145, 0.018) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 255, 145, 0.018) 1px, transparent 1px);
+  background-size: auto, auto, 48px 48px, 48px 48px;
+}
+
+.guany-login-card {
+  position: relative;
+  background: linear-gradient(160deg, rgba(6, 17, 11, 0.9), rgba(3, 10, 7, 0.94));
+  border: 1px solid rgba(0, 255, 145, 0.34);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.55),
+    0 0 38px rgba(0, 255, 145, 0.07),
+    inset 0 1px rgba(0, 255, 145, 0.16);
+  backdrop-filter: blur(20px);
+}
+
+.login-input-bare {
+  background-color: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+@keyframes guany-hud-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.guany-hud-spin {
+  animation: guany-hud-rotate 18s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .guany-hud-spin {
+    animation: none;
+  }
+}
+
+.guany-auto-panel {
+  background: linear-gradient(155deg, rgba(8, 19, 13, 0.94), rgba(4, 10, 7, 0.98));
+  border: 1px solid rgba(0, 255, 145, 0.22);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.38),
+    inset 0 1px rgba(0, 255, 145, 0.08);
+}
+
+.guany-config-select {
+  background-color: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+

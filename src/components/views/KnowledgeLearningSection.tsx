@@ -30,20 +30,19 @@ export function KnowledgeLearningSection({
 
   return (
     <div className="space-y-5">
-      {/* Module Quick Selector & Transparency Note */}
-      <section className="bg-[#101512] border border-[#25332B] rounded-lg p-4 sm:p-5 space-y-4">
+      <section className="terminal-panel rounded-lg p-4 sm:p-5 space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
-            <h2 className="font-display text-base font-semibold text-[#F2F7F4]">
+            <h2 className="font-display text-base font-semibold text-[#EAF7F0]">
               BASE DE CONHECIMENTO — A Lógica do Preço
             </h2>
-            <p className="text-xs text-[#8C9B92] mt-0.5">
+            <p className="text-xs text-[#82958B] mt-0.5">
               Consulte as regras matemáticas, condições de validação e exemplos utilizados pelo motor de análise.
             </p>
           </div>
 
           <div className="relative w-full md:w-72">
-            <Search className="w-4 h-4 text-[#8C9B92] absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-[#82958B] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="search"
               value={searchQuery}
@@ -52,20 +51,19 @@ export function KnowledgeLearningSection({
                 setSearchQuery(e.target.value);
               }}
               placeholder="Pesquisar conceito ou regra..."
-              className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-lg bg-[#161E19] border border-[#25332B] text-xs text-[#F2F7F4] placeholder-[#8C9B92]"
+              className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] text-xs text-[#EAF7F0] placeholder-[#82958B]"
             />
           </div>
         </div>
 
-        {/* Module Shortcuts */}
         <div className="flex flex-wrap gap-1.5">
           <button
             type="button"
             onClick={() => setSelectedConceptId(null)}
             className={`px-3 py-1.5 rounded text-xs font-medium border transition-colors ${
               selectedConceptId === null
-                ? 'bg-[#00D68F] text-[#080B0A] border-[#00D68F] font-semibold'
-                : 'bg-[#161E19] text-[#8C9B92] border-[#25332B] hover:text-[#F2F7F4]'
+                ? 'bg-[#00FF88] text-[#050807] border-[#00FF88] font-semibold'
+                : 'bg-[#101a16] text-[#82958B] border-[rgba(85,125,105,0.22)] hover:text-[#EAF7F0]'
             }`}
           >
             Todos os Módulos
@@ -80,8 +78,8 @@ export function KnowledgeLearningSection({
               }}
               className={`px-3 py-1.5 rounded text-xs font-medium border transition-colors ${
                 selectedConceptId === item.conceptId
-                  ? 'bg-[#00D68F] text-[#080B0A] border-[#00D68F] font-semibold'
-                  : 'bg-[#161E19] text-[#8C9B92] border-[#25332B] hover:text-[#F2F7F4]'
+                  ? 'bg-[#00FF88] text-[#050807] border-[#00FF88] font-semibold'
+                  : 'bg-[#101a16] text-[#82958B] border-[rgba(85,125,105,0.22)] hover:text-[#EAF7F0]'
               }`}
             >
               {item.label}
@@ -89,11 +87,10 @@ export function KnowledgeLearningSection({
           ))}
         </div>
 
-        {/* Honest learning scope note */}
-        <div className="p-3 rounded-lg bg-[#161E19] border border-[#25332B] flex items-start gap-2.5 text-xs text-[#8C9B92]">
+        <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] flex items-start gap-2.5 text-xs text-[#82958B]">
           <Info className="w-4 h-4 text-[#F5C451] shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <span className="text-[#F2F7F4] font-medium">Transparência do Sistema: </span>
+            <span className="text-[#EAF7F0] font-medium">Transparência do Sistema: </span>
             As estatísticas abaixo registam o desempenho real dos padrões após liquidação na corretora. O robô não altera automaticamente a metodologia nem simula autoaprendizagem autónoma.
           </p>
         </div>

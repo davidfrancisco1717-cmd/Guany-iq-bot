@@ -64,7 +64,7 @@ export function CandlestickChart({
   // Zoom (visible candle count: 24 to 120) & historical pan offset (candles from latest)
   const [visibleCount, setVisibleCount] = useState<number>(64);
   const [panOffset, setPanOffset] = useState<number>(0);
-  const [showLegend, setShowLegend] = useState<boolean>(true);
+  const [showLegend, setShowLegend] = useState<boolean>(false);
   const dragStartRef = useRef<{ x: number; startOffset: number } | null>(null);
 
   useEffect(() => {
@@ -119,11 +119,11 @@ export function CandlestickChart({
     const plotH = Math.max(40, h - padTop - padBottom);
 
     // Terminal Deep Black background
-    ctx.fillStyle = '#080B0A';
+    ctx.fillStyle = '#050807';
     ctx.fillRect(0, 0, w, h);
 
     if (visibleCandles.length === 0) {
-      ctx.fillStyle = '#8C9B92';
+      ctx.fillStyle = '#82958B';
       ctx.font = '13px "DM Sans", sans-serif';
       ctx.textAlign = 'center';
       const brokerName = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
@@ -164,10 +164,10 @@ export function CandlestickChart({
     const decimals = maxPrice < 5 ? 5 : maxPrice < 200 ? 3 : 2;
 
     // Grid lines
-    ctx.strokeStyle = 'rgba(37, 51, 43, 0.75)';
+    ctx.strokeStyle = 'rgba(85, 125, 105, 0.22)';
     ctx.lineWidth = 1;
     ctx.font = '10.5px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#8C9B92';
+    ctx.fillStyle = '#82958B';
     ctx.textAlign = 'left';
 
     const gridRows = 5;
@@ -188,9 +188,9 @@ export function CandlestickChart({
         const yBot = Math.min(h - padBottom, yFor(ob.low));
         if (yBot <= yTop) continue;
         ctx.fillStyle =
-          ob.type === 'BULLISH_OB' ? 'rgba(0, 214, 143, 0.09)' : 'rgba(255, 77, 90, 0.09)';
+          ob.type === 'BULLISH_OB' ? 'rgba(0, 255, 136, 0.08)' : 'rgba(255, 70, 85, 0.08)';
         ctx.fillRect(padLeft, yTop, plotW, yBot - yTop);
-        ctx.fillStyle = ob.type === 'BULLISH_OB' ? '#00D68F' : '#FF4D5A';
+        ctx.fillStyle = ob.type === 'BULLISH_OB' ? '#00FF88' : '#FF4655';
         ctx.font = '600 9px "JetBrains Mono", monospace';
         ctx.fillText(ob.type === 'BULLISH_OB' ? 'OB+' : 'OB-', padLeft + 6, yTop + 10);
       }
@@ -497,12 +497,12 @@ export function CandlestickChart({
       }
     }
 
-    // Candlesticks (#00D68F up, #FF4D5A down)
+    // Candlesticks (#00FF88 up, #FF4655 down)
     for (let i = 0; i < visibleCandles.length; i++) {
       const c = visibleCandles[i];
       const cx = padLeft + i * stepX + stepX / 2;
       const isUp = c.close >= c.open;
-      const color = isUp ? '#00D68F' : '#FF4D5A';
+      const color = isUp ? '#00FF88' : '#FF4655';
 
       const yHigh = yFor(c.max);
       const yLow = yFor(c.min);
@@ -535,7 +535,7 @@ export function CandlestickChart({
         }
         ctx.stroke();
       };
-      drawLine(ema9, 'rgba(0, 214, 143, 0.65)');
+      drawLine(ema9, 'rgba(0, 245, 160, 0.65)');
       drawLine(ema21, 'rgba(245, 196, 81, 0.72)');
     }
 
@@ -543,7 +543,7 @@ export function CandlestickChart({
     const liveLast = candles[candles.length - 1];
     const lastY = yFor(liveLast.close);
     if (lastY >= padTop && lastY <= h - padBottom) {
-      ctx.strokeStyle = '#00D68F';
+      ctx.strokeStyle = '#00FF88';
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
@@ -552,9 +552,9 @@ export function CandlestickChart({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.fillStyle = '#00D68F';
+      ctx.fillStyle = '#00FF88';
       ctx.fillRect(w - padRight + 2, lastY - 9, padRight - 6, 18);
-      ctx.fillStyle = '#080B0A';
+      ctx.fillStyle = '#050807';
       ctx.font = '700 10.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'left';
       ctx.fillText(liveLast.close.toFixed(decimals), w - padRight + 6, lastY + 4);
@@ -612,16 +612,16 @@ export function CandlestickChart({
   return (
     <div ref={containerRef} className="w-full relative select-none">
       {/* Chart Toolbar: Zoom, History Pan, Legend Toggle, OHLC */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-b border-[#25332B] bg-[#101512] text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-[rgba(85,125,105,0.2)] bg-[#0A100E] text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono font-semibold text-[#F2F7F4] mr-1">{asset}</span>
+          <span className="font-mono font-semibold text-[#EAF7F0] mr-1">{asset}</span>
 
           <button
             type="button"
             onClick={() => setVisibleCount((c) => Math.max(24, c - 12))}
             aria-label="Aumentar zoom do gráfico"
             title="Zoom +"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[#25332B] bg-[#161E19] text-[#F2F7F4] hover:border-[#00D68F]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] hover:border-[#00F5A0]/60 flex items-center justify-center"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -630,7 +630,7 @@ export function CandlestickChart({
             onClick={() => setVisibleCount((c) => Math.min(120, c + 12))}
             aria-label="Reduzir zoom do gráfico"
             title="Zoom -"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[#25332B] bg-[#161E19] text-[#F2F7F4] hover:border-[#00D68F]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] hover:border-[#00F5A0]/60 flex items-center justify-center"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -640,7 +640,7 @@ export function CandlestickChart({
             onClick={() => setPanOffset((p) => Math.min(maxOffset, p + 12))}
             aria-label="Recuar no histórico"
             title="Recuar histórico"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[#25332B] bg-[#161E19] text-[#F2F7F4] disabled:opacity-35 hover:border-[#00D68F]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] disabled:opacity-35 hover:border-[#00F5A0]/60 flex items-center justify-center"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
@@ -650,7 +650,7 @@ export function CandlestickChart({
             onClick={() => setPanOffset((p) => Math.max(0, p - 12))}
             aria-label="Avançar no histórico"
             title="Avançar histórico"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[#25332B] bg-[#161E19] text-[#F2F7F4] disabled:opacity-35 hover:border-[#00D68F]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] disabled:opacity-35 hover:border-[#00F5A0]/60 flex items-center justify-center"
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
@@ -658,7 +658,7 @@ export function CandlestickChart({
             <button
               type="button"
               onClick={() => setPanOffset(0)}
-              className="min-h-[32px] px-2.5 rounded border border-[#00D68F]/50 bg-[#00D68F]/10 text-[#00D68F] font-mono text-[11px] flex items-center gap-1"
+              className="min-h-[32px] px-2.5 rounded border border-[#00F5A0]/50 bg-[#00F5A0]/10 text-[#00F5A0] font-mono text-[11px] flex items-center gap-1"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Tempo Real</span>
@@ -668,15 +668,15 @@ export function CandlestickChart({
           <button
             type="button"
             onClick={() => setShowLegend((s) => !s)}
-            className="min-h-[32px] px-2.5 rounded border border-[#25332B] bg-[#161E19] text-[#8C9B92] hover:text-[#F2F7F4] text-[11px] font-medium"
+            className="min-h-[32px] px-2.5 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#82958B] hover:text-[#EAF7F0] text-[11px] font-medium"
           >
             {showLegend ? 'Ocultar Legendas' : 'Legendas'}
           </button>
         </div>
 
         {hoveredCandle ? (
-          <div className="font-mono text-[11px] text-[#F2F7F4] flex flex-wrap items-center gap-2.5 tabular-nums">
-            <span className="text-[#8C9B92]">
+          <div className="font-mono text-[11px] text-[#EAF7F0] flex flex-wrap items-center gap-2.5 tabular-nums">
+            <span className="text-[#82958B]">
               {new Date(hoveredCandle.from * 1000).toLocaleTimeString('pt-PT', {
                 hour: '2-digit',
                 minute: '2-digit',
@@ -688,20 +688,20 @@ export function CandlestickChart({
             <span>F: {hoveredCandle.close.toFixed(decimals)}</span>
           </div>
         ) : (
-          <span className="font-mono text-[11px] text-[#8C9B92] tabular-nums">
+          <span className="font-mono text-[11px] text-[#82958B] tabular-nums">
             {visibleCandles.length} velas · {clampedOffset === 0 ? 'Ao vivo' : `-${clampedOffset} velas`}
           </span>
         )}
       </div>
 
       {showLegend && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3 sm:px-4 py-2 border-b border-[#25332B]/70 bg-[#080B0A] text-[11px] text-[#8C9B92]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3 sm:px-4 py-2 border-b border-[rgba(85,125,105,0.2)] bg-[#050807] text-[11px] text-[#82958B]">
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-xs bg-[#00D68F] inline-block" />
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#00FF88] inline-block" />
             Defesa Compra / 1º Registo (1R) / Dupla Posição (DP)
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-xs bg-[#FF4D5A] inline-block" />
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#FF4655] inline-block" />
             Defesa Venda / Lote Vendedor / 1R Venda
           </span>
           <span className="flex items-center gap-1.5">
@@ -710,7 +710,7 @@ export function CandlestickChart({
           </span>
           {visualPrefs.showAuxIndicatorsOnChart && (
             <span className="flex items-center gap-1.5">
-              <span className="w-3 h-0.5 bg-[#00D68F]/70 inline-block" />
+              <span className="w-3 h-0.5 bg-[#00F5A0]/70 inline-block" />
               EMA 9 &amp; EMA 21 (Aux)
             </span>
           )}

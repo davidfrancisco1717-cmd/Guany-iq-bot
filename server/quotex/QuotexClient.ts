@@ -8,17 +8,39 @@ import type {
   BrokerId,
   Candle,
   ConnectionStatus,
+  ForexDirection,
   TradeDirection,
 } from '../../shared/types.ts';
 import type {
+  AssetAvailabilityCheck,
   BinaryOrderResult,
   BrokerClient,
+  BrokerForexPositionUpdate,
   BrokerLoginResult,
+  CfdAvailabilityCheck,
+  ForexOrderResult,
   OrderSettlement,
 } from '../broker/BrokerClient.ts';
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const ASSET_AVAILABILITY_TTL_MS = 15_000;
+const ASSET_AVAILABILITY_HARD_STALE_MS = 45_000;
+
+function isUnavailableRejectionMessage(reason: string): boolean {
+  const lower = reason.toLowerCase();
+  return (
+    lower.includes('not available') ||
+    lower.includes('unavailable') ||
+    lower.includes('indispon') ||
+    lower.includes('closed') ||
+    lower.includes('fechado') ||
+    lower.includes('suspended') ||
+    lower.includes('suspenso') ||
+    lower.includes('disabled') ||
+    lower.includes('cannot purchase')
+  );
+}
 
 const QUOTEX_BASE_URL = 'https://qxbroker.com';
 const QUOTEX_WS_ENDPOINTS = [
@@ -179,6 +201,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
   private serverTimestampSec: number = Math.floor(Date.now() / 1000);
   private balances: BrokerBalance[] = [];
   private activeBalanceId: number | null = null;
+  private activeTournamentId = 0;
   private accountMode: AccountMode = 'PRACTICE';
   private userEmail = '';
   private userName = '';
@@ -190,6 +213,8 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
 
   private pendingBinaryEvent: string | null = null;
   private assetsCache = new Map<string, AssetMarketInfo>();
+  private initDataFetchedAt = 0;
+  private initRefreshInFlight: Promise<{ ok: boolean; assets: AssetMarketInfo[] }> | null = null;
   private subscribedCandles = new Set<string>();
   private liveCandleBuffers = new Map<string, Candle>();
 
@@ -201,7 +226,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     intervalSeconds: number;
     waiter: PendingWaiter<Candle[]>;
   }> = [];
-  private orderWaiters = new Map<string, PendingWaiter<BinaryOrderResult>>();
+  private orderWaiters = new Map<string, PendingWaiter<BinaryOrderResult> & { asset: string }>();
   private activeOrderQueue: string[] = [];
 
   constructor() {
@@ -455,7 +480,11 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
   }
 
   getActiveBalance(): BrokerBalance | null {
-    return this.balances.find((b) => b.id === this.activeBalanceId) ?? null;
+    return (
+      this.balances.find((b) => b.id === this.activeBalanceId && b.mode === this.accountMode) ??
+      this.balances.find((b) => b.id === this.activeBalanceId) ??
+      null
+    );
   }
 
   getAccountMode(): AccountMode {
@@ -478,7 +507,13 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         category: inferCategory(name),
         isOpen: false,
         payoutPercent: null,
-        optionType: 'closed',
+        optionType: 'unknown',
+        availabilityStatus: 'UNKNOWN',
+        availabilityReason: 'A aguardar informação de disponibilidade da Quotex.',
+        binarySupported: true,
+        cfdSupported: false,
+        cfdAvailabilityStatus: 'UNAVAILABLE',
+        cfdReason: 'A Quotex opera apenas Opções Binárias; Forex CFD não é suportado.',
       };
     });
   }
@@ -522,6 +557,9 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     }
     this.subscribedCandles.clear();
     this.liveCandleBuffers.clear();
+    this.assetsCache.clear();
+    this.initDataFetchedAt = 0;
+    this.initRefreshInFlight = null;
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
@@ -534,22 +572,32 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     this.sessionToken = null;
     this.balances = [];
     this.activeBalanceId = null;
+    this.activeTournamentId = 0;
     this.setStatus('DISCONNECTED');
   }
 
-  switchAccountMode(mode: AccountMode): BrokerBalance {
-    const targetType = mode === 'REAL' ? 1 : 4;
-    const found = this.balances.find((b) => b.type === targetType);
+  switchAccountMode(mode: AccountMode, balanceId?: number): BrokerBalance {
+    const targetType = mode === 'REAL' ? 1 : mode === 'TOURNAMENT' ? 2 : 4;
+    const found =
+      balanceId !== undefined
+        ? this.balances.find((b) => b.type === targetType && b.id === balanceId)
+        : this.balances.find((b) => b.type === targetType);
     if (!found) {
+      if (mode === 'TOURNAMENT') {
+        throw new Error(
+          'Nenhuma conta de torneio inscrita encontrada na sessão da Quotex. Inscreva-se num torneio na corretora primeiro.',
+        );
+      }
       throw new Error(`Conta ${mode} não encontrada no perfil da Quotex.`);
     }
     this.activeBalanceId = found.id;
     this.accountMode = mode;
+    this.activeTournamentId = mode === 'TOURNAMENT' ? Number(found.tournamentId ?? found.id) : 0;
     if (this.sessionToken && this.ws?.readyState === WebSocket.OPEN) {
       this.sendSocketEvent('authorization', {
         session: this.sessionToken,
-        isDemo: mode === 'REAL' ? 0 : 1,
-        tournamentId: 0,
+        isDemo: mode === 'PRACTICE' ? 1 : 0,
+        tournamentId: this.activeTournamentId,
       });
     }
     this.emit('balancesUpdated', this.balances);
@@ -583,25 +631,194 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     }
   }
 
-  async refreshInitializationData(): Promise<AssetMarketInfo[]> {
+  private fetchInitializationDataInternal(): Promise<{ ok: boolean; assets: AssetMarketInfo[] }> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, assets: this.getCachedAssets() });
+    }
+    if (this.initRefreshInFlight) {
+      return this.initRefreshInFlight;
+    }
+
+    const promise = new Promise<{ ok: boolean; assets: AssetMarketInfo[] }>((resolve) => {
+      const timer = setTimeout(() => {
+        this.initDataWaiter = null;
+        this.initRefreshInFlight = null;
+        resolve({ ok: false, assets: this.getCachedAssets() });
+      }, 5500);
+
+      this.initDataWaiter = {
+        resolve: (assets) => {
+          this.initRefreshInFlight = null;
+          resolve({ ok: true, assets });
+        },
+        reject: () => {
+          this.initRefreshInFlight = null;
+          resolve({ ok: false, assets: this.getCachedAssets() });
+        },
+        timer,
+      };
+
+      try {
+        this.sendSocketEvent('instruments/list', {});
+      } catch {
+        clearTimeout(timer);
+        this.initDataWaiter = null;
+        this.initRefreshInFlight = null;
+        resolve({ ok: false, assets: this.getCachedAssets() });
+      }
+    });
+
+    this.initRefreshInFlight = promise;
+    return promise;
+  }
+
+  async refreshInitializationData(force = false): Promise<AssetMarketInfo[]> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return this.getCachedAssets();
     }
-    if (this.assetsCache.size > 0) {
+    if (!force && this.assetsCache.size > 0 && Date.now() - this.initDataFetchedAt < 5_000) {
       return this.getCachedAssets();
     }
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.initDataWaiter = null;
-        resolve(this.getCachedAssets());
-      }, 5000);
-      this.initDataWaiter = {
-        resolve,
-        reject: () => resolve(this.getCachedAssets()),
-        timer,
+    const res = await this.fetchInitializationDataInternal();
+    return res.assets;
+  }
+
+  private evaluateCachedAssetAvailability(asset: string): AssetAvailabilityCheck {
+    const now = Date.now();
+    if (this.status !== 'CONNECTED' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return {
+        asset,
+        available: false,
+        status: 'UNKNOWN',
+        reason: 'Ligação WebSocket com a Quotex indisponível para validar o ativo.',
+        optionType: 'unknown',
+        payoutPercent: null,
+        checkedAt: now,
       };
-      this.sendSocketEvent('instruments/list', {});
+    }
+
+    if (this.assetsCache.size === 0 || this.initDataFetchedAt === 0) {
+      return {
+        asset,
+        available: false,
+        status: 'UNKNOWN',
+        reason: `A Quotex ainda não forneceu dados de disponibilidade para ${asset} (estado desconhecido).`,
+        optionType: 'unknown',
+        payoutPercent: null,
+        checkedAt: now,
+      };
+    }
+
+    if (now - this.initDataFetchedAt > ASSET_AVAILABILITY_HARD_STALE_MS) {
+      return {
+        asset,
+        available: false,
+        status: 'UNKNOWN',
+        reason: `Informação de disponibilidade de ${asset} desatualizada na Quotex (estado desconhecido).`,
+        optionType: 'unknown',
+        payoutPercent: null,
+        checkedAt: now,
+      };
+    }
+
+    const info = this.assetsCache.get(asset);
+    if (!info || info.availabilityStatus === 'UNKNOWN') {
+      return {
+        asset,
+        available: false,
+        status: 'UNKNOWN',
+        reason:
+          info?.availabilityReason ||
+          `A Quotex não forneceu informação de disponibilidade para ${asset} (estado desconhecido).`,
+        optionType: 'unknown',
+        payoutPercent: null,
+        checkedAt: now,
+        assetInfo: info,
+      };
+    }
+
+    if (!info.isOpen || info.availabilityStatus === 'UNAVAILABLE') {
+      return {
+        asset,
+        available: false,
+        status: 'UNAVAILABLE',
+        reason: info.availabilityReason || `Ativo ${asset} fechado ou indisponível na Quotex neste momento.`,
+        optionType: 'closed',
+        payoutPercent: null,
+        checkedAt: now,
+        assetInfo: info,
+      };
+    }
+
+    return {
+      asset,
+      available: true,
+      status: 'AVAILABLE',
+      reason: `Ativo ${asset} disponível na Quotex.`,
+      optionType: 'binary',
+      payoutPercent: info.payoutPercent,
+      checkedAt: now,
+      assetInfo: info,
+    };
+  }
+
+  async verifyAssetAvailability(
+    asset: string,
+    _durationMinutes: number,
+    options?: { forceRefresh?: boolean; allowDigitalFallback?: boolean },
+  ): Promise<AssetAvailabilityCheck> {
+    const now = Date.now();
+    if (this.status !== 'CONNECTED' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return {
+        asset,
+        available: false,
+        status: 'UNKNOWN',
+        reason: 'Ligação WebSocket com a Quotex indisponível para validar o ativo.',
+        optionType: 'unknown',
+        payoutPercent: null,
+        checkedAt: now,
+      };
+    }
+
+    const needsRefresh =
+      Boolean(options?.forceRefresh) ||
+      this.assetsCache.size === 0 ||
+      this.initDataFetchedAt === 0 ||
+      now - this.initDataFetchedAt > ASSET_AVAILABILITY_TTL_MS;
+
+    if (needsRefresh) {
+      const res = await this.fetchInitializationDataInternal();
+      if (options?.forceRefresh && !res.ok) {
+        return {
+          asset,
+          available: false,
+          status: 'UNKNOWN',
+          reason: `Não foi possível revalidar em tempo real a disponibilidade de ${asset} na Quotex (estado desconhecido).`,
+          optionType: 'unknown',
+          payoutPercent: null,
+          checkedAt: Date.now(),
+        };
+      }
+    }
+
+    return this.evaluateCachedAssetAvailability(asset);
+  }
+
+  markAssetUnavailable(asset: string, reason: string): void {
+    const existing = this.assetsCache.get(asset);
+    const now = Date.now();
+    this.assetsCache.set(asset, {
+      id: existing?.id ?? 0,
+      name: asset,
+      category: existing?.category ?? inferCategory(asset),
+      isOpen: false,
+      payoutPercent: null,
+      optionType: 'closed',
+      availabilityStatus: 'UNAVAILABLE',
+      availabilityReason: reason,
+      lastCheckedAt: now,
     });
+    this.emit('assetsUpdated', this.getCachedAssets());
   }
 
   subscribeCandles(activeName: string, sizeSeconds: number): void {
@@ -661,10 +878,26 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       return { success: false, rejectionReason: 'WebSocket Quotex desconectado.' };
     }
 
+    const guardCheck = this.evaluateCachedAssetAvailability(params.asset);
+    if (!guardCheck.available) {
+      return {
+        success: false,
+        rejectionReason: guardCheck.reason,
+      };
+    }
+
     const reqId = this.nextRequestId('qx');
     const symbol = toQuotexAssetSymbol(params.asset);
     const durationSec = params.durationMinutes * 60;
-    const isDemo = this.accountMode === 'REAL' ? 0 : 1;
+    const isDemo = this.accountMode === 'PRACTICE' ? 1 : 0;
+    const tournamentId = this.accountMode === 'TOURNAMENT' ? this.activeTournamentId : 0;
+
+    if (this.accountMode === 'TOURNAMENT' && tournamentId <= 0) {
+      return {
+        success: false,
+        rejectionReason: 'Conta de torneio não selecionada ou sem ID de torneio ativo na Quotex.',
+      };
+    }
 
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -677,6 +910,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       }, 8000);
 
       this.orderWaiters.set(reqId, {
+        asset: params.asset,
         resolve,
         reject: (err) => resolve({ success: false, rejectionReason: err.message }),
         timer,
@@ -689,7 +923,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         time: durationSec,
         action: params.direction.toLowerCase(),
         isDemo,
-        tournamentId: 0,
+        tournamentId,
         requestId: reqId,
         optionType: 100,
       });
@@ -699,6 +933,48 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
   queryBetInfo(_orderId: string): Promise<OrderSettlement | null> {
     // Quotex envia liquidações por evento WebSocket (s_orders/close)
     return Promise.resolve(null);
+  }
+
+  async verifyCfdAvailability(asset: string): Promise<CfdAvailabilityCheck> {
+    return {
+      asset,
+      available: false,
+      status: 'UNAVAILABLE',
+      reason: 'A Quotex disponibiliza apenas Opções Binárias. Forex CFD não é suportado nesta corretora.',
+      availableLeverages: [],
+      minAmount: null,
+      checkedAt: Date.now(),
+    };
+  }
+
+  async openForexCfdOrder(_params: {
+    asset: string;
+    direction: ForexDirection;
+    amount: number;
+    leverage: number;
+    stopLossPrice: number;
+    takeProfitPrice: number;
+  }): Promise<ForexOrderResult> {
+    return {
+      success: false,
+      rejectionReason: 'Execução Forex CFD indisponível: a corretora Quotex suporta apenas Opções Binárias.',
+    };
+  }
+
+  async closeForexCfdPosition(_positionId: string): Promise<{
+    success: boolean;
+    closePrice?: number | null;
+    realizedPnl?: number | null;
+    reason?: string;
+  }> {
+    return {
+      success: false,
+      reason: 'Forex CFD não suportado pela Quotex.',
+    };
+  }
+
+  async refreshForexPositions(): Promise<BrokerForexPositionUpdate[]> {
+    return [];
   }
 
   private setStatus(next: ConnectionStatus): void {
@@ -880,18 +1156,25 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       this.authWaiter = { resolve, reject, timer };
       this.sendSocketEvent('authorization', {
         session,
-        isDemo: mode === 'REAL' ? 0 : 1,
-        tournamentId: 0,
+        isDemo: mode === 'PRACTICE' ? 1 : 0,
+        tournamentId: mode === 'TOURNAMENT' ? this.activeTournamentId : 0,
       });
     });
   }
 
-  private selectBalanceForMode(mode: AccountMode): void {
-    const targetType = mode === 'REAL' ? 1 : 4;
-    const match = this.balances.find((b) => b.type === targetType) ?? this.balances[0];
+  private selectBalanceForMode(mode: AccountMode, preferredBalanceId?: number): void {
+    const targetType = mode === 'REAL' ? 1 : mode === 'TOURNAMENT' ? 2 : 4;
+    const match =
+      (preferredBalanceId !== undefined
+        ? this.balances.find((b) => b.mode === mode && b.id === preferredBalanceId)
+        : undefined) ??
+      this.balances.find((b) => b.type === targetType) ??
+      this.balances[0];
     if (match) {
       this.activeBalanceId = match.id;
       this.accountMode = match.mode;
+      this.activeTournamentId =
+        match.mode === 'TOURNAMENT' ? Number(match.tournamentId ?? match.id) : 0;
     }
   }
 
@@ -987,14 +1270,30 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     if (event === 's_balance/list' || event === 'balance') {
       const parsed = this.extractBalancesFromPayload(data);
       if (parsed.length > 0) {
-        this.balances = parsed;
+        const hasTournament = parsed.some((b) => b.mode === 'TOURNAMENT');
+        const preservedTournaments = hasTournament
+          ? []
+          : this.balances.filter((b) => b.mode === 'TOURNAMENT');
+        this.balances = [...parsed, ...preservedTournaments];
         if (this.balancesWaiter) {
           clearTimeout(this.balancesWaiter.timer);
           const w = this.balancesWaiter;
           this.balancesWaiter = null;
-          w.resolve(parsed);
+          w.resolve(this.balances);
         }
-        this.emit('balancesUpdated', parsed);
+        this.emit('balancesUpdated', this.balances);
+      }
+      return;
+    }
+
+    if (event === 'tournaments' || event === 's_tournaments' || event === 's_tournaments/list') {
+      const parsedTournaments = this.extractBalancesFromPayload(data).filter(
+        (b) => b.mode === 'TOURNAMENT',
+      );
+      if (parsedTournaments.length > 0) {
+        const nonTournament = this.balances.filter((b) => b.mode !== 'TOURNAMENT');
+        this.balances = [...nonTournament, ...parsedTournaments];
+        this.emit('balancesUpdated', this.balances);
       }
       return;
     }
@@ -1034,9 +1333,13 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           if (obj.id !== undefined && obj.id !== null) {
             waiter.resolve({ success: true, orderId: String(obj.id) });
           } else {
+            const reason = String(obj.error || obj.message || 'Ordem rejeitada pela Quotex.');
+            if (isUnavailableRejectionMessage(reason)) {
+              this.markAssetUnavailable(waiter.asset, reason);
+            }
             waiter.resolve({
               success: false,
-              rejectionReason: String(obj.error || obj.message || 'Ordem rejeitada pela Quotex.'),
+              rejectionReason: reason,
             });
           }
         }
@@ -1069,49 +1372,131 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
   private extractBalancesFromPayload(data: unknown): BrokerBalance[] {
     const result: BrokerBalance[] = [];
     if (!data || typeof data !== 'object') return result;
+
+    const pushUnique = (bal: BrokerBalance) => {
+      const idx = result.findIndex((x) => x.mode === bal.mode && x.id === bal.id);
+      if (idx >= 0) result[idx] = bal;
+      else result.push(bal);
+    };
+
     const obj = data as Record<string, unknown>;
     const currency = String(obj.currency || 'USD');
 
     if (obj.demoBalance !== undefined) {
-      result.push({
+      pushUnique({
         id: 4,
         type: 4,
         mode: 'PRACTICE',
         amount: Number(obj.demoBalance ?? 0),
         currency,
+        label: 'Conta DEMO',
       });
     }
     if (obj.liveBalance !== undefined) {
-      result.push({
+      pushUnique({
         id: 1,
         type: 1,
         mode: 'REAL',
         amount: Number(obj.liveBalance ?? 0),
         currency,
+        label: 'Conta REAL',
       });
     }
-    if (result.length === 0 && obj.balance !== undefined) {
-      const isDemo = obj.isDemo !== undefined ? Boolean(obj.isDemo) : this.accountMode === 'PRACTICE';
-      result.push({
-        id: isDemo ? 4 : 1,
-        type: isDemo ? 4 : 1,
-        mode: isDemo ? 'PRACTICE' : 'REAL',
-        amount: Number(obj.balance ?? 0),
+
+    const rawTournamentId = Number(obj.tournamentId ?? obj.activeTournamentId ?? 0);
+    if (obj.tournamentBalance !== undefined && Number.isFinite(rawTournamentId) && rawTournamentId > 0) {
+      const tName = String(obj.tournamentName || `Torneio #${rawTournamentId}`);
+      pushUnique({
+        id: rawTournamentId,
+        type: 2,
+        mode: 'TOURNAMENT',
+        amount: Number(obj.tournamentBalance ?? 0),
         currency,
+        tournamentId: rawTournamentId,
+        tournamentName: tName,
+        label: tName,
       });
+    }
+
+    const rawTournaments = Array.isArray(obj.tournaments) ? obj.tournaments : [];
+    for (const item of rawTournaments) {
+      if (!item || typeof item !== 'object') continue;
+      const t = item as Record<string, unknown>;
+      const tId = Number(t.tournamentId ?? t.tournament_id ?? t.id ?? 0);
+      if (!Number.isFinite(tId) || tId <= 0) continue;
+      if (t.isEnrolled === false || t.enrolled === false) continue;
+      const tName = String(t.name || t.title || `Torneio #${tId}`);
+      pushUnique({
+        id: tId,
+        type: 2,
+        mode: 'TOURNAMENT',
+        amount: Number(t.balance ?? t.amount ?? t.currentBalance ?? 0),
+        currency: String(t.currency || currency),
+        tournamentId: tId,
+        tournamentName: tName,
+        label: tName,
+      });
+    }
+
+    if (result.length === 0 && !Array.isArray(data) && obj.balance !== undefined) {
+      const tId = Number(obj.tournamentId ?? 0);
+      if (Number.isFinite(tId) && tId > 0) {
+        const tName = String(obj.tournamentName || `Torneio #${tId}`);
+        pushUnique({
+          id: tId,
+          type: 2,
+          mode: 'TOURNAMENT',
+          amount: Number(obj.balance ?? 0),
+          currency,
+          tournamentId: tId,
+          tournamentName: tName,
+          label: tName,
+        });
+      } else {
+        const isDemo = obj.isDemo !== undefined ? Boolean(obj.isDemo) : this.accountMode === 'PRACTICE';
+        pushUnique({
+          id: isDemo ? 4 : 1,
+          type: isDemo ? 4 : 1,
+          mode: isDemo ? 'PRACTICE' : 'REAL',
+          amount: Number(obj.balance ?? 0),
+          currency,
+          label: isDemo ? 'Conta DEMO' : 'Conta REAL',
+        });
+      }
     }
 
     if (Array.isArray(data)) {
       for (const row of data) {
         if (!row || typeof row !== 'object') continue;
         const r = row as Record<string, unknown>;
+        const tId = Number(r.tournamentId ?? r.tournament_id ?? 0);
+        const isTournament =
+          (Number.isFinite(tId) && tId > 0) || Number(r.type) === 2 || Boolean(r.isTournament);
+        if (isTournament) {
+          if (r.isEnrolled === false || r.enrolled === false) continue;
+          const resolvedId = Number.isFinite(tId) && tId > 0 ? tId : Number(r.id ?? 0);
+          if (!Number.isFinite(resolvedId) || resolvedId <= 0) continue;
+          const tName = String(r.tournamentName ?? r.name ?? r.title ?? `Torneio #${resolvedId}`);
+          pushUnique({
+            id: resolvedId,
+            type: 2,
+            mode: 'TOURNAMENT',
+            amount: Number(r.balance ?? r.amount ?? r.currentBalance ?? 0),
+            currency: String(r.currency || currency),
+            tournamentId: resolvedId,
+            tournamentName: tName,
+            label: tName,
+          });
+          continue;
+        }
         const isDemo = Boolean(r.isDemo ?? r.demo);
-        result.push({
+        pushUnique({
           id: Number(r.id ?? (isDemo ? 4 : 1)),
           type: isDemo ? 4 : 1,
           mode: isDemo ? 'PRACTICE' : 'REAL',
           amount: Number(r.balance ?? r.amount ?? 0),
           currency: String(r.currency || currency),
+          label: isDemo ? 'Conta DEMO' : 'Conta REAL',
         });
       }
     }
@@ -1120,38 +1505,80 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
 
   private parseInstruments(data: unknown): AssetMarketInfo[] {
     if (!Array.isArray(data)) return this.getCachedAssets();
+    const now = Date.now();
     let idx = 1;
     for (const row of data) {
       if (Array.isArray(row) && typeof row[1] === 'string') {
         const rawSym = String(row[1]);
         const name = fromQuotexAssetSymbol(rawSym);
-        const isOpen = Boolean(row[14] ?? true);
+        const rawOpen = row[14];
+        const hasAvailability = typeof rawOpen === 'boolean' || typeof rawOpen === 'number';
+        const isOpen = hasAvailability ? Number(rawOpen) === 1 || rawOpen === true : false;
         const payout = typeof row[5] === 'number' ? Math.round(row[5]) : null;
+        const otc = name.endsWith('-OTC');
         this.assetsCache.set(name, {
           id: Number(row[0] ?? idx++),
           name,
-          category: inferCategory(name),
+          category: otc ? 'OTC' : inferCategory(name),
           isOpen,
           payoutPercent: isOpen ? payout : null,
-          optionType: isOpen ? 'binary' : 'closed',
+          optionType: !hasAvailability ? 'unknown' : isOpen ? 'binary' : 'closed',
+          availabilityStatus: !hasAvailability ? 'UNKNOWN' : isOpen ? 'AVAILABLE' : 'UNAVAILABLE',
+          availabilityReason: !hasAvailability
+            ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
+            : isOpen
+            ? 'Ativo disponível na Quotex.'
+            : 'Ativo fechado ou indisponível na Quotex neste momento.',
+          turboOpen: false,
+          binaryOpen: isOpen,
+          digitalOpen: false,
+          binaryPayoutPercent: isOpen ? payout : null,
+          supportedModalities: isOpen ? ['binary'] : [],
+          otc,
+          binarySupported: true,
+          cfdSupported: false,
+          cfdAvailabilityStatus: 'UNAVAILABLE',
+          cfdReason: 'Forex CFD não disponível na Quotex.',
+          lastCheckedAt: now,
         });
       } else if (row && typeof row === 'object') {
         const r = row as Record<string, unknown>;
         const rawSym = String(r.symbol || r.name || '');
         if (!rawSym) continue;
         const name = fromQuotexAssetSymbol(rawSym);
-        const isOpen = Boolean(r.isOpen ?? r.active ?? true);
+        const rawOpen = r.isOpen ?? r.active;
+        const hasAvailability = typeof rawOpen === 'boolean' || typeof rawOpen === 'number';
+        const isOpen = hasAvailability ? Number(rawOpen) === 1 || rawOpen === true : false;
         const payout = r.profit !== undefined ? Math.round(Number(r.profit)) : null;
+        const otc = name.endsWith('-OTC');
         this.assetsCache.set(name, {
           id: Number(r.id ?? idx++),
           name,
-          category: inferCategory(name),
+          category: otc ? 'OTC' : inferCategory(name),
           isOpen,
           payoutPercent: isOpen ? payout : null,
-          optionType: isOpen ? 'binary' : 'closed',
+          optionType: !hasAvailability ? 'unknown' : isOpen ? 'binary' : 'closed',
+          availabilityStatus: !hasAvailability ? 'UNKNOWN' : isOpen ? 'AVAILABLE' : 'UNAVAILABLE',
+          availabilityReason: !hasAvailability
+            ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
+            : isOpen
+            ? 'Ativo disponível na Quotex.'
+            : 'Ativo fechado ou indisponível na Quotex neste momento.',
+          turboOpen: false,
+          binaryOpen: isOpen,
+          digitalOpen: false,
+          binaryPayoutPercent: isOpen ? payout : null,
+          supportedModalities: isOpen ? ['binary'] : [],
+          otc,
+          binarySupported: true,
+          cfdSupported: false,
+          cfdAvailabilityStatus: 'UNAVAILABLE',
+          cfdReason: 'Forex CFD não disponível na Quotex.',
+          lastCheckedAt: now,
         });
       }
     }
+    this.initDataFetchedAt = now;
     return this.getCachedAssets();
   }
 

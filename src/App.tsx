@@ -6,6 +6,35 @@ import { LoginView } from './components/LoginView.tsx';
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
+  const [restoringSession, setRestoringSession] = useState(() => {
+    return Boolean(apiClient.restoreStoredToken());
+  });
+
+  useEffect(() => {
+    const storedToken = apiClient.getToken();
+    if (!storedToken) {
+      setRestoringSession(false);
+      return;
+    }
+    let active = true;
+    apiClient
+      .getState()
+      .then((restored) => {
+        if (active && restored?.authenticated) {
+          setSnapshot(restored);
+        }
+      })
+      .catch(() => {
+        apiClient.clearStoredToken();
+      })
+      .finally(() => {
+        if (active) setRestoringSession(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!snapshot?.authenticated || !apiClient.getToken()) return;
@@ -57,6 +86,20 @@ export default function App() {
     return cleanup;
   }, [snapshot?.authenticated]);
 
+  if (restoringSession) {
+    return (
+      <div className="min-h-screen bg-[#020805] text-[#EAF7F0] flex flex-col items-center justify-center px-4">
+        <div className="w-10 h-10 rounded-full border-2 border-[#00FF91]/25 border-t-[#00FF91] animate-spin mb-4" />
+        <p className="font-display text-sm font-semibold tracking-wide text-[#EAF7F0]">
+          GUANY IQ BOT
+        </p>
+        <p className="text-xs text-[#82958B] mt-1">
+          A restaurar sessão autenticada no servidor...
+        </p>
+      </div>
+    );
+  }
+
   if (!snapshot) {
     return <LoginView onAuthenticated={(initial) => setSnapshot(initial)} />;
   }
@@ -65,7 +108,10 @@ export default function App() {
     <DashboardView
       snapshot={snapshot}
       onSnapshotChange={(next) => setSnapshot(next)}
-      onLoggedOut={() => setSnapshot(null)}
+      onLoggedOut={() => {
+        apiClient.clearStoredToken();
+        setSnapshot(null);
+      }}
     />
   );
 }
