@@ -70,6 +70,8 @@ async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime
       realAccountConfirmed: Boolean(row.real_confirmed),
       demoValidated: Boolean(row.demo_validated),
       client,
+      isDuplicateEngineActive: (engine) =>
+        botManager.hasActiveEngineForUser(row.user_key, engine, rawToken),
     });
     botManager.registerRuntime(runtime);
     void runtime.primeChartCandles();
@@ -139,6 +141,8 @@ async function createConnectedSession(params: {
     realAccountConfirmed: false,
     demoValidated: false,
     client,
+    isDuplicateEngineActive: (engine) =>
+      botManager.hasActiveEngineForUser(userKey, engine, rawToken),
   });
 
   runtime.logEvent('success', 'auth', `Sessão iniciada com sucesso na ${client.brokerLabel} (${userEmail}) em conta DEMO.`);
@@ -381,7 +385,9 @@ async function bootstrapServer() {
       }
       res.json(req.runtime!.getSnapshot());
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes('MOTOR JÁ EM EXECUÇÃO') ? 409 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 

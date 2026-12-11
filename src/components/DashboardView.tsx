@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import type {
   AccountMode,
@@ -63,6 +63,52 @@ const DEFAULT_FOREX_CONFIG_UI: ForexCfdConfig = {
   cooldownSeconds: 120,
 };
 
+const DEFAULT_BOT_CONFIG_UI: BotConfig = {
+  tradingMode: 'BINARY',
+  activeChartAsset: 'EURUSD',
+  selectedAssets: ['EURUSD'],
+  assetSelectionMode: 'MANUAL',
+  preferredStrategy: 'AUTO',
+  timeframeSeconds: 60,
+  durationMinutes: 1,
+  stakeAmount: 2,
+  minConfidence: 75,
+  minPayoutPercent: 75,
+  allowDigitalFallback: true,
+  dailyLossLimit: 50,
+  dailyProfitTarget: 100,
+  maxConsecutiveLosses: 3,
+  maxDailyTrades: 20,
+  maxConcurrentTrades: 2,
+  cooldownSeconds: 60,
+  maxExposureAmount: 10,
+  commandCandleThresholds: DEFAULT_THRESHOLDS,
+  forexConfig: DEFAULT_FOREX_CONFIG_UI,
+};
+
+function buildSafeConfig(cfg?: Partial<BotConfig> | null): BotConfig {
+  return {
+    ...DEFAULT_BOT_CONFIG_UI,
+    ...(cfg ?? {}),
+    tradingMode: cfg?.tradingMode ?? 'BINARY',
+    assetSelectionMode: cfg?.assetSelectionMode ?? 'MANUAL',
+    preferredStrategy: cfg?.preferredStrategy ?? 'AUTO',
+    minPayoutPercent: cfg?.minPayoutPercent ?? 75,
+    allowDigitalFallback: cfg?.allowDigitalFallback ?? true,
+    maxConcurrentTrades: cfg?.maxConcurrentTrades ?? 2,
+    cooldownSeconds: cfg?.cooldownSeconds ?? 60,
+    maxExposureAmount: cfg?.maxExposureAmount ?? 10,
+    commandCandleThresholds: {
+      ...DEFAULT_THRESHOLDS,
+      ...(cfg?.commandCandleThresholds ?? {}),
+    },
+    forexConfig: {
+      ...DEFAULT_FOREX_CONFIG_UI,
+      ...(cfg?.forexConfig ?? {}),
+    },
+  };
+}
+
 interface DashboardViewProps {
   snapshot: SessionSnapshot;
   onSnapshotChange: (next: SessionSnapshot) => void;
@@ -83,6 +129,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
   const [activeSection, setActiveSection] = useState<TerminalSectionId>('painel');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const controlLockRef = useRef(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [realModalOpen, setRealModalOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
@@ -104,49 +151,16 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     };
   }, []);
 
-  const [draftConfig, setDraftConfig] = useState<BotConfig>({
-    ...snapshot.config,
-    tradingMode: snapshot.config.tradingMode ?? 'BINARY',
-    assetSelectionMode: snapshot.config.assetSelectionMode ?? 'MANUAL',
-    preferredStrategy: snapshot.config.preferredStrategy ?? 'AUTO',
-    minPayoutPercent: snapshot.config.minPayoutPercent ?? 75,
-    allowDigitalFallback: snapshot.config.allowDigitalFallback ?? true,
-    cooldownSeconds: snapshot.config.cooldownSeconds ?? 60,
-    maxExposureAmount: snapshot.config.maxExposureAmount ?? 10,
-    commandCandleThresholds: {
-      ...DEFAULT_THRESHOLDS,
-      ...(snapshot.config.commandCandleThresholds ?? {}),
-    },
-    forexConfig: {
-      ...DEFAULT_FOREX_CONFIG_UI,
-      ...(snapshot.config.forexConfig ?? {}),
-    },
-  });
+  const safeConfig = buildSafeConfig(snapshot?.config);
+  const [draftConfig, setDraftConfig] = useState<BotConfig>(() => buildSafeConfig(snapshot?.config));
 
   useEffect(() => {
-    setDraftConfig({
-      ...snapshot.config,
-      tradingMode: snapshot.config.tradingMode ?? 'BINARY',
-      assetSelectionMode: snapshot.config.assetSelectionMode ?? 'MANUAL',
-      preferredStrategy: snapshot.config.preferredStrategy ?? 'AUTO',
-      minPayoutPercent: snapshot.config.minPayoutPercent ?? 75,
-      allowDigitalFallback: snapshot.config.allowDigitalFallback ?? true,
-      cooldownSeconds: snapshot.config.cooldownSeconds ?? 60,
-      maxExposureAmount: snapshot.config.maxExposureAmount ?? 10,
-      commandCandleThresholds: {
-        ...DEFAULT_THRESHOLDS,
-        ...(snapshot.config.commandCandleThresholds ?? {}),
-      },
-      forexConfig: {
-        ...DEFAULT_FOREX_CONFIG_UI,
-        ...(snapshot.config.forexConfig ?? {}),
-      },
-    });
-  }, [snapshot.config]);
+    setDraftConfig(buildSafeConfig(snapshot?.config));
+  }, [snapshot?.config]);
 
   const activeNavMeta =
     TERMINAL_NAV_ITEMS.find((item) => item.id === activeSection) || TERMINAL_NAV_ITEMS[0];
-  const realBalance = snapshot.balances.find((b) => b.mode === 'REAL');
+  const realBalance = (snapshot?.balances ?? []).find((b) => b.mode === 'REAL');
 
   const notifyError = (err: unknown) => {
     setFeedback({
@@ -159,10 +173,12 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     action: 'start' | 'pause' | 'stop' | 'emergency_stop',
     engine?: TradingEngineMode,
   ) => {
+    if (controlLockRef.current) return;
+    controlLockRef.current = true;
     setFeedback(null);
     setActionBusy(true);
     try {
-      const targetEngine = engine ?? snapshot.config.tradingMode ?? 'BINARY';
+      const targetEngine = engine ?? safeConfig.tradingMode ?? 'BINARY';
       const next = await apiClient.controlBot(action, targetEngine);
       onSnapshotChange(next);
       if (action === 'emergency_stop') {
@@ -174,6 +190,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     } catch (err) {
       notifyError(err);
     } finally {
+      controlLockRef.current = false;
       setActionBusy(false);
     }
   };
@@ -661,7 +678,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         open={realModalOpen}
         demoValidated={snapshot.demoValidated}
         realBalance={realBalance}
-        config={snapshot.config}
+        config={safeConfig}
         onValidateDemo={async () => {
           const next = await apiClient.validateDemo();
           onSnapshotChange(next);

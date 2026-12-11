@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { EventLogItem, SessionSnapshot } from '../../../shared/types.ts';
 import { DecisionBadge, EmptyState, KpiCard } from '../ui/TerminalPrimitives.tsx';
+import { getRejectionCategoryLabel, getRejectionCategoryTone } from '../../utils/rejectionLabels.ts';
 
 export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot }) {
   const [dateFilter, setDateFilter] = useState('');
@@ -570,7 +571,46 @@ export function HistoryStatsSection({ snapshot }: { snapshot: SessionSnapshot })
                       <td className="py-2.5 px-3 text-right text-[#EAF7F0] whitespace-nowrap">
                         {t.amount.toFixed(2)} {currency}
                       </td>
-                      <td className="py-2.5 px-3 text-[#82958B] whitespace-nowrap">{t.status}</td>
+                      <td
+                        className="py-2.5 px-3 text-[#82958B]"
+                        title={
+                          t.rawBrokerResponse
+                            ? `${t.rejectionReason || ''}\nResposta original: ${t.rawBrokerResponse}`
+                            : t.rejectionReason || undefined
+                        }
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+                            <span
+                              className={
+                                t.status === 'WIN'
+                                  ? 'text-[#00FF88] font-semibold'
+                                  : t.status === 'LOSS'
+                                  ? 'text-[#FF4655] font-semibold'
+                                  : t.status === 'REJECTED'
+                                  ? 'text-[#F5C451] font-semibold'
+                                  : 'text-[#82958B]'
+                              }
+                            >
+                              {t.status}
+                            </span>
+                            {t.rejectionCategory && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                                  t.rejectionCategory,
+                                )}`}
+                              >
+                                {getRejectionCategoryLabel(t.rejectionCategory)}
+                              </span>
+                            )}
+                          </div>
+                          {t.rejectionReason && (
+                            <span className="block text-[10px] text-[#82958B] max-w-[240px] truncate">
+                              {t.rejectionReason}
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td
                         className={`py-2.5 pl-3 text-right font-semibold whitespace-nowrap ${
                           t.profit > 0

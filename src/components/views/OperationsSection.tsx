@@ -7,6 +7,7 @@ import type {
   TradeRecord,
 } from '../../../shared/types.ts';
 import { EmptyState, KpiCard } from '../ui/TerminalPrimitives.tsx';
+import { getRejectionCategoryLabel, getRejectionCategoryTone } from '../../utils/rejectionLabels.ts';
 
 export function OperationsSection({
   snapshot,
@@ -278,7 +279,30 @@ function BlockedOperationsTable({
                 <td className={`${py} px-3 font-mono font-semibold whitespace-nowrap ${statusColor}`}>
                   {statusLabel}
                 </td>
-                <td className={`${py} pl-3 text-[#EAF7F0] min-w-[240px]`}>{rec.reason}</td>
+                <td className={`${py} pl-3 text-[#EAF7F0] min-w-[260px]`}>
+                  <div className="space-y-1">
+                    {rec.rejectionCategory && (
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                          rec.rejectionCategory,
+                        )}`}
+                      >
+                        {getRejectionCategoryLabel(rec.rejectionCategory)}
+                      </span>
+                    )}
+                    <p className="text-xs text-[#EAF7F0] leading-snug">{rec.reason}</p>
+                    {rec.rawBrokerResponse && (
+                      <details className="text-[10px] text-[#82958B]">
+                        <summary className="cursor-pointer hover:text-[#EAF7F0] select-none font-mono">
+                          Resposta original da corretora
+                        </summary>
+                        <pre className="mt-1 p-1.5 rounded bg-[#050807] border border-[rgba(85,125,105,0.2)] font-mono text-[10px] text-[#CFE4D8] whitespace-pre-wrap break-all max-w-md">
+                          {rec.rawBrokerResponse}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
+                </td>
               </tr>
             );
           })}
@@ -372,16 +396,39 @@ function TradesTable({
                 <td className={`${py} px-3 font-mono tabular-nums text-right text-[#82958B] whitespace-nowrap`}>
                   {trade.durationMinutes} min
                 </td>
-                <td className={`${py} px-3 whitespace-nowrap`}>
-                  <span className={`font-mono font-semibold ${statusColor}`}>{statusLabel}</span>
-                  {trade.rejectionReason && (
-                    <span
-                      className="block text-[11px] text-[#82958B] max-w-[200px] truncate"
-                      title={trade.rejectionReason}
-                    >
-                      {trade.rejectionReason}
-                    </span>
-                  )}
+                <td className={`${py} px-3`}>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+                      <span className={`font-mono font-semibold ${statusColor}`}>{statusLabel}</span>
+                      {trade.rejectionCategory && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                            trade.rejectionCategory,
+                          )}`}
+                        >
+                          {getRejectionCategoryLabel(trade.rejectionCategory)}
+                        </span>
+                      )}
+                    </div>
+                    {trade.rejectionReason && (
+                      <span
+                        className="block text-[11px] text-[#82958B] max-w-[260px] truncate"
+                        title={trade.rejectionReason}
+                      >
+                        {trade.rejectionReason}
+                      </span>
+                    )}
+                    {trade.rawBrokerResponse && (
+                      <details className="text-[10px] text-[#82958B]">
+                        <summary className="cursor-pointer hover:text-[#EAF7F0] select-none font-mono">
+                          Resposta original
+                        </summary>
+                        <pre className="mt-1 p-1.5 rounded bg-[#050807] border border-[rgba(85,125,105,0.2)] font-mono text-[10px] text-[#CFE4D8] whitespace-pre-wrap break-all max-w-xs">
+                          {trade.rawBrokerResponse}
+                        </pre>
+                      </details>
+                    )}
+                  </div>
                 </td>
                 <td
                   className={`${py} pl-3 font-mono tabular-nums font-semibold text-right whitespace-nowrap ${
@@ -474,26 +521,51 @@ function ForexPositionsTable({
                 <td className={`${py} px-3 font-mono tabular-nums text-right text-[#EAF7F0] whitespace-nowrap`}>
                   {pos.volume.toFixed(2)} {currency} ({pos.leverage}x)
                 </td>
-                <td className={`${py} px-3 whitespace-nowrap`} title={pos.rejectionReason || undefined}>
-                  <span
-                    className={`font-mono font-semibold ${
-                      pos.status === 'OPEN'
-                        ? 'text-[#00FF88]'
-                        : pos.status === 'REJECTED'
-                          ? 'text-[#F5C451]'
-                          : 'text-[#82958B]'
-                    }`}
-                  >
-                    {pos.status === 'OPEN'
-                      ? 'ABERTA'
-                      : pos.status === 'REJECTED'
-                        ? 'REJEITADA'
-                        : pos.status === 'CLOSED_TP'
-                          ? 'FECHADA (TP)'
-                          : pos.status === 'CLOSED_SL'
-                            ? 'FECHADA (SL)'
-                            : 'FECHADA'}
-                  </span>
+                <td
+                  className={`${py} px-3`}
+                  title={
+                    pos.rawBrokerResponse
+                      ? `${pos.rejectionReason || ''}\nResposta original: ${pos.rawBrokerResponse}`
+                      : pos.rejectionReason || undefined
+                  }
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+                      <span
+                        className={`font-mono font-semibold ${
+                          pos.status === 'OPEN'
+                            ? 'text-[#00FF88]'
+                            : pos.status === 'REJECTED'
+                              ? 'text-[#F5C451]'
+                              : 'text-[#82958B]'
+                        }`}
+                      >
+                        {pos.status === 'OPEN'
+                          ? 'ABERTA'
+                          : pos.status === 'REJECTED'
+                            ? 'REJEITADA'
+                            : pos.status === 'CLOSED_TP'
+                              ? 'FECHADA (TP)'
+                              : pos.status === 'CLOSED_SL'
+                                ? 'FECHADA (SL)'
+                                : 'FECHADA'}
+                      </span>
+                      {pos.rejectionCategory && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                            pos.rejectionCategory,
+                          )}`}
+                        >
+                          {getRejectionCategoryLabel(pos.rejectionCategory)}
+                        </span>
+                      )}
+                    </div>
+                    {pos.rejectionReason && (
+                      <span className="block text-[11px] text-[#82958B] max-w-[220px] truncate">
+                        {pos.rejectionReason}
+                      </span>
+                    )}
+                  </div>
                 </td>
                 <td
                   className={`${py} px-3 font-mono tabular-nums font-semibold text-right whitespace-nowrap ${

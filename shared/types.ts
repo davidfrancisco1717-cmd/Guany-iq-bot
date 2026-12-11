@@ -27,6 +27,19 @@ export interface BrokerBalance {
 
 export type AssetAvailabilityStatus = 'AVAILABLE' | 'UNAVAILABLE' | 'UNKNOWN';
 export type BlockedOperationStage = 'PRE_ANALYSIS' | 'PRE_ORDER' | 'BROKER_REJECTED';
+export type RejectionCategory =
+  | 'ASSET_UNAVAILABLE'
+  | 'ASSET_CLOSED'
+  | 'ASSET_SUSPENDED'
+  | 'UNSUPPORTED_EXPIRATION'
+  | 'ENTRY_WINDOW_EXPIRED'
+  | 'DEADTIME_ACTIVE'
+  | 'ENGINE_ALREADY_RUNNING'
+  | 'INVALID_AMOUNT'
+  | 'INSUFFICIENT_BALANCE'
+  | 'SESSION_DISCONNECTED'
+  | 'COMMUNICATION_ERROR'
+  | 'BROKER_REJECTED';
 
 export type AssetSelectionMode = 'MANUAL' | 'AUTO';
 export type StrategyId =
@@ -63,6 +76,26 @@ export interface AssetMarketInfo {
   turboPayoutPercent?: number | null;
   binaryPayoutPercent?: number | null;
   digitalPayoutPercent?: number | null;
+  turboActiveId?: number | null;
+  binaryActiveId?: number | null;
+  digitalActiveId?: number | null;
+  digitalUnderlying?: string | null;
+  minAmount?: number | null;
+  maxAmount?: number | null;
+  turboMinAmount?: number | null;
+  turboMaxAmount?: number | null;
+  binaryMinAmount?: number | null;
+  binaryMaxAmount?: number | null;
+  deadtimeSeconds?: number | null;
+  turboDeadtimeSeconds?: number | null;
+  binaryDeadtimeSeconds?: number | null;
+  turboStatus?: 'OPEN' | 'CLOSED' | 'SUSPENDED' | 'UNKNOWN';
+  binaryStatus?: 'OPEN' | 'CLOSED' | 'SUSPENDED' | 'UNKNOWN';
+  digitalStatus?: 'OPEN' | 'CLOSED' | 'SUSPENDED' | 'UNKNOWN';
+  supportedExpirations?: number[];
+  turboSupportedExpirations?: number[];
+  binarySupportedExpirations?: number[];
+  digitalSupportedExpirations?: number[];
   supportedModalities?: MarketModality[];
   otc?: boolean;
   scheduleOpenNow?: boolean;
@@ -85,6 +118,8 @@ export interface BlockedOperationRecord {
   stage: BlockedOperationStage;
   availabilityStatus: AssetAvailabilityStatus;
   reason: string;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
   createdAt: number;
 }
 
@@ -679,6 +714,8 @@ export interface TradeRecord {
   confidenceScore: number;
   confirmedIndicators: string[];
   rejectionReason: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
   openedAt: number; // ms
   closedAt: number | null; // ms
 }
@@ -775,6 +812,8 @@ export interface ForexPositionRecord {
   confidenceScore: number;
   confirmations: string[];
   rejectionReason: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
   openedAt: number;
   closedAt: number | null;
 }
@@ -839,6 +878,8 @@ export interface ExecutionLifecycleRecord {
   direction: TradeDirection | ForexDirection | null;
   message: string;
   orderId?: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
   timestamp: number;
 }
 
@@ -880,6 +921,8 @@ export interface OperationalMemoryEntry {
   profit: number;
   executionStage: ExecutionStage;
   errorMessage: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
   createdAt: number;
 }
 

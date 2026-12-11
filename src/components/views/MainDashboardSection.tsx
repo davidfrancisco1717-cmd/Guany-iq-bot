@@ -38,6 +38,7 @@ import type {
 import { apiClient } from '../../api/client.ts';
 import type { TerminalSectionId, TerminalVisualPrefs } from '../../types/navigation.ts';
 import { GuanyBotAvatar } from '../ui/GuanyBotAvatar.tsx';
+import { getRejectionCategoryLabel } from '../../utils/rejectionLabels.ts';
 
 interface MainDashboardSectionProps {
   snapshot: SessionSnapshot;
@@ -90,20 +91,55 @@ function isAssetPlayableForDuration(
   if (asset.availabilityStatus !== 'AVAILABLE' || !asset.isOpen) return false;
   if (asset.optionType === 'closed' || asset.optionType === 'unknown') return false;
   if (broker === 'IQ_OPTION') {
-    const turboOk = durationMinutes <= 5 && asset.turboOpen === true;
-    const binaryOk = durationMinutes > 5 && asset.binaryOpen === true;
+    const turboExps =
+      asset.turboSupportedExpirations !== undefined
+        ? asset.turboSupportedExpirations
+        : [1, 2, 3, 4, 5];
+    const binaryExps =
+      asset.binarySupportedExpirations && asset.binarySupportedExpirations.length > 0
+        ? asset.binarySupportedExpirations
+        : [15, 30, 45, 60];
+    const digitalExps =
+      asset.digitalSupportedExpirations && asset.digitalSupportedExpirations.length > 0
+        ? asset.digitalSupportedExpirations
+        : [1, 5, 15];
+
+    const turboDeadtimeOk =
+      asset.turboDeadtimeSeconds === undefined ||
+      asset.turboDeadtimeSeconds === null ||
+      asset.turboDeadtimeSeconds < durationMinutes * 60;
+
+    const turboOk =
+      durationMinutes <= 5 &&
+      asset.turboOpen === true &&
+      turboDeadtimeOk &&
+      turboExps.includes(durationMinutes);
+    const binaryOk =
+      durationMinutes > 5 &&
+      asset.binaryOpen === true &&
+      binaryExps.includes(durationMinutes);
     const digitalOk =
-      allowDigitalFallback && [1, 5, 15].includes(durationMinutes) && asset.digitalOpen === true;
+      allowDigitalFallback &&
+      [1, 5, 15].includes(durationMinutes) &&
+      asset.digitalOpen === true &&
+      digitalExps.includes(durationMinutes);
+
     if (turboOk || binaryOk || digitalOk) return true;
     if (
       asset.turboOpen === undefined &&
       asset.binaryOpen === undefined &&
       asset.digitalOpen === undefined
     ) {
+      if (asset.supportedExpirations && asset.supportedExpirations.length > 0) {
+        return asset.supportedExpirations.includes(durationMinutes);
+      }
       const requiresTurbo = durationMinutes <= 5;
       return requiresTurbo ? asset.optionType === 'turbo' : asset.optionType === 'binary';
     }
     return false;
+  }
+  if (asset.supportedExpirations && asset.supportedExpirations.length > 0) {
+    return asset.supportedExpirations.includes(durationMinutes);
   }
   return true;
 }
@@ -722,10 +758,28 @@ export function MainDashboardSection({
                         </option>
                       )}
                       {playableAssets.map((asset) => {
+                        const dur = snapshot.config.durationMinutes;
+                        const turboExps =
+                          asset.turboSupportedExpirations !== undefined
+                            ? asset.turboSupportedExpirations
+                            : [1, 2, 3, 4, 5];
+                        const binaryExps =
+                          asset.binarySupportedExpirations && asset.binarySupportedExpirations.length > 0
+                            ? asset.binarySupportedExpirations
+                            : [15, 30, 45, 60];
+                        const turboOk =
+                          dur <= 5 &&
+                          asset.turboOpen === true &&
+                          (asset.turboDeadtimeSeconds == null || asset.turboDeadtimeSeconds < dur * 60) &&
+                          turboExps.includes(dur);
+                        const binaryOk =
+                          dur > 5 &&
+                          asset.binaryOpen === true &&
+                          binaryExps.includes(dur);
                         const viaDigital =
                           snapshot.broker === 'IQ_OPTION' &&
                           asset.digitalOpen === true &&
-                          !(snapshot.config.durationMinutes <= 5 ? asset.turboOpen : asset.binaryOpen);
+                          !(turboOk || binaryOk);
                         return (
                           <option key={asset.name} value={asset.name} className="bg-[#07120c] text-[#EAF7F0]">
                             {asset.name}
@@ -1487,7 +1541,21 @@ export function MainDashboardSection({
                           </td>
                           <td
                             className="py-2.5 px-3 whitespace-nowrap"
-                            title={isRejected ? trade.rejectionReason || 'Ordem rejeitada pela corretora' : undefined}
+                            title={
+                              isRejected
+                                ? [
+                                    trade.rejectionCategory
+                                      ? getRejectionCategoryLabel(trade.rejectionCategory)
+                                      : null,
+                                    trade.rejectionReason,
+                                    trade.rawBrokerResponse
+                                      ? `Resposta original: ${trade.rawBrokerResponse}`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' — ') || 'Ordem rejeitada pela corretora'
+                                : undefined
+                            }
                           >
                             {isWin ? (
                               <span className="inline-flex items-center gap-1.5 font-medium text-[#00FF91]">
@@ -1500,10 +1568,21 @@ export function MainDashboardSection({
                                 <span>Derrota</span>
                               </span>
                             ) : isRejected ? (
-                              <span className="inline-flex items-center gap-1.5 font-medium text-[#F5C451]">
-                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                <span>Rejeitada</span>
-                              </span>
+                              <div className="space-y-0.5">
+                                <span className="inline-flex items-center gap-1.5 font-medium text-[#F5C451]">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                  <span>
+                                    {trade.rejectionCategory
+                                      ? `Rejeitada · ${getRejectionCategoryLabel(trade.rejectionCategory)}`
+                                      : 'Rejeitada'}
+                                  </span>
+                                </span>
+                                {trade.rejectionReason && (
+                                  <span className="block text-[10px] text-[#8EA699] max-w-[200px] truncate">
+                                    {trade.rejectionReason}
+                                  </span>
+                                )}
+                              </div>
                             ) : isOpen ? (
                               <span className="inline-flex items-center gap-1.5 font-medium text-[#00FF91]/90">
                                 <Clock className="w-3.5 h-3.5 shrink-0" />
@@ -1581,12 +1660,20 @@ export function MainDashboardSection({
                           </td>
                           <td
                             className="py-2.5 px-3 whitespace-nowrap"
-                            title={pos.rejectionReason || undefined}
+                            title={
+                              pos.rawBrokerResponse
+                                ? `${pos.rejectionReason || ''}\nResposta original: ${pos.rawBrokerResponse}`
+                                : pos.rejectionReason || undefined
+                            }
                           >
                             {pos.status === 'OPEN' ? (
                               <span className="font-medium text-[#00FF91]">Aberta</span>
                             ) : pos.status === 'REJECTED' ? (
-                              <span className="font-medium text-[#F5C451]">Rejeitada</span>
+                              <span className="font-medium text-[#F5C451]">
+                                {pos.rejectionCategory
+                                  ? `Rejeitada · ${getRejectionCategoryLabel(pos.rejectionCategory)}`
+                                  : 'Rejeitada'}
+                              </span>
                             ) : (
                               <span className="font-medium text-[#CFE4D8]">Fechada</span>
                             )}

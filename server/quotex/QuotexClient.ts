@@ -9,6 +9,7 @@ import type {
   Candle,
   ConnectionStatus,
   ForexDirection,
+  RejectionCategory,
   TradeDirection,
 } from '../../shared/types.ts';
 import type {
@@ -21,11 +22,18 @@ import type {
   ForexOrderResult,
   OrderSettlement,
 } from '../broker/BrokerClient.ts';
+import {
+  classifyRejectionReason,
+  extractBrokerErrorDetails,
+  isUnavailableRejectionCategory,
+  serializeRawBrokerResponse,
+} from '../broker/rejectionClassifier.ts';
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const ASSET_AVAILABILITY_TTL_MS = 15_000;
 const ASSET_AVAILABILITY_HARD_STALE_MS = 45_000;
+const ASSET_COOLDOWN_MS = 120_000;
 
 function isUnavailableRejectionMessage(reason: string): boolean {
   const lower = reason.toLowerCase();
@@ -213,6 +221,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
 
   private pendingBinaryEvent: string | null = null;
   private assetsCache = new Map<string, AssetMarketInfo>();
+  private assetCooldowns = new Map<string, { until: number; reason: string; category: RejectionCategory }>();
   private initDataFetchedAt = 0;
   private initRefreshInFlight: Promise<{ ok: boolean; assets: AssetMarketInfo[] }> | null = null;
   private subscribedCandles = new Set<string>();
@@ -558,8 +567,14 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     this.subscribedCandles.clear();
     this.liveCandleBuffers.clear();
     this.assetsCache.clear();
+    this.assetCooldowns.clear();
     this.initDataFetchedAt = 0;
     this.initRefreshInFlight = null;
+    for (const w of this.orderWaiters.values()) {
+      clearTimeout(w.timer);
+    }
+    this.orderWaiters.clear();
+    this.activeOrderQueue = [];
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
@@ -683,14 +698,29 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     return res.assets;
   }
 
-  private evaluateCachedAssetAvailability(asset: string): AssetAvailabilityCheck {
+  private getActiveAssetCooldown(asset: string): { until: number; reason: string; category: RejectionCategory } | null {
+    const entry = this.assetCooldowns.get(asset);
+    if (!entry) return null;
+    if (Date.now() >= entry.until) {
+      this.assetCooldowns.delete(asset);
+      return null;
+    }
+    return entry;
+  }
+
+  private evaluateCachedAssetAvailability(
+    asset: string,
+    durationMinutes = 1,
+    amount?: number,
+  ): AssetAvailabilityCheck {
     const now = Date.now();
-    if (this.status !== 'CONNECTED' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (this.status !== 'CONNECTED' || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.sessionToken) {
       return {
         asset,
         available: false,
         status: 'UNKNOWN',
-        reason: 'Ligação WebSocket com a Quotex indisponível para validar o ativo.',
+        reason: 'Sessão WebSocket com a Quotex desconectada para validar o ativo.',
+        rejectionCategory: 'SESSION_DISCONNECTED',
         optionType: 'unknown',
         payoutPercent: null,
         checkedAt: now,
@@ -703,6 +733,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         available: false,
         status: 'UNKNOWN',
         reason: `A Quotex ainda não forneceu dados de disponibilidade para ${asset} (estado desconhecido).`,
+        rejectionCategory: 'COMMUNICATION_ERROR',
         optionType: 'unknown',
         payoutPercent: null,
         checkedAt: now,
@@ -714,10 +745,29 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         asset,
         available: false,
         status: 'UNKNOWN',
-        reason: `Informação de disponibilidade de ${asset} desatualizada na Quotex (estado desconhecido).`,
+        reason: `Informação de disponibilidade de ${asset} desatualizada na Quotex (${Math.round((now - this.initDataFetchedAt) / 1000)}s).`,
+        rejectionCategory: 'COMMUNICATION_ERROR',
         optionType: 'unknown',
         payoutPercent: null,
         checkedAt: now,
+      };
+    }
+
+    const cooldown = this.getActiveAssetCooldown(asset);
+    if (cooldown) {
+      return {
+        asset,
+        available: false,
+        status: 'UNAVAILABLE',
+        reason:
+          cooldown.category === 'DEADTIME_ACTIVE'
+            ? `DEADTIME ATIVO em ${asset}: ${cooldown.reason}`
+            : `Ativo ${asset} em pausa após recusa da Quotex: ${cooldown.reason}`,
+        rejectionCategory: cooldown.category,
+        optionType: 'closed',
+        payoutPercent: null,
+        checkedAt: now,
+        assetInfo: this.assetsCache.get(asset),
       };
     }
 
@@ -730,6 +780,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         reason:
           info?.availabilityReason ||
           `A Quotex não forneceu informação de disponibilidade para ${asset} (estado desconhecido).`,
+        rejectionCategory: 'ASSET_UNAVAILABLE',
         optionType: 'unknown',
         payoutPercent: null,
         checkedAt: now,
@@ -738,11 +789,22 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     }
 
     if (!info.isOpen || info.availabilityStatus === 'UNAVAILABLE') {
+      const lowerReason = (info.availabilityReason || '').toLowerCase();
+      const isSuspended =
+        info.binaryStatus === 'SUSPENDED' ||
+        lowerReason.includes('suspens') ||
+        lowerReason.includes('suspended');
+      const category: RejectionCategory = isSuspended ? 'ASSET_SUSPENDED' : 'ASSET_CLOSED';
       return {
         asset,
         available: false,
         status: 'UNAVAILABLE',
-        reason: info.availabilityReason || `Ativo ${asset} fechado ou indisponível na Quotex neste momento.`,
+        reason:
+          info.availabilityReason ||
+          (isSuspended
+            ? `ATIVO SUSPENSO: ${asset} encontra-se temporariamente suspenso na Quotex.`
+            : `ATIVO FECHADO: ${asset} encontra-se fechado na Quotex neste momento.`),
+        rejectionCategory: category,
         optionType: 'closed',
         payoutPercent: null,
         checkedAt: now,
@@ -750,22 +812,125 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       };
     }
 
+    if (!Number.isFinite(durationMinutes) || durationMinutes < 1 || durationMinutes > 60) {
+      return {
+        asset,
+        available: false,
+        status: 'UNAVAILABLE',
+        reason: `EXPIRAÇÃO NÃO SUPORTADA: ${durationMinutes} min em ${asset} na Quotex.`,
+        rejectionCategory: 'UNSUPPORTED_EXPIRATION',
+        optionType: 'binary',
+        payoutPercent: info.payoutPercent,
+        checkedAt: now,
+        assetInfo: info,
+      };
+    }
+
+    if (
+      info.supportedExpirations &&
+      info.supportedExpirations.length > 0 &&
+      !info.supportedExpirations.includes(durationMinutes)
+    ) {
+      return {
+        asset,
+        available: false,
+        status: 'UNAVAILABLE',
+        reason: `EXPIRAÇÃO NÃO SUPORTADA: ${durationMinutes} min em ${asset} na Quotex (aceites: ${info.supportedExpirations.join(', ')} min).`,
+        rejectionCategory: 'UNSUPPORTED_EXPIRATION',
+        optionType: 'binary',
+        payoutPercent: info.payoutPercent,
+        checkedAt: now,
+        supportedExpirations: info.supportedExpirations,
+        assetInfo: info,
+      };
+    }
+
+    const minAllowed = info.minAmount ?? 1;
+    const maxAllowed = info.maxAmount ?? null;
+    if (amount !== undefined) {
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Valor de entrada inválido (${amount}) para ${asset}.`,
+          rejectionCategory: 'INVALID_AMOUNT',
+          optionType: 'binary',
+          payoutPercent: info.payoutPercent,
+          checkedAt: now,
+          minAmount: minAllowed,
+          maxAmount: maxAllowed,
+          assetInfo: info,
+        };
+      }
+      if (amount < minAllowed) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Valor ${amount.toFixed(2)} abaixo do mínimo permitido (${minAllowed.toFixed(2)}) em ${asset}.`,
+          rejectionCategory: 'INVALID_AMOUNT',
+          optionType: 'binary',
+          payoutPercent: info.payoutPercent,
+          checkedAt: now,
+          minAmount: minAllowed,
+          maxAmount: maxAllowed,
+          assetInfo: info,
+        };
+      }
+      if (maxAllowed !== null && amount > maxAllowed) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Valor ${amount.toFixed(2)} acima do máximo permitido (${maxAllowed.toFixed(2)}) em ${asset}.`,
+          rejectionCategory: 'INVALID_AMOUNT',
+          optionType: 'binary',
+          payoutPercent: info.payoutPercent,
+          checkedAt: now,
+          minAmount: minAllowed,
+          maxAmount: maxAllowed,
+          assetInfo: info,
+        };
+      }
+      const activeBal = this.getActiveBalance();
+      if (activeBal && Number.isFinite(activeBal.amount) && amount > activeBal.amount) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Saldo insuficiente na conta ${activeBal.mode} (${activeBal.amount.toFixed(2)} ${activeBal.currency}) para entrada de ${amount.toFixed(2)}.`,
+          rejectionCategory: 'INSUFFICIENT_BALANCE',
+          optionType: 'binary',
+          payoutPercent: info.payoutPercent,
+          checkedAt: now,
+          minAmount: minAllowed,
+          maxAmount: maxAllowed,
+          assetInfo: info,
+        };
+      }
+    }
+
     return {
       asset,
       available: true,
       status: 'AVAILABLE',
-      reason: `Ativo ${asset} disponível na Quotex.`,
+      reason: `Ativo ${asset} disponível na Quotex (${durationMinutes} min).`,
       optionType: 'binary',
       payoutPercent: info.payoutPercent,
       checkedAt: now,
+      activeId: info.id,
+      minAmount: minAllowed,
+      maxAmount: maxAllowed,
+      supportedExpirations: info.supportedExpirations,
       assetInfo: info,
     };
   }
 
   async verifyAssetAvailability(
     asset: string,
-    _durationMinutes: number,
-    options?: { forceRefresh?: boolean; allowDigitalFallback?: boolean },
+    durationMinutes: number,
+    options?: { forceRefresh?: boolean; allowDigitalFallback?: boolean; amount?: number },
   ): Promise<AssetAvailabilityCheck> {
     const now = Date.now();
     if (this.status !== 'CONNECTED' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -774,6 +939,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         available: false,
         status: 'UNKNOWN',
         reason: 'Ligação WebSocket com a Quotex indisponível para validar o ativo.',
+        rejectionCategory: 'SESSION_DISCONNECTED',
         optionType: 'unknown',
         payoutPercent: null,
         checkedAt: now,
@@ -794,6 +960,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           available: false,
           status: 'UNKNOWN',
           reason: `Não foi possível revalidar em tempo real a disponibilidade de ${asset} na Quotex (estado desconhecido).`,
+          rejectionCategory: 'COMMUNICATION_ERROR',
           optionType: 'unknown',
           payoutPercent: null,
           checkedAt: Date.now(),
@@ -801,17 +968,37 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       }
     }
 
-    return this.evaluateCachedAssetAvailability(asset);
+    return this.evaluateCachedAssetAvailability(asset, durationMinutes, options?.amount);
   }
 
-  markAssetUnavailable(asset: string, reason: string): void {
+  markAssetUnavailable(
+    asset: string,
+    reason: string,
+    _durationMinutes?: number,
+    category: RejectionCategory = 'ASSET_UNAVAILABLE',
+  ): void {
     const existing = this.assetsCache.get(asset);
     const now = Date.now();
+    const effectiveCategory: RejectionCategory = isUnavailableRejectionCategory(category)
+      ? category
+      : classifyRejectionReason(reason);
+    const resolvedCategory: RejectionCategory = isUnavailableRejectionCategory(effectiveCategory)
+      ? effectiveCategory
+      : 'ASSET_SUSPENDED';
+
+    this.assetCooldowns.set(asset, {
+      until: now + ASSET_COOLDOWN_MS,
+      reason,
+      category: resolvedCategory,
+    });
     this.assetsCache.set(asset, {
+      ...(existing ?? {}),
       id: existing?.id ?? 0,
       name: asset,
       category: existing?.category ?? inferCategory(asset),
       isOpen: false,
+      binaryOpen: false,
+      binaryStatus: resolvedCategory === 'ASSET_SUSPENDED' ? 'SUSPENDED' : 'CLOSED',
       payoutPercent: null,
       optionType: 'closed',
       availabilityStatus: 'UNAVAILABLE',
@@ -874,15 +1061,27 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     direction: TradeDirection;
     durationMinutes: number;
   }): Promise<BinaryOrderResult> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return { success: false, rejectionReason: 'WebSocket Quotex desconectado.' };
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.status !== 'CONNECTED' || !this.sessionToken) {
+      return {
+        success: false,
+        rejectionReason: 'WebSocket Quotex desconectado.',
+        rejectionCategory: 'SESSION_DISCONNECTED',
+        modality: 'binary',
+      };
     }
 
-    const guardCheck = this.evaluateCachedAssetAvailability(params.asset);
+    const guardCheck = await this.verifyAssetAvailability(params.asset, params.durationMinutes, {
+      forceRefresh: false,
+      amount: params.amount,
+    });
     if (!guardCheck.available) {
       return {
         success: false,
         rejectionReason: guardCheck.reason,
+        rejectionCategory:
+          guardCheck.rejectionCategory ?? classifyRejectionReason(guardCheck.reason),
+        activeIdUsed: guardCheck.activeId ?? null,
+        modality: 'binary',
       };
     }
 
@@ -896,6 +1095,9 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       return {
         success: false,
         rejectionReason: 'Conta de torneio não selecionada ou sem ID de torneio ativo na Quotex.',
+        rejectionCategory: 'SESSION_DISCONNECTED',
+        activeIdUsed: guardCheck.activeId ?? null,
+        modality: 'binary',
       };
     }
 
@@ -906,13 +1108,28 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         resolve({
           success: false,
           rejectionReason: 'Tempo limite (8s) sem confirmação de ordem pela Quotex.',
+          rejectionCategory: 'COMMUNICATION_ERROR',
+          activeIdUsed: guardCheck.activeId ?? null,
+          modality: 'binary',
         });
       }, 8000);
 
       this.orderWaiters.set(reqId, {
         asset: params.asset,
-        resolve,
-        reject: (err) => resolve({ success: false, rejectionReason: err.message }),
+        resolve: (res) =>
+          resolve({
+            ...res,
+            activeIdUsed: guardCheck.activeId ?? null,
+            modality: 'binary',
+          }),
+        reject: (err) =>
+          resolve({
+            success: false,
+            rejectionReason: err.message,
+            rejectionCategory: classifyRejectionReason(err.message),
+            activeIdUsed: guardCheck.activeId ?? null,
+            modality: 'binary',
+          }),
         timer,
       });
       this.activeOrderQueue.push(reqId);
@@ -1251,11 +1468,38 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
       return;
     }
 
-    if (event === 'authorization/reject' || event === 'error') {
+    if (event === 'authorization/reject' || event === 'error' || event === 'orders/open/reject') {
+      const details = extractBrokerErrorDetails(data);
+      const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+      const reqId = typeof obj?.requestId === 'string'
+        ? obj.requestId
+        : event === 'orders/open/reject'
+          ? this.activeOrderQueue.shift()
+          : undefined;
+      if (reqId && this.orderWaiters.has(reqId)) {
+        const waiter = this.orderWaiters.get(reqId)!;
+        clearTimeout(waiter.timer);
+        this.orderWaiters.delete(reqId);
+        this.activeOrderQueue = this.activeOrderQueue.filter((id) => id !== reqId);
+        if (
+          isUnavailableRejectionCategory(details.category) ||
+          isUnavailableRejectionMessage(details.summary)
+        ) {
+          this.markAssetUnavailable(waiter.asset, details.summary, undefined, details.category);
+        }
+        waiter.resolve({
+          success: false,
+          rejectionReason: details.summary,
+          rejectionCategory: details.category,
+          rawBrokerResponse: details.rawBrokerResponse,
+        });
+        return;
+      }
+
       const msg =
         typeof data === 'object' && data && 'message' in data
           ? String((data as Record<string, unknown>).message)
-          : 'Autenticação rejeitada pela Quotex.';
+          : details.summary || 'Autenticação rejeitada pela Quotex.';
       if (this.authWaiter) {
         clearTimeout(this.authWaiter.timer);
         const w = this.authWaiter;
@@ -1330,16 +1574,26 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         if (waiter) {
           clearTimeout(waiter.timer);
           this.orderWaiters.delete(reqId);
+          this.activeOrderQueue = this.activeOrderQueue.filter((id) => id !== reqId);
           if (obj.id !== undefined && obj.id !== null) {
-            waiter.resolve({ success: true, orderId: String(obj.id) });
+            waiter.resolve({
+              success: true,
+              orderId: String(obj.id),
+              rawBrokerResponse: serializeRawBrokerResponse(data),
+            });
           } else {
-            const reason = String(obj.error || obj.message || 'Ordem rejeitada pela Quotex.');
-            if (isUnavailableRejectionMessage(reason)) {
-              this.markAssetUnavailable(waiter.asset, reason);
+            const details = extractBrokerErrorDetails(data);
+            if (
+              isUnavailableRejectionCategory(details.category) ||
+              isUnavailableRejectionMessage(details.summary)
+            ) {
+              this.markAssetUnavailable(waiter.asset, details.summary, undefined, details.category);
             }
             waiter.resolve({
               success: false,
-              rejectionReason: reason,
+              rejectionReason: details.summary,
+              rejectionCategory: details.category,
+              rawBrokerResponse: details.rawBrokerResponse,
             });
           }
         }
@@ -1507,15 +1761,26 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
     if (!Array.isArray(data)) return this.getCachedAssets();
     const now = Date.now();
     let idx = 1;
+    const defaultExpirations = [1, 2, 3, 4, 5, 10, 15, 30, 45, 60];
     for (const row of data) {
       if (Array.isArray(row) && typeof row[1] === 'string') {
         const rawSym = String(row[1]);
         const name = fromQuotexAssetSymbol(rawSym);
         const rawOpen = row[14];
         const hasAvailability = typeof rawOpen === 'boolean' || typeof rawOpen === 'number';
-        const isOpen = hasAvailability ? Number(rawOpen) === 1 || rawOpen === true : false;
+        const cooldown = this.getActiveAssetCooldown(name);
+        const isOpen = !cooldown && (hasAvailability ? Number(rawOpen) === 1 || rawOpen === true : false);
         const payout = typeof row[5] === 'number' ? Math.round(row[5]) : null;
         const otc = name.endsWith('-OTC');
+        const binaryStatus: AssetMarketInfo['binaryStatus'] = cooldown
+          ? cooldown.category === 'ASSET_SUSPENDED'
+            ? 'SUSPENDED'
+            : 'CLOSED'
+          : !hasAvailability
+            ? 'UNKNOWN'
+            : isOpen
+              ? 'OPEN'
+              : 'CLOSED';
         this.assetsCache.set(name, {
           id: Number(row[0] ?? idx++),
           name,
@@ -1523,16 +1788,29 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           isOpen,
           payoutPercent: isOpen ? payout : null,
           optionType: !hasAvailability ? 'unknown' : isOpen ? 'binary' : 'closed',
-          availabilityStatus: !hasAvailability ? 'UNKNOWN' : isOpen ? 'AVAILABLE' : 'UNAVAILABLE',
-          availabilityReason: !hasAvailability
-            ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
-            : isOpen
-            ? 'Ativo disponível na Quotex.'
-            : 'Ativo fechado ou indisponível na Quotex neste momento.',
+          availabilityStatus: cooldown
+            ? 'UNAVAILABLE'
+            : !hasAvailability
+              ? 'UNKNOWN'
+              : isOpen
+                ? 'AVAILABLE'
+                : 'UNAVAILABLE',
+          availabilityReason: cooldown
+            ? cooldown.reason
+            : !hasAvailability
+              ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
+              : isOpen
+                ? 'Ativo disponível na Quotex.'
+                : 'ATIVO FECHADO: mercado fechado na Quotex neste momento.',
           turboOpen: false,
           binaryOpen: isOpen,
           digitalOpen: false,
+          binaryStatus,
           binaryPayoutPercent: isOpen ? payout : null,
+          supportedExpirations: isOpen ? defaultExpirations : [],
+          binarySupportedExpirations: isOpen ? defaultExpirations : [],
+          minAmount: 1,
+          maxAmount: null,
           supportedModalities: isOpen ? ['binary'] : [],
           otc,
           binarySupported: true,
@@ -1547,10 +1825,28 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         if (!rawSym) continue;
         const name = fromQuotexAssetSymbol(rawSym);
         const rawOpen = r.isOpen ?? r.active;
-        const hasAvailability = typeof rawOpen === 'boolean' || typeof rawOpen === 'number';
-        const isOpen = hasAvailability ? Number(rawOpen) === 1 || rawOpen === true : false;
+        const isSuspended = Boolean(r.isSuspended ?? r.suspended ?? r.disabled);
+        const hasAvailability = typeof rawOpen === 'boolean' || typeof rawOpen === 'number' || isSuspended;
+        const cooldown = this.getActiveAssetCooldown(name);
+        const rawIsOpen = hasAvailability && !isSuspended ? Number(rawOpen) === 1 || rawOpen === true : false;
+        const isOpen = !cooldown && rawIsOpen;
         const payout = r.profit !== undefined ? Math.round(Number(r.profit)) : null;
+        const minAmtRaw = Number(r.minAmount ?? r.min_amount ?? 1);
+        const maxAmtRaw = Number(r.maxAmount ?? r.max_amount ?? NaN);
+        const minAmount = Number.isFinite(minAmtRaw) && minAmtRaw > 0 ? minAmtRaw : 1;
+        const maxAmount = Number.isFinite(maxAmtRaw) && maxAmtRaw > 0 ? maxAmtRaw : null;
         const otc = name.endsWith('-OTC');
+        const binaryStatus: AssetMarketInfo['binaryStatus'] = cooldown
+          ? cooldown.category === 'ASSET_SUSPENDED'
+            ? 'SUSPENDED'
+            : 'CLOSED'
+          : isSuspended
+            ? 'SUSPENDED'
+            : !hasAvailability
+              ? 'UNKNOWN'
+              : isOpen
+                ? 'OPEN'
+                : 'CLOSED';
         this.assetsCache.set(name, {
           id: Number(r.id ?? idx++),
           name,
@@ -1558,16 +1854,31 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           isOpen,
           payoutPercent: isOpen ? payout : null,
           optionType: !hasAvailability ? 'unknown' : isOpen ? 'binary' : 'closed',
-          availabilityStatus: !hasAvailability ? 'UNKNOWN' : isOpen ? 'AVAILABLE' : 'UNAVAILABLE',
-          availabilityReason: !hasAvailability
-            ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
-            : isOpen
-            ? 'Ativo disponível na Quotex.'
-            : 'Ativo fechado ou indisponível na Quotex neste momento.',
+          availabilityStatus: cooldown
+            ? 'UNAVAILABLE'
+            : !hasAvailability
+              ? 'UNKNOWN'
+              : isOpen
+                ? 'AVAILABLE'
+                : 'UNAVAILABLE',
+          availabilityReason: cooldown
+            ? cooldown.reason
+            : isSuspended
+              ? `ATIVO SUSPENSO: ${name} encontra-se temporariamente suspenso pela Quotex.`
+              : !hasAvailability
+                ? 'A Quotex não forneceu estado de disponibilidade para este ativo (estado desconhecido).'
+                : isOpen
+                  ? 'Ativo disponível na Quotex.'
+                  : 'ATIVO FECHADO: mercado fechado na Quotex neste momento.',
           turboOpen: false,
           binaryOpen: isOpen,
           digitalOpen: false,
+          binaryStatus,
           binaryPayoutPercent: isOpen ? payout : null,
+          supportedExpirations: isOpen ? defaultExpirations : [],
+          binarySupportedExpirations: isOpen ? defaultExpirations : [],
+          minAmount,
+          maxAmount,
           supportedModalities: isOpen ? ['binary'] : [],
           otc,
           binarySupported: true,

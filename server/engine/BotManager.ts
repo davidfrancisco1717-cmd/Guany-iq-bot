@@ -23,6 +23,7 @@ import type {
   ForexRiskStats,
   MarketModality,
   PairDiagnosticEntry,
+  RejectionCategory,
   RiskStats,
   SessionSnapshot,
   StrategyId,
@@ -56,6 +57,11 @@ import {
   updateTradeResult,
 } from '../db/database.ts';
 import type { BrokerClient, BrokerForexPositionUpdate, OrderSettlement } from '../broker/BrokerClient.ts';
+import {
+  classifyRejectionReason,
+  formatRejectionCategory,
+  isUnavailableRejectionCategory,
+} from '../broker/rejectionClassifier.ts';
 import { runCandleBacktest } from './BacktestEngine.ts';
 import { analyzeForexCfdMarket, calculateForexPositionVolume } from './ForexCfdEngine.ts';
 import { analyzeMarketCandles } from './TechnicalAnalysis.ts';
@@ -102,13 +108,17 @@ export class UserBotRuntime extends EventEmitter {
   private assetRefreshTimer: NodeJS.Timeout | null = null;
   private cycleBusy = false;
   private forexCycleBusy = false;
+  private startLock = false;
+  private forexStartLock = false;
   private assetCooldownUntil = new Map<string, number>();
   private forexCooldownUntil = new Map<string, number>();
   private lastAvailabilitySignature = new Map<string, string>();
   private lastBlockedRecordAt = new Map<string, number>();
+  private lastEventThrottleAt = new Map<string, number>();
   private pairDiagnosticsMap = new Map<string, PairDiagnosticEntry>();
   private recentLifecycle: ExecutionLifecycleRecord[] = [];
   private lastBacktestReport: BacktestReport | null = null;
+  private isDuplicateEngineActive?: (engine: TradingEngineMode) => boolean;
   private lifecycleCounters = {
     signalsConfirmed: 0,
     signalsRejected: 0,
@@ -125,6 +135,7 @@ export class UserBotRuntime extends EventEmitter {
     realAccountConfirmed: boolean;
     demoValidated: boolean;
     client: BrokerClient;
+    isDuplicateEngineActive?: (engine: TradingEngineMode) => boolean;
   }) {
     super();
     this.rawToken = params.rawToken;
@@ -134,12 +145,19 @@ export class UserBotRuntime extends EventEmitter {
     this.realAccountConfirmed = params.realAccountConfirmed;
     this.demoValidated = params.demoValidated;
     this.client = params.client;
+    this.isDuplicateEngineActive = params.isDuplicateEngineActive;
     this.config = getBotConfig(this.userKey);
 
     this.attachClientListeners();
     this.startSettlementWatcher();
     this.startForexPositionsWatcher();
     this.startAssetAvailabilityWatcher();
+  }
+
+  isEngineRunning(engine: TradingEngineMode): boolean {
+    return engine === 'FOREX_CFD'
+      ? this.forexBotStatus === 'RUNNING' || this.forexLoopTimer !== null
+      : this.botStatus === 'RUNNING' || this.loopTimer !== null;
   }
 
   private attachClientListeners(): void {
@@ -310,11 +328,11 @@ export class UserBotRuntime extends EventEmitter {
     let changed = false;
 
     for (const asset of assets) {
-      const sig = `${asset.availabilityStatus}:${asset.isOpen}:${asset.optionType}:${asset.turboOpen ?? ''}:${asset.binaryOpen ?? ''}`;
+      const sig = `${asset.availabilityStatus}:${asset.isOpen}:${asset.optionType}:${asset.turboStatus ?? ''}:${asset.binaryStatus ?? ''}:${asset.digitalStatus ?? ''}`;
       const prev = this.lastAvailabilitySignature.get(asset.name);
       this.lastAvailabilitySignature.set(asset.name, sig);
 
-      if (asset.availabilityStatus === 'AVAILABLE') {
+      if (asset.availabilityStatus === 'AVAILABLE' && asset.isOpen) {
         for (const key of this.lastBlockedRecordAt.keys()) {
           if (key.startsWith(`${asset.name}:PRE_ANALYSIS:`)) {
             this.lastBlockedRecordAt.delete(key);
@@ -324,17 +342,26 @@ export class UserBotRuntime extends EventEmitter {
 
       if (prev && prev !== sig && watched.has(asset.name)) {
         changed = true;
-        const statusPt =
-          asset.availabilityStatus === 'AVAILABLE'
-            ? 'DISPONÍVEL'
-            : asset.availabilityStatus === 'UNAVAILABLE'
-            ? 'INDISPONÍVEL'
-            : 'DESCONHECIDO';
-        this.logEvent(
-          asset.availabilityStatus === 'AVAILABLE' ? 'info' : 'warn',
-          'broker',
-          `Disponibilidade atualizada em ${asset.name}: ${statusPt}${asset.availabilityReason ? ` (${asset.availabilityReason})` : ''}.`,
-        );
+        const wasUnavailable = prev.startsWith('UNAVAILABLE:') || prev.startsWith('UNKNOWN:');
+        if (wasUnavailable && asset.availabilityStatus === 'AVAILABLE' && asset.isOpen) {
+          this.logEvent(
+            'success',
+            'broker',
+            `Ativo ${asset.name} reativado automaticamente pela ${this.client.brokerLabel}: disponibilidade confirmada.`,
+          );
+        } else {
+          const statusPt =
+            asset.availabilityStatus === 'AVAILABLE'
+              ? 'DISPONÍVEL'
+              : asset.availabilityStatus === 'UNAVAILABLE'
+                ? 'INDISPONÍVEL'
+                : 'DESCONHECIDO';
+          this.logEvent(
+            asset.availabilityStatus === 'AVAILABLE' ? 'info' : 'warn',
+            'broker',
+            `Disponibilidade atualizada em ${asset.name}: ${statusPt}${asset.availabilityReason ? ` (${asset.availabilityReason})` : ''}.`,
+          );
+        }
       }
     }
 
@@ -349,6 +376,8 @@ export class UserBotRuntime extends EventEmitter {
     stage: BlockedOperationStage;
     availabilityStatus: AssetAvailabilityStatus;
     reason: string;
+    rejectionCategory?: RejectionCategory | null;
+    rawBrokerResponse?: string | null;
     throttleMs?: number;
   }): boolean {
     const now = Date.now();
@@ -373,6 +402,8 @@ export class UserBotRuntime extends EventEmitter {
       stage: params.stage,
       availabilityStatus: params.availabilityStatus,
       reason: params.reason,
+      rejectionCategory: params.rejectionCategory ?? classifyRejectionReason(params.reason),
+      rawBrokerResponse: params.rawBrokerResponse ?? null,
       createdAt: now,
     };
     insertBlockedOperation(this.userKey, record);
@@ -750,53 +781,76 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   startBot(): void {
-    if (this.client.getConnectionStatus() !== 'CONNECTED') {
-      throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o robô.`);
-    }
-
-    if (this.client.getAccountMode() === 'REAL') {
-      if (!this.demoValidated || !this.realAccountConfirmed) {
-        throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
-      }
-    }
-
-    const stats = this.computeRiskStats();
-    if (stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
-      throw new Error('Limite de perda diária já atingido hoje. Ajuste o limite ou aguarde o próximo dia.');
-    }
-    if (stats.dailyProfitLoss >= this.config.dailyProfitTarget) {
-      throw new Error('Meta de ganho diário já atingida hoje.');
-    }
-    if (stats.totalTradesToday >= this.config.maxDailyTrades) {
-      throw new Error('Limite máximo de operações diárias atingido.');
-    }
-
-    const activeBal = this.client.getActiveBalance();
-    if (this.client.getAccountMode() === 'TOURNAMENT' && (!activeBal || activeBal.mode !== 'TOURNAMENT')) {
-      throw new Error('Nenhuma conta de torneio inscrita selecionada na corretora.');
-    }
-    if (!activeBal || activeBal.amount < this.config.stakeAmount) {
+    if (
+      this.startLock ||
+      this.botStatus === 'RUNNING' ||
+      this.loopTimer !== null ||
+      this.isDuplicateEngineActive?.('BINARY')
+    ) {
+      this.logEventThrottled(
+        'duplicate_start:BINARY',
+        10_000,
+        'warn',
+        'risk',
+        'MOTOR JÁ EM EXECUÇÃO: pedido duplicado para iniciar o Robô Binárias ignorado (instância única ativa).',
+      );
       throw new Error(
-        this.client.getAccountMode() === 'TOURNAMENT'
-          ? 'Saldo insuficiente no torneio selecionado para o valor por operação configurado.'
-          : 'Saldo insuficiente na conta selecionada para o valor por operação configurado.',
+        'MOTOR JÁ EM EXECUÇÃO: já existe uma instância ativa do Robô Binárias para este utilizador.',
       );
     }
 
-    this.botStatus = 'RUNNING';
-    this.botStopReason = null;
-    this.logEvent(
-      'success',
-      'risk',
-      `Robô Binárias iniciado em modo ${this.client.getAccountMode()} (entrada fixa: ${this.config.stakeAmount} ${activeBal.currency}, duração: ${this.config.durationMinutes}m).`,
-    );
+    this.startLock = true;
+    try {
+      if (this.client.getConnectionStatus() !== 'CONNECTED') {
+        throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o robô.`);
+      }
 
-    this.stopLoop();
-    void this.runAnalysisCycle();
-    this.loopTimer = setInterval(() => {
+      if (this.client.getAccountMode() === 'REAL') {
+        if (!this.demoValidated || !this.realAccountConfirmed) {
+          throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
+        }
+      }
+
+      const stats = this.computeRiskStats();
+      if (stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
+        throw new Error('Limite de perda diária já atingido hoje. Ajuste o limite ou aguarde o próximo dia.');
+      }
+      if (stats.dailyProfitLoss >= this.config.dailyProfitTarget) {
+        throw new Error('Meta de ganho diário já atingida hoje.');
+      }
+      if (stats.totalTradesToday >= this.config.maxDailyTrades) {
+        throw new Error('Limite máximo de operações diárias atingido.');
+      }
+
+      const activeBal = this.client.getActiveBalance();
+      if (this.client.getAccountMode() === 'TOURNAMENT' && (!activeBal || activeBal.mode !== 'TOURNAMENT')) {
+        throw new Error('Nenhuma conta de torneio inscrita selecionada na corretora.');
+      }
+      if (!activeBal || activeBal.amount < this.config.stakeAmount) {
+        throw new Error(
+          this.client.getAccountMode() === 'TOURNAMENT'
+            ? 'Saldo insuficiente no torneio selecionado para o valor por operação configurado.'
+            : 'Saldo insuficiente na conta selecionada para o valor por operação configurado.',
+        );
+      }
+
+      this.botStatus = 'RUNNING';
+      this.botStopReason = null;
+      this.logEvent(
+        'success',
+        'risk',
+        `Robô Binárias iniciado em modo ${this.client.getAccountMode()} (entrada fixa: ${this.config.stakeAmount} ${activeBal.currency}, duração: ${this.config.durationMinutes}m).`,
+      );
+
+      this.stopLoop();
       void this.runAnalysisCycle();
-    }, 12_000);
-    this.emitStateUpdate();
+      this.loopTimer = setInterval(() => {
+        void this.runAnalysisCycle();
+      }, 12_000);
+      this.emitStateUpdate();
+    } finally {
+      this.startLock = false;
+    }
   }
 
   pauseBot(): void {
@@ -817,58 +871,81 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   startForexBot(): void {
-    if (this.client.getConnectionStatus() !== 'CONNECTED') {
-      throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o motor Forex CFD.`);
-    }
-
-    if (this.client.getAccountMode() === 'TOURNAMENT') {
+    if (
+      this.forexStartLock ||
+      this.forexBotStatus === 'RUNNING' ||
+      this.forexLoopTimer !== null ||
+      this.isDuplicateEngineActive?.('FOREX_CFD')
+    ) {
+      this.logEventThrottled(
+        'duplicate_start:FOREX_CFD',
+        10_000,
+        'warn',
+        'risk',
+        'MOTOR JÁ EM EXECUÇÃO: pedido duplicado para iniciar o Motor Forex CFD ignorado (instância única ativa).',
+      );
       throw new Error(
-        'As contas de torneio operam exclusivamente em Opções Binárias. Alterne para DEMO ou REAL para operar Forex CFD.',
+        'MOTOR JÁ EM EXECUÇÃO: já existe uma instância ativa do Motor Forex CFD para este utilizador.',
       );
     }
 
-    if (this.client.getAccountMode() === 'REAL') {
-      if (!this.demoValidated || !this.realAccountConfirmed) {
-        throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
+    this.forexStartLock = true;
+    try {
+      if (this.client.getConnectionStatus() !== 'CONNECTED') {
+        throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o motor Forex CFD.`);
       }
-    }
 
-    const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
-    const stats = this.computeForexRiskStats();
-    if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
-      throw new Error('Limite de perda diária Forex CFD já atingido hoje.');
-    }
-    if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
-      throw new Error('Meta de ganho diário Forex CFD já atingida hoje.');
-    }
-    if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
-      throw new Error('Limite máximo de operações Forex CFD diárias atingido.');
-    }
+      if (this.client.getAccountMode() === 'TOURNAMENT') {
+        throw new Error(
+          'As contas de torneio operam exclusivamente em Opções Binárias. Alterne para DEMO ou REAL para operar Forex CFD.',
+        );
+      }
 
-    const activeBal = this.client.getActiveBalance();
-    const volCheck = calculateForexPositionVolume({
-      balanceAmount: activeBal?.amount ?? 0,
-      dailyLossRemaining: stats.dailyLossRemaining,
-      forexConfig: fxCfg,
-    });
-    if (!activeBal || !volCheck.allowed || activeBal.amount < volCheck.volume) {
-      throw new Error(volCheck.reason || 'Saldo insuficiente para operar Forex CFD com os parâmetros definidos.');
-    }
+      if (this.client.getAccountMode() === 'REAL') {
+        if (!this.demoValidated || !this.realAccountConfirmed) {
+          throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
+        }
+      }
 
-    this.forexBotStatus = 'RUNNING';
-    this.forexStopReason = null;
-    this.logEvent(
-      'success',
-      'risk',
-      `Motor Forex CFD iniciado em modo ${this.client.getAccountMode()} (volume base: ${volCheck.volume.toFixed(2)} ${activeBal.currency}, alavancagem ${fxCfg.leverage}x).`,
-    );
+      const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
+      const stats = this.computeForexRiskStats();
+      if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
+        throw new Error('Limite de perda diária Forex CFD já atingido hoje.');
+      }
+      if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
+        throw new Error('Meta de ganho diário Forex CFD já atingida hoje.');
+      }
+      if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
+        throw new Error('Limite máximo de operações Forex CFD diárias atingido.');
+      }
 
-    this.stopForexLoop();
-    void this.runForexAnalysisCycle();
-    this.forexLoopTimer = setInterval(() => {
+      const activeBal = this.client.getActiveBalance();
+      const volCheck = calculateForexPositionVolume({
+        balanceAmount: activeBal?.amount ?? 0,
+        dailyLossRemaining: stats.dailyLossRemaining,
+        forexConfig: fxCfg,
+      });
+      if (!activeBal || !volCheck.allowed || activeBal.amount < volCheck.volume) {
+        throw new Error(volCheck.reason || 'Saldo insuficiente para operar Forex CFD com os parâmetros definidos.');
+      }
+
+      this.forexBotStatus = 'RUNNING';
+      this.forexStopReason = null;
+      this.logEvent(
+        'success',
+        'risk',
+        `Motor Forex CFD iniciado em modo ${this.client.getAccountMode()} (volume base: ${volCheck.volume.toFixed(2)} ${activeBal.currency}, alavancagem ${fxCfg.leverage}x).`,
+      );
+
+      this.stopForexLoop();
       void this.runForexAnalysisCycle();
-    }, 12_000);
-    this.emitStateUpdate();
+      this.forexLoopTimer = setInterval(() => {
+        void this.runForexAnalysisCycle();
+      }, 12_000);
+      this.emitStateUpdate();
+    } finally {
+      this.forexStartLock = false;
+    }
   }
 
   pauseForexBot(): void {
@@ -938,6 +1015,8 @@ export class UserBotRuntime extends EventEmitter {
     direction: TradeDirection | ForexDirection | null;
     message: string;
     orderId?: string | null;
+    rejectionCategory?: RejectionCategory | null;
+    rawBrokerResponse?: string | null;
   }): void {
     if (params.stage === 'SINAL_IDENTIFICADO') this.lifecycleCounters.signalsConfirmed += 1;
     else if (params.stage === 'ORDEM_ENVIADA') this.lifecycleCounters.ordersSent += 1;
@@ -953,6 +1032,8 @@ export class UserBotRuntime extends EventEmitter {
       direction: params.direction,
       message: params.message,
       orderId: params.orderId ?? null,
+      rejectionCategory: params.rejectionCategory ?? null,
+      rawBrokerResponse: params.rawBrokerResponse ?? null,
       timestamp: Date.now(),
     });
     if (this.recentLifecycle.length > 60) {
@@ -1011,6 +1092,9 @@ export class UserBotRuntime extends EventEmitter {
   private selectCandidateAssetsForCycle(assetsMeta: AssetMarketInfo[]): string[] {
     const minPayout = this.config.minPayoutPercent ?? 75;
     const allowDigital = this.config.allowDigitalFallback ?? true;
+    const dur = this.config.durationMinutes;
+    const now = Date.now();
+    const activeBal = this.client.getActiveBalance();
 
     if (this.config.assetSelectionMode !== 'AUTO') {
       return this.config.selectedAssets;
@@ -1018,19 +1102,69 @@ export class UserBotRuntime extends EventEmitter {
 
     const openAssets = assetsMeta.filter((a) => {
       if (!a.isOpen || a.availabilityStatus !== 'AVAILABLE') return false;
+      const cooldownUntil = this.assetCooldownUntil.get(a.name) ?? 0;
+      if (now < cooldownUntil) return false;
+
+      const turboExps =
+        a.turboSupportedExpirations !== undefined
+          ? a.turboSupportedExpirations
+          : [1, 2, 3, 4, 5];
+      const binaryExps =
+        a.binarySupportedExpirations && a.binarySupportedExpirations.length > 0
+          ? a.binarySupportedExpirations
+          : [15, 30, 45, 60];
+      const digitalExps =
+        a.digitalSupportedExpirations && a.digitalSupportedExpirations.length > 0
+          ? a.digitalSupportedExpirations
+          : [1, 5, 15];
+
+      const turboDeadtimeOk =
+        a.turboDeadtimeSeconds === undefined ||
+        a.turboDeadtimeSeconds === null ||
+        a.turboDeadtimeSeconds < dur * 60;
+
       const matchesDuration =
-        (this.config.durationMinutes <= 5 && a.turboOpen === true) ||
-        (this.config.durationMinutes > 5 && a.binaryOpen === true) ||
-        (allowDigital && [1, 5, 15].includes(this.config.durationMinutes) && a.digitalOpen === true) ||
-        (this.client.brokerId === 'QUOTEX' && a.binaryOpen === true);
-      return matchesDuration;
+        this.client.brokerId === 'QUOTEX'
+          ? a.binaryOpen === true &&
+            (a.supportedExpirations && a.supportedExpirations.length > 0
+              ? a.supportedExpirations.includes(dur)
+              : true)
+          : (dur <= 5 && a.turboOpen === true && turboDeadtimeOk && turboExps.includes(dur)) ||
+            (dur > 5 && a.binaryOpen === true && binaryExps.includes(dur)) ||
+            (allowDigital && [1, 5, 15].includes(dur) && a.digitalOpen === true && digitalExps.includes(dur));
+
+      if (!matchesDuration) return false;
+      if (a.minAmount && this.config.stakeAmount < a.minAmount) return false;
+      if (a.maxAmount && this.config.stakeAmount > a.maxAmount) return false;
+      if (activeBal && Number.isFinite(activeBal.amount) && activeBal.amount < this.config.stakeAmount) {
+        return false;
+      }
+      return true;
     });
 
-    // Record closed selected assets cleanly in diagnostics so operator understands why they were skipped
+    // Record closed/suspended/unsupported selected assets cleanly in diagnostics so operator sees why they were skipped
     for (const sel of this.config.selectedAssets) {
       const m = assetsMeta.find((a) => a.name === sel);
-      if (m && !m.isOpen) {
+      if (m && (!m.isOpen || m.availabilityStatus !== 'AVAILABLE')) {
         this.upsertPairDiagnostic(sel, m, this.latestAnalysis[sel] ?? null, m.availabilityReason || 'Ativo fechado');
+      } else if (m && !openAssets.some((o) => o.name === sel)) {
+        const cooldownUntil = this.assetCooldownUntil.get(sel) ?? 0;
+        if (now < cooldownUntil) {
+          const remSec = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+          this.upsertPairDiagnostic(
+            sel,
+            m,
+            this.latestAnalysis[sel] ?? null,
+            `DEADTIME ATIVO (${remSec}s restantes)`,
+          );
+        } else {
+          this.upsertPairDiagnostic(
+            sel,
+            m,
+            this.latestAnalysis[sel] ?? null,
+            `EXPIRAÇÃO NÃO SUPORTADA: ${dur}m indisponível em ${sel}.`,
+          );
+        }
       }
     }
 
@@ -1047,7 +1181,14 @@ export class UserBotRuntime extends EventEmitter {
 
     const selectedList = sorted.slice(0, 10).map((a) => a.name);
     if (selectedList.length === 0) {
-      return this.config.selectedAssets;
+      this.logEventThrottled(
+        'auto:no_compatible_assets',
+        60_000,
+        'warn',
+        'risk',
+        `[Modo Automático] Nenhum ativo aberto e compatível com expiração ${dur}m (e sem deadtime ativo) disponível na ${this.client.brokerLabel} neste momento.`,
+      );
+      return [];
     }
     return selectedList;
   }
@@ -1075,16 +1216,43 @@ export class UserBotRuntime extends EventEmitter {
       for (const asset of scanList) {
         if (this.botStatus !== 'RUNNING') break;
 
+        const assetInfoFromMeta = assetsMeta.find((a) => a.name === asset);
+        const cooldownUntil = this.assetCooldownUntil.get(asset) ?? 0;
+        if (Date.now() < cooldownUntil) {
+          const remSec = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
+          const deadtimeReason = `DEADTIME ATIVO em ${asset}: proteção contra entradas repetidas (${remSec}s restantes).`;
+          this.upsertPairDiagnostic(asset, assetInfoFromMeta, this.latestAnalysis[asset] ?? null, deadtimeReason);
+          if (!isAutoSelection) {
+            const recorded = this.recordBlockedOperation({
+              asset,
+              direction: null,
+              stage: 'PRE_ANALYSIS',
+              availabilityStatus: assetInfoFromMeta?.availabilityStatus ?? 'AVAILABLE',
+              reason: deadtimeReason,
+              rejectionCategory: 'DEADTIME_ACTIVE',
+              throttleMs: 60_000,
+            });
+            if (recorded) {
+              this.logEvent(
+                'info',
+                'risk',
+                `Operação bloqueada em ${asset} [${formatRejectionCategory('DEADTIME_ACTIVE')}]: ${deadtimeReason}`,
+              );
+            }
+          }
+          continue;
+        }
+
         this.currentlyAnalyzingAsset = asset;
         this.emitStateUpdate();
 
-        // Fail-closed availability check BEFORE analyzing/operating asset
+        // Fail-closed availability + parameters check BEFORE analyzing/operating asset
         const preCheck = await this.client.verifyAssetAvailability(
           asset,
           this.config.durationMinutes,
-          { allowDigitalFallback: allowDigital },
+          { allowDigitalFallback: allowDigital, amount: this.config.stakeAmount },
         );
-        const assetInfo = assetsMeta.find((a) => a.name === asset) ?? preCheck.assetInfo;
+        const assetInfo = assetInfoFromMeta ?? preCheck.assetInfo;
 
         if (!preCheck.available) {
           this.upsertPairDiagnostic(asset, assetInfo, this.latestAnalysis[asset] ?? null, preCheck.reason);
@@ -1094,20 +1262,16 @@ export class UserBotRuntime extends EventEmitter {
             stage: 'PRE_ANALYSIS',
             availabilityStatus: preCheck.status,
             reason: preCheck.reason,
+            rejectionCategory: preCheck.rejectionCategory ?? null,
             throttleMs: 180_000,
           });
           if (recorded && !isAutoSelection) {
             this.logEvent(
               'warn',
               'risk',
-              `Operação bloqueada em ${asset} (${preCheck.status === 'UNKNOWN' ? 'estado desconhecido' : 'indisponível'}): ${preCheck.reason}`,
+              `Operação bloqueada em ${asset} [${formatRejectionCategory(preCheck.rejectionCategory)}]: ${preCheck.reason}`,
             );
           }
-          continue;
-        }
-
-        const cooldownUntil = this.assetCooldownUntil.get(asset) ?? 0;
-        if (Date.now() < cooldownUntil) {
           continue;
         }
 
@@ -1205,33 +1369,39 @@ export class UserBotRuntime extends EventEmitter {
           continue;
         }
 
-        const shouldContinue = await this.executeValidatedBinaryCandidate({
+        const execOutcome = await this.executeValidatedBinaryCandidate({
           asset,
           analysis,
           assetInfo,
           modality,
         });
-        if (!shouldContinue) break;
+        if (execOutcome === 'STOP') break;
       }
 
       if (isAutoSelection && validAutoCandidates.length > 0 && this.botStatus === 'RUNNING') {
         validAutoCandidates.sort((a, b) => b.rankScore - a.rankScore);
-        const top = validAutoCandidates[0];
-        if (this.config.activeChartAsset !== top.asset) {
-          this.config.activeChartAsset = top.asset;
-          saveBotConfig(this.userKey, this.config);
-          this.logEvent(
-            'info',
-            'analysis',
-            `[Modo Automático] Par selecionado automaticamente: ${top.asset} (${top.analysis.strategyName} · ${top.analysis.confidenceScore}/100 · Payout ${top.assetInfo?.payoutPercent ?? '—'}%).`,
-          );
+        for (const candidate of validAutoCandidates) {
+          if (this.botStatus !== 'RUNNING') break;
+          const execOutcome = await this.executeValidatedBinaryCandidate({
+            asset: candidate.asset,
+            analysis: candidate.analysis,
+            assetInfo: candidate.assetInfo,
+            modality: candidate.modality,
+          });
+          if (execOutcome === 'STOP') break;
+          if (execOutcome === 'EXECUTED') {
+            if (this.config.activeChartAsset !== candidate.asset) {
+              this.config.activeChartAsset = candidate.asset;
+              saveBotConfig(this.userKey, this.config);
+              this.logEvent(
+                'info',
+                'analysis',
+                `[Modo Automático] Par selecionado automaticamente: ${candidate.asset} (${candidate.analysis.strategyName} · ${candidate.analysis.confidenceScore}/100 · Payout ${candidate.assetInfo?.payoutPercent ?? '—'}%).`,
+              );
+            }
+            break;
+          }
         }
-        await this.executeValidatedBinaryCandidate({
-          asset: top.asset,
-          analysis: top.analysis,
-          assetInfo: top.assetInfo,
-          modality: top.modality,
-        });
       }
     } finally {
       this.currentlyAnalyzingAsset = null;
@@ -1245,9 +1415,9 @@ export class UserBotRuntime extends EventEmitter {
     analysis: TradeSignalAnalysis;
     assetInfo: AssetMarketInfo | undefined;
     modality: MarketModality | 'unknown';
-  }): Promise<boolean> {
+  }): Promise<'EXECUTED' | 'PRE_ORDER_BLOCKED' | 'BROKER_REJECTED' | 'RISK_SKIPPED' | 'STOP'> {
     const { asset, analysis, assetInfo } = params;
-    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') return true;
+    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') return 'RISK_SKIPPED';
     const allowDigital = this.config.allowDigitalFallback ?? true;
 
     // Verify risk limits immediately before placing real order
@@ -1265,7 +1435,7 @@ export class UserBotRuntime extends EventEmitter {
         'risk',
         `Sinal ${analysis.direction} em ${asset} ignorado: limite de ${this.config.maxConcurrentTrades} operações simultâneas atingido.`,
       );
-      return true;
+      return 'STOP';
     }
     if (openExposure + this.config.stakeAmount > maxExposure) {
       this.logEvent(
@@ -1273,21 +1443,21 @@ export class UserBotRuntime extends EventEmitter {
         'risk',
         `Sinal ${analysis.direction} em ${asset} ignorado: exposição aberta (${openExposure.toFixed(2)}) + entrada excede o limite de exposição (${maxExposure.toFixed(2)}).`,
       );
-      return true;
+      return 'STOP';
     }
     if (stats.totalTradesToday >= this.config.maxDailyTrades) {
       this.botStatus = 'STOPPED';
       this.botStopReason = 'Número máximo de operações diárias atingido.';
       this.stopLoop();
       this.logEvent('warn', 'risk', this.botStopReason);
-      return false;
+      return 'STOP';
     }
     if (stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
       this.botStatus = 'STOPPED';
       this.botStopReason = 'Limite de perda diária atingido.';
       this.stopLoop();
       this.logEvent('error', 'risk', this.botStopReason);
-      return false;
+      return 'STOP';
     }
 
     const activeBalance = this.client.getActiveBalance();
@@ -1296,22 +1466,29 @@ export class UserBotRuntime extends EventEmitter {
       this.botStopReason = 'Saldo insuficiente para abrir nova operação.';
       this.stopLoop();
       this.logEvent('error', 'risk', this.botStopReason);
-      return false;
+      return 'STOP';
     }
 
-    // Immediate fresh broker availability re-validation right before sending the order
+    // Immediate fresh broker availability & parameter re-validation right before sending the order
     const preOrderCheck = await this.client.verifyAssetAvailability(
       asset,
       this.config.durationMinutes,
-      { forceRefresh: true, allowDigitalFallback: allowDigital },
+      {
+        forceRefresh: true,
+        allowDigitalFallback: allowDigital,
+        amount: this.config.stakeAmount,
+      },
     );
     if (!preOrderCheck.available) {
+      const category =
+        preOrderCheck.rejectionCategory ?? classifyRejectionReason(preOrderCheck.reason);
       this.recordBlockedOperation({
         asset,
         direction: analysis.direction,
         stage: 'PRE_ORDER',
         availabilityStatus: preOrderCheck.status,
         reason: preOrderCheck.reason,
+        rejectionCategory: category,
         throttleMs: 0,
       });
       this.pushLifecycleEvent({
@@ -1320,17 +1497,18 @@ export class UserBotRuntime extends EventEmitter {
         modality: params.modality,
         strategyId: analysis.strategyUsed ?? null,
         direction: analysis.direction,
-        message: `Bloqueada pré-ordem: ${preOrderCheck.reason}`,
+        rejectionCategory: category,
+        message: `[${formatRejectionCategory(category)}] ${preOrderCheck.reason}`,
       });
       this.logEvent(
         'warn',
         'trade',
-        `Compra ${analysis.direction} em ${asset} bloqueada na validação imediata pré-ordem: ${preOrderCheck.reason}`,
+        `Compra ${analysis.direction} em ${asset} bloqueada pré-ordem [${formatRejectionCategory(category)}]: ${preOrderCheck.reason}`,
       );
       const blockCooldownMs = Math.max(this.config.timeframeSeconds, this.config.cooldownSeconds ?? 0) * 1000;
       this.assetCooldownUntil.set(asset, Date.now() + blockCooldownMs);
       this.emitStateUpdate();
-      return true;
+      return 'PRE_ORDER_BLOCKED';
     }
 
     const resolvedModality: MarketModality | 'unknown' =
@@ -1348,12 +1526,12 @@ export class UserBotRuntime extends EventEmitter {
       modality: resolvedModality,
       strategyId: analysis.strategyUsed ?? null,
       direction: analysis.direction,
-      message: `Ordem ${analysis.direction} (${stake} ${activeBalance.currency}, ${this.config.durationMinutes}m, ${resolvedModality.toUpperCase()}) enviada à corretora.`,
+      message: `Ordem ${analysis.direction} (${stake} ${activeBalance.currency}, ${this.config.durationMinutes}m, ${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}) enviada à corretora.`,
     });
     this.logEvent(
       'info',
       'trade',
-      `A executar ${analysis.direction} em ${asset} [${resolvedModality.toUpperCase()}] (${stake} ${activeBalance.currency}, ${this.config.durationMinutes}m, ${analysis.strategyName || 'Motor'} ${analysis.confidenceScore}/100)...`,
+      `A executar ${analysis.direction} em ${asset} [${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}] (${stake} ${activeBalance.currency}, ${this.config.durationMinutes}m, ${analysis.strategyName || 'Motor'} ${analysis.confidenceScore}/100)...`,
     );
 
     const orderRes = await this.client.buyBinaryOption({
@@ -1370,6 +1548,9 @@ export class UserBotRuntime extends EventEmitter {
 
     if (!orderRes.success || !orderRes.orderId) {
       const reason = orderRes.rejectionReason || 'Ordem rejeitada pela corretora.';
+      const rejectionCategory =
+        orderRes.rejectionCategory ?? classifyRejectionReason(reason);
+      const rawBrokerResponse = orderRes.rawBrokerResponse ?? null;
       const rejectedId = crypto.randomUUID();
       insertTrade(this.userKey, {
         id: rejectedId,
@@ -1387,6 +1568,8 @@ export class UserBotRuntime extends EventEmitter {
         confidenceScore: analysis.confidenceScore,
         confirmedIndicators: analysis.confirmedIndicators,
         rejectionReason: reason,
+        rejectionCategory,
+        rawBrokerResponse,
         openedAt: Date.now(),
         closedAt: Date.now(),
       });
@@ -1421,35 +1604,47 @@ export class UserBotRuntime extends EventEmitter {
         profit: 0,
         executionStage: 'ORDEM_REJEITADA',
         errorMessage: reason,
+        rejectionCategory,
+        rawBrokerResponse,
         createdAt: Date.now(),
       });
       this.pushLifecycleEvent({
         asset,
         stage: 'ORDEM_REJEITADA',
-        modality: resolvedModality,
+        modality: orderRes.modality ?? resolvedModality,
         strategyId: analysis.strategyUsed ?? null,
         direction: analysis.direction,
-        message: reason,
+        rejectionCategory,
+        rawBrokerResponse,
+        message: `[${formatRejectionCategory(rejectionCategory)}] ${reason}`,
       });
 
-      if (isUnavailableRejectionMessage(reason)) {
-        this.client.markAssetUnavailable(asset, reason, this.config.durationMinutes);
-        this.recordBlockedOperation({
-          asset,
-          direction: analysis.direction,
-          stage: 'BROKER_REJECTED',
-          availabilityStatus: 'UNAVAILABLE',
-          reason,
-          throttleMs: 0,
-        });
-        void this.refreshAndTrackAssets(true);
+      if (isUnavailableRejectionCategory(rejectionCategory) || isUnavailableRejectionMessage(reason)) {
+        this.client.markAssetUnavailable(asset, reason, this.config.durationMinutes, rejectionCategory);
       }
 
-      this.logEvent('error', 'trade', `Ordem em ${asset} rejeitada pela ${this.client.brokerLabel}: ${reason}`);
+      this.recordBlockedOperation({
+        asset,
+        direction: analysis.direction,
+        stage: 'BROKER_REJECTED',
+        availabilityStatus: isUnavailableRejectionCategory(rejectionCategory)
+          ? 'UNAVAILABLE'
+          : preOrderCheck.status,
+        reason,
+        rejectionCategory,
+        rawBrokerResponse,
+        throttleMs: 0,
+      });
+
+      this.logEvent(
+        'error',
+        'trade',
+        `Ordem em ${asset} rejeitada pela ${this.client.brokerLabel} [${formatRejectionCategory(rejectionCategory)}]: ${reason}${rawBrokerResponse ? ` | Resp: ${rawBrokerResponse}` : ''}`,
+      );
       // Put asset on 2-minute cooldown after broker rejection and NEVER retry automatically
       this.assetCooldownUntil.set(asset, Date.now() + 120_000);
       this.emitStateUpdate();
-      return true;
+      return 'BROKER_REJECTED';
     }
 
     const tradeId = crypto.randomUUID();
@@ -1522,7 +1717,7 @@ export class UserBotRuntime extends EventEmitter {
     );
     void this.client.refreshBalances();
     this.emitStateUpdate();
-    return true;
+    return 'EXECUTED';
   }
 
   computeRiskStats(): RiskStats {
@@ -1973,6 +2168,9 @@ export class UserBotRuntime extends EventEmitter {
 
         if (!orderRes.success || (!orderRes.orderId && !orderRes.positionId)) {
           const reason = orderRes.rejectionReason || 'Ordem Forex CFD rejeitada pela corretora.';
+          const rejectionCategory =
+            orderRes.rejectionCategory ?? classifyRejectionReason(reason);
+          const rawBrokerResponse = orderRes.rawBrokerResponse ?? null;
           insertForexPosition(this.userKey, {
             id: crypto.randomUUID(),
             brokerOrderId: null,
@@ -1993,20 +2191,28 @@ export class UserBotRuntime extends EventEmitter {
             confidenceScore: analysis.confidenceScore,
             confirmations: analysis.confirmations,
             rejectionReason: reason,
+            rejectionCategory,
+            rawBrokerResponse,
             openedAt: Date.now(),
             closedAt: Date.now(),
           });
-          if (isUnavailableRejectionMessage(reason)) {
-            this.recordBlockedOperation({
-              asset,
-              direction: analysis.direction === 'BUY' ? 'CALL' : 'PUT',
-              stage: 'BROKER_REJECTED',
-              availabilityStatus: 'UNAVAILABLE',
-              reason: `[FOREX CFD] ${reason}`,
-              throttleMs: 0,
-            });
-          }
-          this.logEvent('error', 'trade', `[Forex CFD] Ordem em ${asset} rejeitada: ${reason}`);
+          this.recordBlockedOperation({
+            asset,
+            direction: analysis.direction === 'BUY' ? 'CALL' : 'PUT',
+            stage: 'BROKER_REJECTED',
+            availabilityStatus: isUnavailableRejectionCategory(rejectionCategory)
+              ? 'UNAVAILABLE'
+              : preOrderCfd.status,
+            reason: `[FOREX CFD] ${reason}`,
+            rejectionCategory,
+            rawBrokerResponse,
+            throttleMs: 0,
+          });
+          this.logEvent(
+            'error',
+            'trade',
+            `[Forex CFD] Ordem em ${asset} rejeitada [${formatRejectionCategory(rejectionCategory)}]: ${reason}`,
+          );
           this.forexCooldownUntil.set(asset, Date.now() + 120_000);
           this.emitStateUpdate();
           continue;
@@ -2087,6 +2293,20 @@ export class UserBotRuntime extends EventEmitter {
       dailyLossRemaining: Number(Math.max(0, fxCfg.dailyLossLimit + realizedToday).toFixed(2)),
       dailyProfitRemaining: Number(Math.max(0, fxCfg.dailyProfitTarget - realizedToday).toFixed(2)),
     };
+  }
+
+  private logEventThrottled(
+    key: string,
+    throttleMs: number,
+    level: EventLogItem['level'],
+    category: EventLogItem['category'],
+    message: string,
+  ): void {
+    const now = Date.now();
+    const last = this.lastEventThrottleAt.get(key) ?? 0;
+    if (now - last < throttleMs) return;
+    this.lastEventThrottleAt.set(key, now);
+    this.logEvent(level, category, message);
   }
 
   logEvent(
@@ -2334,6 +2554,19 @@ export class BotManager {
 
   getRuntime(rawToken: string): UserBotRuntime | undefined {
     return this.runtimes.get(rawToken);
+  }
+
+  hasActiveEngineForUser(
+    userKey: string,
+    engine: TradingEngineMode,
+    excludeToken?: string,
+  ): boolean {
+    for (const runtime of this.runtimes.values()) {
+      if (excludeToken && runtime.rawToken === excludeToken) continue;
+      if (runtime.userKey !== userKey) continue;
+      if (runtime.isEngineRunning(engine)) return true;
+    }
+    return false;
   }
 
   registerRuntime(runtime: UserBotRuntime): void {

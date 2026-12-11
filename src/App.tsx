@@ -20,7 +20,7 @@ export default function App() {
     apiClient
       .getState()
       .then((restored) => {
-        if (active && restored?.authenticated) {
+        if (active && restored?.authenticated && restored?.config) {
           setSnapshot(restored);
         }
       })
@@ -41,7 +41,9 @@ export default function App() {
 
     const cleanup = apiClient.connectWebSocket(
       (nextSnapshot) => {
-        setSnapshot(nextSnapshot);
+        if (nextSnapshot && nextSnapshot.config) {
+          setSnapshot(nextSnapshot);
+        }
       },
       (payload) => {
         const update = payload as {
@@ -100,14 +102,26 @@ export default function App() {
     );
   }
 
-  if (!snapshot) {
-    return <LoginView onAuthenticated={(initial) => setSnapshot(initial)} />;
+  if (!snapshot || !snapshot.config) {
+    return (
+      <LoginView
+        onAuthenticated={(initial) => {
+          if (initial && initial.config) {
+            setSnapshot(initial);
+          }
+        }}
+      />
+    );
   }
 
   return (
     <DashboardView
       snapshot={snapshot}
-      onSnapshotChange={(next) => setSnapshot(next)}
+      onSnapshotChange={(next) => {
+        if (next && next.config) {
+          setSnapshot(next);
+        }
+      }}
       onLoggedOut={() => {
         apiClient.clearStoredToken();
         setSnapshot(null);

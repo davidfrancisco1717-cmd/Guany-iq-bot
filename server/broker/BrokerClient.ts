@@ -9,6 +9,8 @@ import type {
   ConnectionStatus,
   ForexDirection,
   ForexPositionStatus,
+  MarketModality,
+  RejectionCategory,
   TradeDirection,
 } from '../../shared/types.ts';
 
@@ -25,7 +27,11 @@ export interface BinaryOrderResult {
   success: boolean;
   orderId?: string;
   rejectionReason?: string;
+  rejectionCategory?: RejectionCategory;
+  rawBrokerResponse?: string;
   expirationTimestamp?: number;
+  activeIdUsed?: number | null;
+  modality?: MarketModality;
 }
 
 export interface OrderSettlement {
@@ -40,9 +46,15 @@ export interface AssetAvailabilityCheck {
   available: boolean;
   status: AssetAvailabilityStatus;
   reason: string;
+  rejectionCategory?: RejectionCategory;
   optionType: 'turbo' | 'binary' | 'digital' | 'closed' | 'unknown';
   payoutPercent: number | null;
   checkedAt: number;
+  activeId?: number | null;
+  minAmount?: number | null;
+  maxAmount?: number | null;
+  deadtimeSeconds?: number | null;
+  supportedExpirations?: number[];
   assetInfo?: AssetMarketInfo;
 }
 
@@ -51,6 +63,7 @@ export interface CfdAvailabilityCheck {
   available: boolean;
   status: AssetAvailabilityStatus;
   reason: string;
+  rejectionCategory?: RejectionCategory;
   availableLeverages: number[];
   minAmount: number | null;
   checkedAt: number;
@@ -62,6 +75,8 @@ export interface ForexOrderResult {
   positionId?: string;
   entryPrice?: number;
   rejectionReason?: string;
+  rejectionCategory?: RejectionCategory;
+  rawBrokerResponse?: string;
 }
 
 export interface BrokerForexPositionUpdate {
@@ -104,9 +119,18 @@ export interface BrokerClient extends EventEmitter {
   verifyAssetAvailability(
     asset: string,
     durationMinutes: number,
-    options?: { forceRefresh?: boolean; allowDigitalFallback?: boolean },
+    options?: {
+      forceRefresh?: boolean;
+      allowDigitalFallback?: boolean;
+      amount?: number;
+    },
   ): Promise<AssetAvailabilityCheck>;
-  markAssetUnavailable(asset: string, reason: string, durationMinutes?: number): void;
+  markAssetUnavailable(
+    asset: string,
+    reason: string,
+    durationMinutes?: number,
+    category?: RejectionCategory,
+  ): void;
   verifyCfdAvailability(
     asset: string,
     options?: { forceRefresh?: boolean },

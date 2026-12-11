@@ -19,6 +19,7 @@ import type {
   StrategyId,
 } from '../../../shared/types.ts';
 import { EmptyState, StatusIndicator } from '../ui/TerminalPrimitives.tsx';
+import { getRejectionCategoryLabel, getRejectionCategoryTone } from '../../utils/rejectionLabels.ts';
 
 interface DiagnosticsSectionProps {
   snapshot: SessionSnapshot;
@@ -429,6 +430,24 @@ export function DiagnosticsSection({
                       </span>
                     </div>
                     <p className="text-[11px] text-[#82958B] leading-snug">{evt.message}</p>
+                    {(evt.rejectionCategory || evt.rawBrokerResponse) && (
+                      <div className="pt-1 space-y-1">
+                        {evt.rejectionCategory && (
+                          <span
+                            className={`inline-block px-1.5 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                              evt.rejectionCategory,
+                            )}`}
+                          >
+                            {getRejectionCategoryLabel(evt.rejectionCategory)}
+                          </span>
+                        )}
+                        {evt.rawBrokerResponse && (
+                          <pre className="p-1.5 rounded bg-[#050807] border border-[rgba(85,125,105,0.2)] font-mono text-[10px] text-[#CFE4D8] whitespace-pre-wrap break-all">
+                            {evt.rawBrokerResponse}
+                          </pre>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -538,6 +557,27 @@ export function DiagnosticsSection({
                   <p className="text-[11px] text-[#82958B] truncate">
                     {STRATEGY_LABEL_MAP[entry.strategyId] || entry.strategyId} · {entry.marketContext}
                   </p>
+                  {(entry.rejectionCategory || entry.rawBrokerResponse) && (
+                    <div className="pt-0.5 space-y-1">
+                      {entry.rejectionCategory && (
+                        <span
+                          className={`inline-block px-1.5 py-0.5 rounded border font-mono text-[10px] ${getRejectionCategoryTone(
+                            entry.rejectionCategory,
+                          )}`}
+                        >
+                          {getRejectionCategoryLabel(entry.rejectionCategory)}
+                        </span>
+                      )}
+                      {entry.rawBrokerResponse && (
+                        <p
+                          className="font-mono text-[10px] text-[#CFE4D8]/80 truncate"
+                          title={entry.rawBrokerResponse}
+                        >
+                          {entry.rawBrokerResponse}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

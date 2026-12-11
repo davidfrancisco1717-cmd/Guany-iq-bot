@@ -17,6 +17,7 @@ import type {
   ForexPositionRecord,
   OperationalMemoryEntry,
   PatternPerformanceStat,
+  RejectionCategory,
   StrategyPerformanceMetric,
   TradeRecord,
 } from '../../shared/types.ts';
@@ -206,6 +207,14 @@ for (const ddl of [
   "ALTER TABLE analysis_history ADD COLUMN lots_defenses_summary TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE analysis_history ADD COLUMN confluences_summary TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE sessions ADD COLUMN broker TEXT NOT NULL DEFAULT 'IQ_OPTION'",
+  'ALTER TABLE trades ADD COLUMN rejection_category TEXT',
+  'ALTER TABLE trades ADD COLUMN raw_broker_response TEXT',
+  'ALTER TABLE blocked_operations ADD COLUMN rejection_category TEXT',
+  'ALTER TABLE blocked_operations ADD COLUMN raw_broker_response TEXT',
+  'ALTER TABLE forex_positions ADD COLUMN rejection_category TEXT',
+  'ALTER TABLE forex_positions ADD COLUMN raw_broker_response TEXT',
+  'ALTER TABLE operational_memory ADD COLUMN rejection_category TEXT',
+  'ALTER TABLE operational_memory ADD COLUMN raw_broker_response TEXT',
 ]) {
   try {
     db.exec(ddl);
@@ -399,8 +408,8 @@ export function insertTrade(userKey: string, trade: TradeRecord): void {
     INSERT INTO trades (
       id, user_key, broker_order_id, asset, direction, amount, duration_minutes,
       account_mode, entry_price, close_price, status, profit, payout_percent,
-      confidence_score, indicators_json, rejection_reason, opened_at, closed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      confidence_score, indicators_json, rejection_reason, rejection_category, raw_broker_response, opened_at, closed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     trade.id,
@@ -419,6 +428,8 @@ export function insertTrade(userKey: string, trade: TradeRecord): void {
     trade.confidenceScore,
     JSON.stringify(trade.confirmedIndicators),
     trade.rejectionReason,
+    trade.rejectionCategory ?? null,
+    trade.rawBrokerResponse ?? null,
     trade.openedAt,
     trade.closedAt,
   );
@@ -430,10 +441,15 @@ export function updateTradeResult(tradeId: string, updates: {
   closePrice: number | null;
   closedAt: number;
   rejectionReason?: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
 }): void {
   const stmt = db.prepare(`
     UPDATE trades
-    SET status = ?, profit = ?, close_price = ?, closed_at = ?, rejection_reason = COALESCE(?, rejection_reason)
+    SET status = ?, profit = ?, close_price = ?, closed_at = ?,
+        rejection_reason = COALESCE(?, rejection_reason),
+        rejection_category = COALESCE(?, rejection_category),
+        raw_broker_response = COALESCE(?, raw_broker_response)
     WHERE id = ?
   `);
   stmt.run(
@@ -442,6 +458,8 @@ export function updateTradeResult(tradeId: string, updates: {
     updates.closePrice,
     updates.closedAt,
     updates.rejectionReason ?? null,
+    updates.rejectionCategory ?? null,
+    updates.rawBrokerResponse ?? null,
     tradeId,
   );
 }
@@ -466,6 +484,8 @@ export function listTrades(userKey: string, limit = 100): TradeRecord[] {
     confidence_score: number;
     indicators_json: string;
     rejection_reason: string | null;
+    rejection_category?: RejectionCategory | null;
+    raw_broker_response?: string | null;
     opened_at: number;
     closed_at: number | null;
   }>;
@@ -485,6 +505,8 @@ export function listTrades(userKey: string, limit = 100): TradeRecord[] {
     confidenceScore: r.confidence_score,
     confirmedIndicators: JSON.parse(r.indicators_json) as string[],
     rejectionReason: r.rejection_reason,
+    rejectionCategory: r.rejection_category ?? null,
+    rawBrokerResponse: r.raw_broker_response ?? null,
     openedAt: r.opened_at,
     closedAt: r.closed_at,
   }));
@@ -673,8 +695,8 @@ export function insertBlockedOperation(userKey: string, record: BlockedOperation
   const stmt = db.prepare(`
     INSERT INTO blocked_operations (
       id, user_key, asset, direction, amount, duration_minutes,
-      account_mode, stage, availability_status, reason, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      account_mode, stage, availability_status, reason, rejection_category, raw_broker_response, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     record.id,
@@ -687,6 +709,8 @@ export function insertBlockedOperation(userKey: string, record: BlockedOperation
     record.stage,
     record.availabilityStatus,
     record.reason,
+    record.rejectionCategory ?? null,
+    record.rawBrokerResponse ?? null,
     record.createdAt,
   );
 }
@@ -705,6 +729,8 @@ export function listBlockedOperations(userKey: string, limit = 80): BlockedOpera
     stage: BlockedOperationStage;
     availability_status: AssetAvailabilityStatus;
     reason: string;
+    rejection_category?: RejectionCategory | null;
+    raw_broker_response?: string | null;
     created_at: number;
   }>;
   return rows.map((r) => ({
@@ -717,6 +743,8 @@ export function listBlockedOperations(userKey: string, limit = 80): BlockedOpera
     stage: r.stage,
     availabilityStatus: r.availability_status,
     reason: r.reason,
+    rejectionCategory: r.rejection_category ?? null,
+    rawBrokerResponse: r.raw_broker_response ?? null,
     createdAt: r.created_at,
   }));
 }
@@ -726,9 +754,9 @@ export function insertForexPosition(userKey: string, pos: ForexPositionRecord): 
     INSERT INTO forex_positions (
       id, user_key, broker_order_id, broker_position_id, asset, direction, volume, leverage,
       account_mode, entry_price, current_price, stop_loss, take_profit, close_price,
-      status, unrealized_pnl, realized_pnl, confidence_score, confirmations_json, rejection_reason,
-      opened_at, closed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      status, unrealized_pnl, realized_pnl, confidence_score, confirmations_json,
+      rejection_reason, rejection_category, raw_broker_response, opened_at, closed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     pos.id,
@@ -751,6 +779,8 @@ export function insertForexPosition(userKey: string, pos: ForexPositionRecord): 
     pos.confidenceScore,
     JSON.stringify(pos.confirmations),
     pos.rejectionReason,
+    pos.rejectionCategory ?? null,
+    pos.rawBrokerResponse ?? null,
     pos.openedAt,
     pos.closedAt,
   );
@@ -819,6 +849,8 @@ export function listForexPositions(userKey: string, limit = 100): ForexPositionR
     confidence_score: number;
     confirmations_json: string;
     rejection_reason: string | null;
+    rejection_category?: RejectionCategory | null;
+    raw_broker_response?: string | null;
     opened_at: number;
     closed_at: number | null;
   }>;
@@ -849,6 +881,8 @@ export function listForexPositions(userKey: string, limit = 100): ForexPositionR
       confidenceScore: r.confidence_score,
       confirmations,
       rejectionReason: r.rejection_reason,
+      rejectionCategory: r.rejection_category ?? null,
+      rawBrokerResponse: r.raw_broker_response ?? null,
       openedAt: r.opened_at,
       closedAt: r.closed_at,
     };
@@ -878,8 +912,8 @@ export function insertOperationalMemory(
     INSERT INTO operational_memory (
       id, user_key, trade_id, asset, timeframe_seconds, strategy_id,
       market_context, entry_conditions_json, confidence_score,
-      outcome, profit, execution_stage, error_message, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      outcome, profit, execution_stage, error_message, rejection_category, raw_broker_response, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     entry.id,
@@ -895,6 +929,8 @@ export function insertOperationalMemory(
     entry.profit,
     entry.executionStage,
     entry.errorMessage,
+    entry.rejectionCategory ?? null,
+    entry.rawBrokerResponse ?? null,
     entry.createdAt,
   );
 }
@@ -906,11 +942,16 @@ export function updateOperationalMemoryByTradeId(
     profit: number;
     executionStage: ExecutionStage;
     errorMessage?: string | null;
+    rejectionCategory?: RejectionCategory | null;
+    rawBrokerResponse?: string | null;
   },
 ): void {
   const stmt = db.prepare(`
     UPDATE operational_memory
-    SET outcome = ?, profit = ?, execution_stage = ?, error_message = COALESCE(?, error_message)
+    SET outcome = ?, profit = ?, execution_stage = ?,
+        error_message = COALESCE(?, error_message),
+        rejection_category = COALESCE(?, rejection_category),
+        raw_broker_response = COALESCE(?, raw_broker_response)
     WHERE trade_id = ?
   `);
   stmt.run(
@@ -918,6 +959,8 @@ export function updateOperationalMemoryByTradeId(
     updates.profit,
     updates.executionStage,
     updates.errorMessage ?? null,
+    updates.rejectionCategory ?? null,
+    updates.rawBrokerResponse ?? null,
     tradeId,
   );
 }
@@ -938,6 +981,8 @@ export function listOperationalMemory(userKey: string, limit = 120): Operational
     profit: number;
     execution_stage: ExecutionStage;
     error_message: string | null;
+    rejection_category?: RejectionCategory | null;
+    raw_broker_response?: string | null;
     created_at: number;
   }>;
   return rows.map((r) => {
@@ -959,6 +1004,8 @@ export function listOperationalMemory(userKey: string, limit = 120): Operational
       profit: r.profit,
       executionStage: r.execution_stage,
       errorMessage: r.error_message,
+      rejectionCategory: r.rejection_category ?? null,
+      rawBrokerResponse: r.raw_broker_response ?? null,
       createdAt: r.created_at,
     };
   });
