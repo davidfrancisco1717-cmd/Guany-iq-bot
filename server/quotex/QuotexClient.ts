@@ -18,6 +18,7 @@ import type {
   BrokerClient,
   BrokerForexPositionUpdate,
   BrokerLoginResult,
+  BrokerOptionPositionRecord,
   CfdAvailabilityCheck,
   ForexOrderResult,
   OrderSettlement,
@@ -482,6 +483,10 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
 
   getServerTimestampSec(): number {
     return this.serverTimestampSec;
+  }
+
+  getServerTimestampMs(): number {
+    return this.serverTimestampSec * 1000;
   }
 
   getBalancesList(): BrokerBalance[] {
@@ -1107,6 +1112,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         this.activeOrderQueue = this.activeOrderQueue.filter((id) => id !== reqId);
         resolve({
           success: false,
+          ambiguous: true,
           rejectionReason: 'Tempo limite (8s) sem confirmação de ordem pela Quotex.',
           rejectionCategory: 'COMMUNICATION_ERROR',
           activeIdUsed: guardCheck.activeId ?? null,
@@ -1150,6 +1156,18 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
   queryBetInfo(_orderId: string): Promise<OrderSettlement | null> {
     // Quotex envia liquidações por evento WebSocket (s_orders/close)
     return Promise.resolve(null);
+  }
+
+  async queryOpenOptionPositions(): Promise<BrokerOptionPositionRecord[]> {
+    return [];
+  }
+
+  async queryClosedOptionPositions(_limit = 30): Promise<BrokerOptionPositionRecord[]> {
+    return [];
+  }
+
+  async queryOptionById(_orderId: string): Promise<BrokerOptionPositionRecord | null> {
+    return null;
   }
 
   async verifyCfdAvailability(asset: string): Promise<CfdAvailabilityCheck> {

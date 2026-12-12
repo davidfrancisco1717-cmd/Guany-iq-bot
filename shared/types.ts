@@ -5,7 +5,17 @@ export type ConnectionStatus = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'RE
 export type BotStatus = 'STOPPED' | 'RUNNING' | 'PAUSED' | 'EMERGENCY_STOP';
 export type TradeDirection = 'CALL' | 'PUT';
 export type ForexDirection = 'BUY' | 'SELL';
-export type TradeStatus = 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED';
+export type TradeStatus = 'PENDING' | 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'UNKNOWN';
+export type TradeExecutionState =
+  | 'ANALISANDO'
+  | 'ORDEM_ENVIADA'
+  | 'AGUARDANDO_CONFIRMACAO'
+  | 'ACEITE_PELA_CORRETORA'
+  | 'OPERACAO_EM_ANDAMENTO'
+  | 'RESULTADO_PENDENTE'
+  | 'FINALIZADA'
+  | 'REJEITADA'
+  | 'ESTADO_DESCONHECIDO';
 export type ForexPositionStatus =
   | 'OPEN'
   | 'CLOSED_TP'
@@ -44,6 +54,7 @@ export type RejectionCategory =
 export type AssetSelectionMode = 'MANUAL' | 'AUTO';
 export type StrategyId =
   | 'AUTO'
+  | 'MHI'
   | 'LOGICA_DO_PRECO'
   | 'PRIMEIRO_REGISTO'
   | 'DUPLA_POSICAO'
@@ -56,9 +67,13 @@ export type ConcreteStrategyId = Exclude<StrategyId, 'AUTO'>;
 export type ExecutionStage =
   | 'SINAL_IDENTIFICADO'
   | 'ORDEM_ENVIADA'
+  | 'AGUARDANDO_CONFIRMACAO'
   | 'ORDEM_ACEITE'
+  | 'OPERACAO_EM_ANDAMENTO'
+  | 'RESULTADO_PENDENTE'
   | 'OPERACAO_EXECUTADA'
-  | 'ORDEM_REJEITADA';
+  | 'ORDEM_REJEITADA'
+  | 'ESTADO_DESCONHECIDO';
 export type MarketModality = 'turbo' | 'binary' | 'digital' | 'forex';
 
 export interface AssetMarketInfo {
@@ -185,6 +200,11 @@ export interface PriceZone {
   midpoint: number;
   touches: number;
   lastReactionTime: number;
+  rejectionsCount?: number;
+  confirmedBreakoutsCount?: number;
+  falseBreakoutsCount?: number;
+  minBarsBetweenTests?: number;
+  strengthScore?: number; // 0-100 historical zone strength
 }
 
 export interface CandlePatternInfo {
@@ -224,6 +244,65 @@ export interface WyckoffSnapshot {
   summary: string;
 }
 
+export type MhiCandleType = 'ALTA' | 'BAIXA' | 'INDECISAO';
+export type MhiAnalysisState = 'ANALISANDO' | 'OPORTUNIDADE' | 'BLOQUEADO' | 'AGUARDAR';
+
+export interface MhiCycleCandle {
+  index: 1 | 2 | 3;
+  from: number;
+  to: number;
+  type: MhiCandleType;
+  bodyPercent: number;
+}
+
+export interface MhiSnapshot {
+  state: MhiAnalysisState;
+  stateLabel: string;
+  timeframeSeconds: number;
+  timeframeLabel: string;
+  cycleStartSec: number;
+  cycleEndSec: number;
+  cycleLabel: string;
+  candlesPerCycle: number;
+  candlesInCycle: MhiCycleCandle[];
+  sequenceTag: string | null; // e.g. 'AAB', 'BBA', 'ABA'
+  sequenceLabel: string; // e.g. 'ALTA · ALTA · BAIXA'
+  alternationType: 'PREDOMINANCIA' | 'ALTERNANCIA' | 'UNANIMIDADE' | 'INDECISAO' | 'INCOMPLETO';
+  alternationLabel: string;
+  indecisionCount: number;
+  direction: TradeDirection | 'AGUARDAR';
+  entryWindowOpen: boolean;
+  entryWindowRemainingSec: number;
+  validationResult: string;
+  confidenceScore: number;
+  valid: boolean;
+  reason: string;
+}
+
+export interface MhiPerformanceBucket {
+  key: string;
+  opportunities: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
+}
+
+export interface MhiStats {
+  opportunitiesIdentified: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
+  byAsset: MhiPerformanceBucket[];
+  byTimeframe: MhiPerformanceBucket[];
+  bySequence: MhiPerformanceBucket[];
+}
+
 export interface StrategyCandidateResult {
   strategyId: ConcreteStrategyId;
   strategyName: string;
@@ -237,6 +316,108 @@ export interface StrategyCandidateResult {
   riskNote: string;
   reason: string;
   confirmCount: number;
+  expirationCompatible?: boolean;
+  suggestedDurationMinutes?: number;
+}
+
+export type PriceActionSignal = 'CALL' | 'PUT' | 'HOLD';
+
+export type PriceActionTriggerGroup =
+  | 'REJEICAO'
+  | 'VELA_DE_COMANDO'
+  | 'ROMPIMENTO_CONTINUIDADE'
+  | 'NENHUM';
+
+export type PriceActionCandleClassification =
+  | 'ALTA'
+  | 'BAIXA'
+  | 'DOJI'
+  | 'COMANDO'
+  | 'REJEICAO'
+  | 'FORCA'
+  | 'EXAUSTAO'
+  | 'NEUTRO';
+
+export interface PriceActionCandleAnalysis {
+  candleTime: number;
+  isClosed: boolean;
+  formingCandleExcluded: boolean;
+  ohlcValid: boolean;
+  direction: 'ALTA' | 'BAIXA' | 'NEUTRO';
+  classification: PriceActionCandleClassification;
+  bodySize: number;
+  totalRange: number;
+  upperWickSize: number;
+  lowerWickSize: number;
+  bodyToRangeRatio: number; // 0..1
+  upperWickPercent: number;
+  lowerWickPercent: number;
+  isDoji: boolean;
+  isCommandCandle: boolean;
+  isRejectionCandle: boolean;
+  isStrengthCandle: boolean;
+  isExhaustionCandle: boolean;
+  isGiantCandle: boolean;
+  sequencePattern: string;
+}
+
+export interface PriceActionZoneSummary {
+  kind: PriceZone['kind'];
+  low: number;
+  high: number;
+  midpoint: number;
+  touches: number;
+  rejectionsCount: number;
+  confirmedBreakoutsCount: number;
+  falseBreakoutsCount: number;
+  historicalStrength: number; // 0..100
+  distanceFromPriceAtr: number;
+  label: string;
+}
+
+export interface PriceActionScoreBreakdown {
+  zoneQuality: number; // 0..20
+  candleConfirmation: number; // 0..20
+  marketStructure: number; // 0..20
+  trendContext: number; // 0..15
+  riskAndRoom: number; // 0..15
+  internalModulesConfluence: number; // 0..10
+  totalTechnicalQuality: number; // 0..100
+  isProbabilityEstimate: false;
+  validatedWinRateEstimatePercent: number | null;
+  sampleSize: number;
+}
+
+export interface PriceActionModuleReport {
+  decision: PriceActionSignal;
+  approved: boolean;
+  triggerGroup: PriceActionTriggerGroup;
+  patternIdentified: string;
+  zoneAnalyzed: string;
+  analyzedZoneDetail: PriceActionZoneSummary | null;
+  proposedDirection: PriceActionSignal;
+  technicalQualityScore: number; // 0..100 (NOT probability)
+  scoreBreakdown: PriceActionScoreBreakdown;
+  candleStateLabel: string;
+  candleAnalysis: PriceActionCandleAnalysis;
+  timeframeLabel: string;
+  timeframeSeconds: number;
+  configuredExpirationMinutes: number;
+  expirationCompatible: boolean;
+  marketFilterPassed: boolean;
+  holdReason: string | null;
+  technicalReason: string;
+  otherModulesConfirmations: string[];
+  analysisDataUsed: {
+    candlesAnalyzed: number;
+    closedCandlesOnly: boolean;
+    formingCandleExcluded: boolean;
+    atr14: number;
+    adaptiveZoneTolerance: number;
+    decimalPrecision: number;
+    marketCondition: string;
+    activeZonesCount: number;
+  };
 }
 
 export interface PriceActionSnapshot {
@@ -268,6 +449,7 @@ export interface PriceActionSnapshot {
     identifiedConfirmation: string;
     decisionSummary: string;
   };
+  moduleReport?: PriceActionModuleReport;
 }
 
 export interface ConfidenceBreakdownItem {
@@ -674,6 +856,23 @@ export interface PatternPerformanceStat {
   winRatePercent: number | null;
 }
 
+export interface PriceActionLearningStat {
+  asset: string;
+  timeframeSeconds: number;
+  patternType: string;
+  direction: TradeDirection | 'AGUARDAR';
+  zoneType: string;
+  marketCondition: string;
+  durationMinutes: number;
+  tradesCount: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
+  sampleAdequate: boolean;
+}
+
 export interface TradeSignalAnalysis {
   asset: string;
   timeframeSeconds: number;
@@ -692,8 +891,11 @@ export interface TradeSignalAnalysis {
   logicaDoPreco: LogicaDoPrecoSnapshot;
   strategyUsed?: ConcreteStrategyId;
   strategyName?: string;
+  engineLabel?: string;
+  internalModulesUsed?: string[];
   strategyCandidates?: StrategyCandidateResult[];
   wyckoff?: WyckoffSnapshot;
+  mhi?: MhiSnapshot;
   decisionChecks11?: DecisionCheckItem[];
   diagnosticsSummary?: string;
 }
@@ -701,6 +903,10 @@ export interface TradeSignalAnalysis {
 export interface TradeRecord {
   id: string;
   brokerOrderId: string | null;
+  brokerPositionId?: string | null;
+  clientOrderKey?: string | null;
+  modality?: MarketModality | 'unknown' | null;
+  executionState?: TradeExecutionState;
   asset: string;
   direction: TradeDirection;
   amount: number;
@@ -710,14 +916,57 @@ export interface TradeRecord {
   closePrice: number | null;
   status: TradeStatus;
   profit: number;
+  payoutAmount?: number | null;
   payoutPercent: number | null;
   confidenceScore: number;
   confirmedIndicators: string[];
   rejectionReason: string | null;
   rejectionCategory?: RejectionCategory | null;
   rawBrokerResponse?: string | null;
+  balanceBefore?: number | null;
+  balanceAfter?: number | null;
+  expectedExpiresAt?: number | null;
+  reconciliationNote?: string | null;
   openedAt: number; // ms
   closedAt: number | null; // ms
+}
+
+export type SyncStatusState =
+  | 'SYNCHRONIZED'
+  | 'SYNCING'
+  | 'DIVERGENCE_ALERT'
+  | 'DISCONNECTED';
+
+export interface SyncAlert {
+  id: string;
+  severity: 'info' | 'warn' | 'error';
+  code:
+    | 'DIVERGENCE_DETECTED'
+    | 'DIVERGENCE_CORRECTED'
+    | 'MISSING_LOCAL_TRADE'
+    | 'BALANCE_MISMATCH'
+    | 'RESULT_PENDING'
+    | 'CONNECTION_INTERRUPTED';
+  tradeId?: string | null;
+  brokerOrderId?: string | null;
+  asset?: string | null;
+  message: string;
+  details?: string | null;
+  resolved: boolean;
+  createdAt: number;
+}
+
+export interface SyncStatus {
+  state: SyncStatusState;
+  lastSyncedAt: number | null;
+  lastBalanceCheckedAt: number | null;
+  lastReconciledAt: number | null;
+  lastBrokerResponseAt: number | null;
+  divergencesDetectedCount: number;
+  divergencesFixedCount: number;
+  pendingResultCount: number;
+  openPositionsOnBroker: number;
+  activeAlerts: SyncAlert[];
 }
 
 export interface AnalysisHistoryItem {
@@ -732,11 +981,14 @@ export interface AnalysisHistoryItem {
   candleStrength: CommandCandleStrength;
   payoutPercent: number | null;
   patternsIdentified?: string[];
+  patternType?: string;
+  zoneType?: string;
+  profit?: number;
   lotsDefensesSummary?: string;
   confluencesSummary?: string;
   explanationSummary: string;
   tradeId: string | null;
-  outcome: 'PENDING' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'NOT_EXECUTED';
+  outcome: 'PENDING' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'NOT_EXECUTED' | 'UNKNOWN';
   createdAt: number;
 }
 
@@ -836,8 +1088,8 @@ export interface BotConfig {
   allowDigitalFallback?: boolean;
   selectedAssets: string[];
   activeChartAsset: string;
-  timeframeSeconds: number; // 60, 120, 300
-  durationMinutes: number; // 1, 2, 5, 15
+  timeframeSeconds: number; // 60, 300, 900, 1800, 3600, 14400
+  durationMinutes: number; // 1, 2, 5, 15, 30, 60
   stakeAmount: number;
   maxConcurrentTrades: number;
   dailyLossLimit: number;
@@ -847,8 +1099,26 @@ export interface BotConfig {
   minConfidence: number; // 60-95
   cooldownSeconds?: number; // Pause between trades on same asset / cycle (seconds)
   maxExposureAmount?: number; // Total simultaneous open stake cap
+  requireEntryConfirmation?: boolean;
   commandCandleThresholds: CommandCandleThresholds;
   forexConfig?: ForexCfdConfig;
+}
+
+export interface PendingEntryOpportunity {
+  id: string;
+  asset: string;
+  direction: TradeDirection;
+  amount: number;
+  durationMinutes: number;
+  modality: MarketModality | 'unknown';
+  timeframeSeconds: number;
+  payoutPercent: number | null;
+  qualityScore: number;
+  technicalReason: string;
+  strategyName: string;
+  internalModulesUsed: string[];
+  createdAt: number;
+  expiresAt: number;
 }
 
 export interface PairDiagnosticEntry {
@@ -890,6 +1160,14 @@ export interface BotDiagnostics {
   assetSelectionMode: AssetSelectionMode;
   activeSelectedAsset: string | null;
   activeStrategy: StrategyId;
+  engineLabel?: string;
+  internalModulesUsed?: string[];
+  autoSelectedAsset?: string | null;
+  autoSelectedStrategy?: ConcreteStrategyId | null;
+  autoSelectedStrategyName?: string | null;
+  autoSelectedDirection?: TradeDirection | 'AGUARDAR' | null;
+  autoSelectedModality?: MarketModality | 'unknown' | null;
+  autoSelectedDurationMinutes?: number | null;
   marketsDetectedTotal: number;
   marketsOpenTotal: number;
   turboOpenCount: number;
@@ -899,12 +1177,17 @@ export interface BotDiagnostics {
   otcOpenCount: number;
   tradableAssetsCount: number;
   pairsAnalyzedCount: number;
+  opportunitiesAnalyzedCount?: number;
   opportunitiesFoundCount: number;
   signalsConfirmedCount: number;
   signalsRejectedCount: number;
   ordersSentCount: number;
   ordersAcceptedCount: number;
   ordersRejectedCount: number;
+  consecutiveExecutionFailures?: number;
+  groqValidationStatus?: string | null;
+  executionStatusLabel?: string | null;
+  mhiStatus?: MhiSnapshot | null;
   pairDiagnostics: PairDiagnosticEntry[];
   recentLifecycle: ExecutionLifecycleRecord[];
 }
@@ -917,7 +1200,7 @@ export interface OperationalMemoryEntry {
   marketContext: string;
   entryConditions: string[];
   confidenceScore: number;
-  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'PENDING';
+  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'PENDING' | 'UNKNOWN';
   profit: number;
   executionStage: ExecutionStage;
   errorMessage: string | null;
@@ -938,6 +1221,17 @@ export interface StrategyPerformanceMetric {
   netProfit: number;
   avgConfidence: number;
   profitFactor: number | null;
+}
+
+export interface AssetPerformanceMetric {
+  asset: string;
+  settledTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  rejected: number;
+  winRatePercent: number | null;
+  netProfit: number;
 }
 
 export interface BacktestBucketMetric {
@@ -990,6 +1284,24 @@ export interface BacktestReport {
 
 export interface RiskStats {
   dailyProfitLoss: number;
+  sessionProfitLoss?: number;
+  sessionStartedAt?: number | null;
+  sessionGoalReached?: boolean;
+  investedSession?: number;
+  sessionGrossProfit?: number;
+  sessionGrossLoss?: number;
+  openExposureAmount?: number;
+  pendingOrUnknownCount?: number;
+  rejectedTradesSession?: number;
+  completedTradesSession?: number;
+  completedTradesTotal?: number;
+  availableBalance?: number | null;
+  cumulativeProfitLoss?: number;
+  totalWinsAll?: number;
+  totalLossesAll?: number;
+  totalDrawsAll?: number;
+  overallWinRatePercent?: number;
+  lastTrade?: TradeRecord | null;
   totalTradesToday: number;
   winsToday: number;
   lossesToday: number;
@@ -1040,9 +1352,15 @@ export interface SessionSnapshot {
   analysisHistory: AnalysisHistoryItem[];
   events: EventLogItem[];
   patternStats?: PatternPerformanceStat[];
+  priceActionLearningStats?: PriceActionLearningStat[];
   diagnostics?: BotDiagnostics;
   operationalMemory?: OperationalMemoryEntry[];
   strategyMetrics?: StrategyPerformanceMetric[];
+  mhiStats?: MhiStats;
   lastBacktestReport?: BacktestReport | null;
+  pendingOpportunity?: PendingEntryOpportunity | null;
+  appVersion?: string;
+  syncStatus?: SyncStatus;
   serverTimestamp: number;
+  serverTimestampMs?: number;
 }

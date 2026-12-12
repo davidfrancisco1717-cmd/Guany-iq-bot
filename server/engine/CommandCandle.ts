@@ -419,26 +419,21 @@ export function evaluateCommandCandleModule(params: {
     activeResult = candidates[0];
   }
 
-  // Timeframe vs Expiration compatibility (Section 6)
-  const expSec = durationMinutes * 60;
-  let expirationCompatible = volatilityState === 'IDEAL';
-  let timeframeAssessment = `Velas de ${timeframeSeconds / 60}m vs. Expiração de ${durationMinutes}m`;
+  // Timeframe vs Expiration compatibility (separated: analysis timeframe controls candles; broker expiration validated independently)
+  const tfLabel =
+    timeframeSeconds >= 3600 ? `H${timeframeSeconds / 3600}` : `M${Math.round(timeframeSeconds / 60)}`;
+  let expirationCompatible = volatilityState === 'IDEAL' && durationMinutes >= 1 && durationMinutes <= 60;
+  let timeframeAssessment = `Velas ${tfLabel} · Expiração ${durationMinutes}m`;
 
   if (volatilityState !== 'IDEAL') {
     expirationCompatible = false;
     timeframeAssessment += ` — Volatilidade ${volatilityState} incompatível para entrada segura.`;
+  } else if (!expirationCompatible) {
+    timeframeAssessment += ' — Expiração fora do intervalo operacional (1–60m).';
   } else if (operationModel === 'MODELO_B_RETESTE') {
-    if (expSec < timeframeSeconds || expSec > timeframeSeconds * 3) {
-      expirationCompatible = false;
-      timeframeAssessment += ` — Reteste exige expiração entre ${timeframeSeconds / 60}m e ${(timeframeSeconds * 3) / 60}m.`;
-    } else {
-      timeframeAssessment += ' — Expiração compatível com rejeição de reteste.';
-    }
-  } else if (expSec < timeframeSeconds || expSec > timeframeSeconds * 5) {
-    expirationCompatible = false;
-    timeframeAssessment += ` — Recomenda-se expiração de ${timeframeSeconds / 60}m a ${(timeframeSeconds * 5) / 60}m para este período gráfico.`;
+    timeframeAssessment += ' — Expiração validada para rejeição de reteste.';
   } else {
-    timeframeAssessment += ' — Janela de expiração compatível com a duração do impulso.';
+    timeframeAssessment += ' — Timeframe de análise e expiração separados e compatíveis.';
   }
 
   const presentConfirmations = [...activeResult.present];

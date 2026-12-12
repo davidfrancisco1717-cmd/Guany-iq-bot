@@ -19,6 +19,7 @@ import type {
   BrokerClient,
   BrokerForexPositionUpdate,
   BrokerLoginResult,
+  BrokerOptionPositionRecord,
   CfdAvailabilityCheck,
   ForexOrderResult,
   OrderSettlement,
@@ -265,6 +266,7 @@ interface ModalityCooldownEntry {
 export class IQOptionClient extends EventEmitter implements BrokerClient {
   readonly brokerId: BrokerId = 'IQ_OPTION';
   readonly brokerLabel = 'IQ Option';
+  private readonly wsUrl: string;
   private ws: WebSocket | null = null;
   private ssid: string | null = null;
   private status: ConnectionStatus = 'DISCONNECTED';
@@ -272,7 +274,13 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
   private serverTimeOffsetMs = 0;
   private lastTimeSyncAt = 0;
   private balances: BrokerBalance[] = [];
+
+  constructor(options?: { wsUrl?: string }) {
+    super();
+    this.wsUrl = options?.wsUrl || 'wss://iqoption.com/echo/websocket';
+  }
   private activeBalanceId: number | null = null;
+  private userId: number | null = null;
   private accountMode: AccountMode = 'PRACTICE';
   private userEmail = '';
   private userName = '';
@@ -321,15 +329,14 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     }
   > = new Map();
   private forexPositionsWaiter: PendingWaiter<BrokerForexPositionUpdate[]> | null = null;
+  private optionPositionsWaiter: PendingWaiter<BrokerOptionPositionRecord[]> | null = null;
+  private historyPositionsWaiter: PendingWaiter<BrokerOptionPositionRecord[]> | null = null;
   private betInfoWaiters: Map<string, PendingWaiter<OrderSettlement | null>> = new Map();
+  private betInfoPositionWaiters: Map<string, PendingWaiter<BrokerOptionPositionRecord | null>> = new Map();
   private profileWaiter: PendingWaiter<{ balances: BrokerBalance[]; email: string; name: string }> | null = null;
   private balancesWaiter: PendingWaiter<BrokerBalance[]> | null = null;
   private initDataWaiter: PendingWaiter<AssetMarketInfo[]> | null = null;
   private subscribedCandles = new Set<string>();
-
-  constructor() {
-    super();
-  }
 
   static async authenticateWithCredentials(email: string, password: string): Promise<LoginResult> {
     try {
@@ -493,6 +500,13 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     return Math.floor(Date.now() / 1000);
   }
 
+  getServerTimestampMs(): number {
+    if (this.lastTimeSyncAt > 0) {
+      return Math.round(Date.now() + this.serverTimeOffsetMs);
+    }
+    return Date.now();
+  }
+
   getBalancesList(): BrokerBalance[] {
     return this.balances;
   }
@@ -596,6 +610,24 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       clearTimeout(this.forexPositionsWaiter.timer);
       this.forexPositionsWaiter = null;
     }
+    if (this.optionPositionsWaiter) {
+      clearTimeout(this.optionPositionsWaiter.timer);
+      this.optionPositionsWaiter = null;
+    }
+    if (this.historyPositionsWaiter) {
+      clearTimeout(this.historyPositionsWaiter.timer);
+      this.historyPositionsWaiter = null;
+    }
+    for (const w of this.betInfoWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve(null);
+    }
+    this.betInfoWaiters.clear();
+    for (const w of this.betInfoPositionWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve(null);
+    }
+    this.betInfoPositionWaiters.clear();
     if (this.ws) {
       try {
         this.ws.removeAllListeners();
@@ -606,6 +638,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       this.ws = null;
     }
     this.ssid = null;
+    this.userId = null;
     this.balances = [];
     this.activeBalanceId = null;
     this.setStatus('DISCONNECTED');
@@ -627,7 +660,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         }
       }
 
-      const ws = new WebSocket('wss://iqoption.com/echo/websocket', {
+      const ws = new WebSocket(this.wsUrl, {
         headers: {
           Origin: 'https://iqoption.com',
           'User-Agent': BROWSER_USER_AGENT,
@@ -666,6 +699,28 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       });
 
       ws.on('close', () => {
+        for (const [reqId, w] of this.orderWaiters.entries()) {
+          clearTimeout(w.timer);
+          this.orderWaiters.delete(reqId);
+          w.resolve({
+            success: false,
+            ambiguous: true,
+            rejectionReason: 'Ligação WebSocket encerrada antes da confirmação da ordem na IQ Option.',
+            rejectionCategory: 'COMMUNICATION_ERROR',
+            activeIdUsed: w.activeIdUsed,
+            modality: w.modality,
+          });
+        }
+        for (const [idKey, w] of this.betInfoWaiters.entries()) {
+          clearTimeout(w.timer);
+          this.betInfoWaiters.delete(idKey);
+          w.resolve(null);
+        }
+        for (const [idKey, w] of this.betInfoPositionWaiters.entries()) {
+          clearTimeout(w.timer);
+          this.betInfoPositionWaiters.delete(idKey);
+          w.resolve(null);
+        }
         if (!settled) {
           settled = true;
           clearTimeout(timeout);
@@ -1945,12 +2000,13 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         this.orderWaiters.delete(reqId);
         resolve({
           success: false,
-          rejectionReason: 'Tempo limite (8s) sem confirmação de ordem Digital pela IQ Option.',
+          ambiguous: true,
+          rejectionReason: 'Tempo limite (10s) sem confirmação de ordem Digital pela IQ Option.',
           rejectionCategory: 'COMMUNICATION_ERROR',
           activeIdUsed: params.activeId,
           modality: 'digital',
         });
-      }, 8000);
+      }, 10_000);
 
       this.orderWaiters.set(reqId, {
         asset: params.asset,
@@ -1960,13 +2016,15 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         resolve: (res) =>
           resolve({
             ...res,
-            expirationTimestamp: bestInstrument.expiration,
+            expirationTimestamp: res.expirationTimestamp ?? bestInstrument.expiration,
+            openedAtSec: res.openedAtSec ?? this.getServerTimestampSec(),
             activeIdUsed: params.activeId,
             modality: 'digital',
           }),
         reject: (err) =>
           resolve({
             success: false,
+            ambiguous: true,
             rejectionReason: err.message,
             rejectionCategory: classifyRejectionReason(err.message),
             activeIdUsed: params.activeId,
@@ -1975,20 +2033,33 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         timer,
       });
 
-      this.sendRaw(
-        'sendMessage',
-        {
-          name: 'digital-options.place-digital-option',
-          version: '2.0',
-          body: {
-            user_balance_id: this.activeBalanceId,
-            instrument_id: bestInstrument.instrumentId,
-            amount: String(Number(params.amount.toFixed(2))),
-            asset_id: params.activeId,
+      try {
+        this.sendRaw(
+          'sendMessage',
+          {
+            name: 'digital-options.place-digital-option',
+            version: '2.0',
+            body: {
+              user_balance_id: this.activeBalanceId,
+              instrument_id: bestInstrument.instrumentId,
+              amount: String(Number(params.amount.toFixed(2))),
+              asset_id: params.activeId,
+            },
           },
-        },
-        reqId,
-      );
+          reqId,
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        this.orderWaiters.delete(reqId);
+        resolve({
+          success: false,
+          ambiguous: true,
+          rejectionReason: err instanceof Error ? err.message : 'Falha ao enviar ordem Digital.',
+          rejectionCategory: 'COMMUNICATION_ERROR',
+          activeIdUsed: params.activeId,
+          modality: 'digital',
+        });
+      }
     });
   }
 
@@ -2086,12 +2157,13 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         this.orderWaiters.delete(reqId);
         resolve({
           success: false,
-          rejectionReason: 'Tempo limite (8s) sem confirmação de ordem pela IQ Option.',
+          ambiguous: true,
+          rejectionReason: 'Tempo limite (10s) sem confirmação de ordem pela IQ Option.',
           rejectionCategory: 'COMMUNICATION_ERROR',
           activeIdUsed: orderActiveId,
           modality,
         });
-      }, 8000);
+      }, 10_000);
 
       this.orderWaiters.set(reqId, {
         asset: cleanAsset,
@@ -2101,13 +2173,15 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         resolve: (res) =>
           resolve({
             ...res,
-            expirationTimestamp: expTimestamp,
+            expirationTimestamp: res.expirationTimestamp ?? expTimestamp,
+            openedAtSec: res.openedAtSec ?? this.getServerTimestampSec(),
             activeIdUsed: orderActiveId,
             modality,
           }),
         reject: (err) =>
           resolve({
             success: false,
+            ambiguous: true,
             rejectionReason: err.message,
             rejectionCategory: classifyRejectionReason(err.message),
             activeIdUsed: orderActiveId,
@@ -2116,22 +2190,35 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         timer,
       });
 
-      this.sendRaw(
-        'sendMessage',
-        {
-          name: 'binary-options.open-option',
-          version: '1.0',
-          body: {
-            price: params.amount,
-            active_id: orderActiveId,
-            expired: expTimestamp,
-            direction: params.direction.toLowerCase(),
-            option_type_id: optionTypeId,
-            user_balance_id: this.activeBalanceId,
+      try {
+        this.sendRaw(
+          'sendMessage',
+          {
+            name: 'binary-options.open-option',
+            version: '1.0',
+            body: {
+              price: params.amount,
+              active_id: orderActiveId,
+              expired: expTimestamp,
+              direction: params.direction.toLowerCase(),
+              option_type_id: optionTypeId,
+              user_balance_id: this.activeBalanceId,
+            },
           },
-        },
-        reqId,
-      );
+          reqId,
+        );
+      } catch (err) {
+        clearTimeout(timer);
+        this.orderWaiters.delete(reqId);
+        resolve({
+          success: false,
+          ambiguous: true,
+          rejectionReason: err instanceof Error ? err.message : 'Falha ao enviar ordem binária.',
+          rejectionCategory: 'COMMUNICATION_ERROR',
+          activeIdUsed: orderActiveId,
+          modality,
+        });
+      }
     });
   }
 
@@ -2286,18 +2373,19 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.resolve(null);
     }
-    const numericId = Number(orderId);
-    if (!Number.isFinite(numericId)) return Promise.resolve(null);
+    const cleanId = orderId.trim().replace(/^#/, '');
+    const numericId = Number(cleanId);
+    if (!Number.isFinite(numericId) || numericId <= 0) return Promise.resolve(null);
 
     const activeBalance = this.getActiveBalance();
     const reqId = this.nextRequestId('bet');
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        this.betInfoWaiters.delete(orderId);
+        this.betInfoWaiters.delete(cleanId);
         resolve(null);
       }, 5000);
 
-      this.betInfoWaiters.set(orderId, {
+      this.betInfoWaiters.set(cleanId, {
         resolve,
         reject: () => resolve(null),
         timer,
@@ -2314,6 +2402,388 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     });
   }
 
+  private queryBetInfoPositionRecord(orderId: string): Promise<BrokerOptionPositionRecord | null> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve(null);
+    }
+    const cleanId = orderId.trim().replace(/^#/, '');
+    const numericId = Number(cleanId);
+    if (!Number.isFinite(numericId) || numericId <= 0) return Promise.resolve(null);
+
+    const activeBalance = this.getActiveBalance();
+    const reqId = this.nextRequestId('betpos');
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.betInfoPositionWaiters.delete(cleanId);
+        resolve(null);
+      }, 5000);
+
+      this.betInfoPositionWaiters.set(cleanId, {
+        resolve,
+        reject: () => resolve(null),
+        timer,
+      });
+
+      this.sendRaw(
+        'api_game_betinfo',
+        {
+          currency: activeBalance?.currency || 'USD',
+          'id[0]': numericId,
+        },
+        reqId,
+      );
+    });
+  }
+
+  async queryOptionById(orderId: string): Promise<BrokerOptionPositionRecord | null> {
+    const cleanId = orderId.trim().replace(/^#/, '');
+    if (!cleanId || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return null;
+    }
+
+    const matchesId = (p: BrokerOptionPositionRecord): boolean => {
+      if (p.positionId === cleanId || p.orderId === cleanId) return true;
+      return p.linkedIds.some((lid) => lid === cleanId || lid.replace(/^[a-z-]+-(\d+)$/i, '$1') === cleanId);
+    };
+
+    const [openPositions, closedPositions] = await Promise.all([
+      this.queryOpenOptionPositions().catch(() => [] as BrokerOptionPositionRecord[]),
+      this.queryClosedOptionPositions(60).catch(() => [] as BrokerOptionPositionRecord[]),
+    ]);
+
+    const closedMatch = closedPositions.find(matchesId);
+    if (closedMatch && !closedMatch.resultPending) {
+      return closedMatch;
+    }
+
+    const openMatch = openPositions.find(matchesId);
+    const betInfoMatch = await this.queryBetInfoPositionRecord(cleanId).catch(() => null);
+    if (betInfoMatch && betInfoMatch.status !== 'OPEN' && !betInfoMatch.resultPending) {
+      return betInfoMatch;
+    }
+
+    if (closedMatch) {
+      if (betInfoMatch) {
+        return {
+          ...closedMatch,
+          ...betInfoMatch,
+          linkedIds: Array.from(new Set([...closedMatch.linkedIds, ...betInfoMatch.linkedIds])),
+        };
+      }
+      return closedMatch;
+    }
+
+    if (openMatch) {
+      if (betInfoMatch) {
+        return {
+          ...openMatch,
+          ...betInfoMatch,
+          linkedIds: Array.from(new Set([...openMatch.linkedIds, ...betInfoMatch.linkedIds])),
+        };
+      }
+      return openMatch;
+    }
+
+    return betInfoMatch;
+  }
+
+  async queryOpenOptionPositions(): Promise<BrokerOptionPositionRecord[]> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeBalanceId) {
+      return [];
+    }
+    return new Promise((resolve) => {
+      if (this.optionPositionsWaiter) {
+        clearTimeout(this.optionPositionsWaiter.timer);
+      }
+      const timer = setTimeout(() => {
+        this.optionPositionsWaiter = null;
+        resolve([]);
+      }, 4500);
+
+      this.optionPositionsWaiter = {
+        resolve,
+        reject: () => resolve([]),
+        timer,
+      };
+
+      try {
+        this.sendRaw(
+          'sendMessage',
+          {
+            name: 'get-positions',
+            version: '2.0',
+            body: {
+              user_balance_id: this.activeBalanceId,
+              instrument_types: ['turbo-option', 'binary-option', 'digital-option'],
+            },
+          },
+          this.nextRequestId('optpos'),
+        );
+      } catch {
+        clearTimeout(timer);
+        this.optionPositionsWaiter = null;
+        resolve([]);
+      }
+    });
+  }
+
+  async queryClosedOptionPositions(limit = 30): Promise<BrokerOptionPositionRecord[]> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeBalanceId) {
+      return [];
+    }
+    return new Promise((resolve) => {
+      if (this.historyPositionsWaiter) {
+        clearTimeout(this.historyPositionsWaiter.timer);
+      }
+      const timer = setTimeout(() => {
+        this.historyPositionsWaiter = null;
+        resolve([]);
+      }, 4500);
+
+      this.historyPositionsWaiter = {
+        resolve,
+        reject: () => resolve([]),
+        timer,
+      };
+
+      try {
+        this.sendRaw(
+          'sendMessage',
+          {
+            name: 'get-history-positions',
+            version: '2.0',
+            body: {
+              ...(this.userId ? { user_id: this.userId } : {}),
+              user_balance_id: this.activeBalanceId,
+              instrument_types: ['turbo-option', 'binary-option', 'digital-option'],
+              limit,
+              offset: 0,
+            },
+          },
+          this.nextRequestId('opthist'),
+        );
+      } catch {
+        clearTimeout(timer);
+        this.historyPositionsWaiter = null;
+        resolve([]);
+      }
+    });
+  }
+
+  private normalizeEpochMs(val: unknown): number | null {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n > 1e12 ? Math.round(n) : Math.round(n * 1000);
+  }
+
+  private parseOptionPositionItem(p: Record<string, unknown>): BrokerOptionPositionRecord | null {
+    const rawInstType = String(p.instrument_type || p.option_type || '').toLowerCase();
+    if (rawInstType === 'forex' || rawInstType === 'cfd') return null;
+
+    const rawEvent =
+      p.raw_event && typeof p.raw_event === 'object'
+        ? (p.raw_event as Record<string, unknown>)
+        : null;
+
+    const positionId = String(
+      p.id ?? p.position_id ?? rawEvent?.position_id ?? rawEvent?.id ?? '',
+    ).trim();
+    const rawExtId = p.external_id !== undefined && p.external_id !== null ? String(p.external_id) : '';
+    const strippedExtId = rawExtId.replace(/^[a-z-]+-(\d+)$/i, '$1');
+
+    const linkedSet = new Set<string>();
+    const addId = (val: unknown) => {
+      if (val === undefined || val === null) return;
+      const s = String(val).trim();
+      if (!s || s === '0') return;
+      linkedSet.add(s);
+      const stripped = s.replace(/^[a-z-]+-(\d+)$/i, '$1');
+      if (stripped && stripped !== s) linkedSet.add(stripped);
+    };
+
+    addId(positionId);
+    addId(p.position_id);
+    addId(p.option_id);
+    addId(p.order_id);
+    addId(rawExtId);
+    addId(strippedExtId);
+    addId(rawEvent?.position_id);
+    addId(rawEvent?.option_id);
+    addId(rawEvent?.id);
+
+    const orderIdsSources = [p.order_ids, rawEvent?.order_ids];
+    for (const src of orderIdsSources) {
+      if (Array.isArray(src)) {
+        for (const oid of src) addId(oid);
+      }
+    }
+
+    const linkedIds = Array.from(linkedSet);
+    if (linkedIds.length === 0) return null;
+
+    const orderId =
+      (rawEvent?.option_id !== undefined ? String(rawEvent.option_id) : null) ??
+      (Array.isArray(rawEvent?.order_ids) && rawEvent.order_ids.length > 0
+        ? String(rawEvent.order_ids[0])
+        : null) ??
+      (strippedExtId || null) ??
+      (positionId || null);
+
+    const activeIdNum = Number(p.active_id ?? rawEvent?.active_id ?? 0);
+    const activeById = Number.isFinite(activeIdNum) && activeIdNum > 0
+      ? this.resolveActiveById(activeIdNum)
+      : undefined;
+    const rawSym = String(
+      p.instrument_underlying ?? p.active ?? rawEvent?.active ?? rawEvent?.asset ?? p.instrument_id ?? '',
+    );
+    const asset = activeById?.name ?? (rawSym ? normalizeIQSymbol(rawSym) : undefined);
+
+    const modality: MarketModality | 'unknown' = rawInstType.includes('digital')
+      ? 'digital'
+      : rawInstType.includes('turbo')
+        ? 'turbo'
+        : rawInstType.includes('binary')
+          ? 'binary'
+          : 'unknown';
+
+    const rawDir = String(
+      p.direction ?? rawEvent?.direction ?? rawEvent?.instrument_dir ?? p.side ?? '',
+    ).toLowerCase();
+    const direction: TradeDirection | null =
+      rawDir === 'call' || rawDir === 'buy'
+        ? 'CALL'
+        : rawDir === 'put' || rawDir === 'sell'
+          ? 'PUT'
+          : null;
+
+    const amount = parsePositiveNumber(
+      p.invest ?? p.amount ?? p.price ?? rawEvent?.amount ?? rawEvent?.invest,
+    );
+
+    const rawStatus = String(p.status || '').toLowerCase();
+    const winFlag = String(rawEvent?.win ?? p.win ?? p.result ?? '').toLowerCase();
+    const isClosed =
+      rawStatus === 'closed' ||
+      rawStatus === 'settled' ||
+      winFlag === 'win' ||
+      winFlag === 'loose' ||
+      winFlag === 'loss' ||
+      winFlag === 'equal';
+
+    let status: BrokerOptionPositionRecord['status'] = 'OPEN';
+    let profit: number | null = null;
+    let payoutAmount: number | null = null;
+    let resultPending = false;
+    if (rawStatus === 'rejected' || rawStatus === 'canceled') {
+      status = 'REJECTED';
+      profit = 0;
+      payoutAmount = 0;
+    } else if (isClosed) {
+      const investVal = amount ?? Number(p.invest ?? p.amount ?? 0);
+      const closeProfit = Number(
+        p.close_profit ?? p.win_amount ?? p.profit_amount ?? rawEvent?.profit_amount ?? rawEvent?.win_amount ?? NaN,
+      );
+      const explicitPnl =
+        p.pnl_net !== undefined && Number.isFinite(Number(p.pnl_net))
+          ? Number(p.pnl_net)
+          : p.pnl !== undefined && Number.isFinite(Number(p.pnl))
+            ? Number(p.pnl)
+            : Number.isFinite(closeProfit) && investVal > 0
+              ? closeProfit - investVal
+              : NaN;
+
+      if (winFlag === 'equal') {
+        status = 'EQUAL';
+        profit = 0;
+        payoutAmount = investVal > 0 ? Number(investVal.toFixed(2)) : Number.isFinite(closeProfit) ? Number(closeProfit.toFixed(2)) : null;
+      } else if (winFlag === 'win') {
+        if (Number.isFinite(explicitPnl)) {
+          status = 'WIN';
+          profit = Number(explicitPnl.toFixed(2));
+          payoutAmount = Number.isFinite(closeProfit)
+            ? Number(closeProfit.toFixed(2))
+            : investVal > 0
+              ? Number((investVal + profit).toFixed(2))
+              : null;
+        } else {
+          // Broker signaled closure without official payout yet: keep pending for betinfo/history verification
+          status = 'OPEN';
+          profit = null;
+          payoutAmount = null;
+          resultPending = true;
+        }
+      } else if (winFlag === 'loose' || winFlag === 'loss') {
+        if (Number.isFinite(explicitPnl)) {
+          status = 'LOSS';
+          profit = Number((-Math.abs(explicitPnl)).toFixed(2));
+          payoutAmount = Number.isFinite(closeProfit)
+            ? Number(Math.max(0, closeProfit).toFixed(2))
+            : investVal > 0
+              ? Number(Math.max(0, investVal + profit).toFixed(2))
+              : 0;
+        } else if (investVal > 0) {
+          status = 'LOSS';
+          profit = Number((-investVal).toFixed(2));
+          payoutAmount = 0;
+        } else {
+          status = 'OPEN';
+          profit = null;
+          payoutAmount = null;
+          resultPending = true;
+        }
+      } else if (Number.isFinite(explicitPnl)) {
+        status = explicitPnl > 0 ? 'WIN' : explicitPnl < 0 ? 'LOSS' : 'EQUAL';
+        profit = Number(explicitPnl.toFixed(2));
+        payoutAmount = Number.isFinite(closeProfit)
+          ? Number(Math.max(0, closeProfit).toFixed(2))
+          : investVal > 0
+            ? Number(Math.max(0, investVal + profit).toFixed(2))
+            : null;
+      } else {
+        resultPending = true;
+      }
+    }
+
+    const openPriceRaw = Number(p.open_quote ?? rawEvent?.value ?? p.value ?? NaN);
+    const closePriceRaw = Number(
+      p.close_quote ?? rawEvent?.end_value ?? rawEvent?.close_value ?? p.close_value ?? NaN,
+    );
+    const openedAtMs = this.normalizeEpochMs(
+      p.open_time ?? p.created_at ?? rawEvent?.created ?? rawEvent?.open_time,
+    );
+    const closedAtMs = this.normalizeEpochMs(
+      p.close_time ?? rawEvent?.close_time ?? p.updated_at,
+    );
+    const expirationAtMs = this.normalizeEpochMs(
+      p.expiration ?? rawEvent?.expired ?? rawEvent?.expiration_time ?? p.expired,
+    );
+    const durationMinutes =
+      openedAtMs && expirationAtMs && expirationAtMs > openedAtMs
+        ? Math.max(1, Math.round((expirationAtMs - openedAtMs) / 60_000))
+        : undefined;
+
+    return {
+      positionId: positionId || linkedIds[0],
+      orderId,
+      linkedIds,
+      asset,
+      modality,
+      direction,
+      amount,
+      durationMinutes,
+      status,
+      profit,
+      payoutAmount,
+      resultPending,
+      openPrice: Number.isFinite(openPriceRaw) ? openPriceRaw : null,
+      closePrice: Number.isFinite(closePriceRaw) ? closePriceRaw : null,
+      openedAtMs,
+      closedAtMs,
+      expirationAtMs,
+      rawBrokerResponse: serializeRawBrokerResponse(p),
+    };
+  }
+
   private subscribePortfolioChanges(): void {
     if (this.activeBalanceId !== null) {
       this.togglePortfolioSubscription('subscribeMessage', this.activeBalanceId);
@@ -2324,6 +2794,8 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         params: {
           routingFilters: {
             instrument_type: inst,
+            ...(this.userId ? { user_id: this.userId } : {}),
+            ...(this.activeBalanceId !== null ? { user_balance_id: this.activeBalanceId } : {}),
           },
         },
       });
@@ -2338,6 +2810,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           routingFilters: {
             instrument_type: inst,
             user_balance_id: balanceId,
+            ...(this.userId ? { user_id: this.userId } : {}),
           },
         },
       });
@@ -2390,6 +2863,8 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       }
 
       const profileObj = msg as Record<string, unknown>;
+      const parsedUserId = Number(profileObj.user_id ?? profileObj.id ?? 0);
+      this.userId = Number.isFinite(parsedUserId) && parsedUserId > 0 ? parsedUserId : null;
       const rawBalances = Array.isArray(profileObj.balances) ? profileObj.balances : [];
       const parsedBalances = this.parseBalances(rawBalances);
       this.balances = parsedBalances;
@@ -2483,27 +2958,45 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       return;
     }
 
-    if (name === 'option' || name === 'digital-option-placed' || name === 'error') {
+    if (
+      name === 'option' ||
+      name === 'digital-option-placed' ||
+      name === 'option-opened' ||
+      name === 'socket-option-opened' ||
+      name === 'error'
+    ) {
       const waiter = reqId ? this.orderWaiters.get(reqId) : undefined;
+      const body = msg && typeof msg === 'object' ? (msg as Record<string, unknown>) : null;
+      const rawBuyId = body ? (body.id ?? body.option_id ?? body.order_id ?? body.position_id) : undefined;
+      const buyId =
+        rawBuyId !== undefined && rawBuyId !== null && String(rawBuyId).trim() !== '' && String(rawBuyId) !== '0'
+          ? String(rawBuyId)
+          : null;
+      const statusOk =
+        statusNum === null ||
+        statusNum === 0 ||
+        (statusNum >= 200 && statusNum < 400) ||
+        (statusNum >= 2000 && statusNum < 3000);
+
       if (waiter) {
         clearTimeout(timerIfAny(waiter));
         this.orderWaiters.delete(reqId);
-        const body = msg && typeof msg === 'object' ? (msg as Record<string, unknown>) : null;
-        const statusOk =
-          statusNum === null ||
-          statusNum === 0 ||
-          (statusNum >= 200 && statusNum < 400) ||
-          (statusNum >= 2000 && statusNum < 3000);
-        if (
-          name !== 'error' &&
-          body &&
-          body.id !== undefined &&
-          body.id !== null &&
-          statusOk
-        ) {
+        if (name !== 'error' && buyId && statusOk) {
           waiter.resolve({
             success: true,
-            orderId: String(body.id),
+            orderId: buyId,
+            brokerPositionId:
+              body?.position_id !== undefined && body?.position_id !== null
+                ? String(body.position_id)
+                : undefined,
+            expirationTimestamp:
+              this.normalizeEpochMs(body?.expired ?? body?.expiration) !== null
+                ? Math.floor(this.normalizeEpochMs(body?.expired ?? body?.expiration)! / 1000)
+                : undefined,
+            openedAtSec:
+              this.normalizeEpochMs(body?.created ?? body?.open_time) !== null
+                ? Math.floor(this.normalizeEpochMs(body?.created ?? body?.open_time)! / 1000)
+                : undefined,
             rawBrokerResponse: serializeRawBrokerResponse(message),
           });
         } else {
@@ -2521,11 +3014,35 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           }
           waiter.resolve({
             success: false,
+            ambiguous: false,
             rejectionReason: details.summary,
             rejectionCategory: details.category,
             rawBrokerResponse: details.rawBrokerResponse,
           });
         }
+        return;
+      }
+
+      if ((name === 'socket-option-opened' || name === 'option-opened') && body && buyId) {
+        const activeIdNum = Number(body.active_id ?? 0);
+        const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
+        const optType = Number(body.option_type_id ?? 0);
+        const dirRaw = String(body.direction ?? '').toLowerCase();
+        const posUpdate: BrokerOptionPositionRecord = {
+          positionId: String(body.position_id ?? buyId),
+          orderId: buyId,
+          linkedIds: Array.from(new Set([buyId, body.position_id !== undefined ? String(body.position_id) : ''].filter(Boolean))),
+          asset: activeDef?.name ?? (typeof body.active === 'string' ? normalizeIQSymbol(body.active) : undefined),
+          modality: optType === 3 ? 'turbo' : optType === 1 ? 'binary' : 'unknown',
+          direction: dirRaw === 'call' ? 'CALL' : dirRaw === 'put' ? 'PUT' : null,
+          amount: parsePositiveNumber(body.amount ?? body.price),
+          status: 'OPEN',
+          openPrice: body.value !== undefined ? Number(body.value) : null,
+          openedAtMs: this.normalizeEpochMs(body.created ?? body.open_time) ?? Date.now(),
+          expirationAtMs: this.normalizeEpochMs(body.expired ?? body.expiration),
+          rawBrokerResponse: serializeRawBrokerResponse(message),
+        };
+        this.emit('optionPositionUpdated', posUpdate);
         return;
       }
 
@@ -2547,21 +3064,104 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       return;
     }
 
-    if (name === 'option-closed' && msg && typeof msg === 'object') {
+    if ((name === 'option-closed' || name === 'socket-option-closed') && msg && typeof msg === 'object') {
       const body = msg as Record<string, unknown>;
-      const orderId = String(body.option_id || '');
-      if (orderId) {
-        const profitAmount = Number(body.profit_amount ?? 0);
-        const amount = Number(body.amount ?? 0);
-        const net = profitAmount - amount;
-        const status: OrderSettlement['status'] =
-          net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL';
-        this.emit('orderSettled', {
-          orderId,
-          status,
-          profit: Number(net.toFixed(2)),
-          closePrice: body.value !== undefined ? Number(body.value) : null,
-        } satisfies OrderSettlement);
+      const orderId = String(body.option_id ?? body.id ?? '').trim();
+      const positionId =
+        body.position_id !== undefined && body.position_id !== null ? String(body.position_id) : undefined;
+      if (orderId || positionId) {
+        const activeIdNum = Number(body.active_id ?? 0);
+        const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
+        const asset =
+          activeDef?.name ??
+          (typeof body.active === 'string' && body.active.trim() ? normalizeIQSymbol(body.active) : undefined);
+        const dirRaw = String(body.direction ?? body.instrument_dir ?? '').toLowerCase();
+        const direction: TradeDirection | null =
+          dirRaw === 'call' || dirRaw === 'buy'
+            ? 'CALL'
+            : dirRaw === 'put' || dirRaw === 'sell'
+              ? 'PUT'
+              : null;
+        const winStr = String(body.win || body.result || '').toLowerCase();
+        const rawProfitAmount = Number(body.profit_amount ?? body.win_amount ?? body.profit ?? NaN);
+        const rawAmount = Number(body.amount ?? body.deposit ?? body.invest ?? NaN);
+        const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : null;
+        const closedAtMs =
+          this.normalizeEpochMs(body.close_time ?? body.expired ?? body.expiration) ?? Date.now();
+        const openPrice = body.open_value !== undefined && Number.isFinite(Number(body.open_value))
+          ? Number(body.open_value)
+          : body.open_quote !== undefined && Number.isFinite(Number(body.open_quote))
+            ? Number(body.open_quote)
+            : null;
+        const closePrice =
+          body.end_value !== undefined && Number.isFinite(Number(body.end_value))
+            ? Number(body.end_value)
+            : body.value !== undefined && Number.isFinite(Number(body.value))
+              ? Number(body.value)
+              : body.close_value !== undefined && Number.isFinite(Number(body.close_value))
+                ? Number(body.close_value)
+                : null;
+        const linkedIds = Array.from(new Set([orderId, positionId || ''].filter(Boolean)));
+
+        let status: OrderSettlement['status'] | null = null;
+        let profit: number | null = null;
+        let payoutAmount: number | null = null;
+
+        if (winStr === 'equal' && amount !== null) {
+          status = 'EQUAL';
+          profit = 0;
+          payoutAmount = Number(amount.toFixed(2));
+        } else if (winStr === 'win' && Number.isFinite(rawProfitAmount) && amount !== null) {
+          status = 'WIN';
+          payoutAmount = Number(rawProfitAmount.toFixed(2));
+          profit = Number((rawProfitAmount - amount).toFixed(2));
+        } else if ((winStr === 'loose' || winStr === 'loss') && amount !== null) {
+          status = 'LOSS';
+          payoutAmount = Number.isFinite(rawProfitAmount) ? Number(Math.max(0, rawProfitAmount).toFixed(2)) : 0;
+          profit = Number.isFinite(rawProfitAmount)
+            ? Number((rawProfitAmount - amount).toFixed(2))
+            : Number((-amount).toFixed(2));
+        } else if (Number.isFinite(rawProfitAmount) && amount !== null) {
+          const net = rawProfitAmount - amount;
+          status = net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL';
+          profit = Number(net.toFixed(2));
+          payoutAmount = Number(Math.max(0, rawProfitAmount).toFixed(2));
+        }
+
+        if (status && profit !== null) {
+          this.emit('orderSettled', {
+            orderId: orderId || positionId!,
+            positionId,
+            linkedIds,
+            asset,
+            direction,
+            amount,
+            payoutAmount,
+            status,
+            profit,
+            openPrice,
+            closePrice,
+            closedAtMs,
+            rawBrokerResponse: serializeRawBrokerResponse(message),
+          } satisfies OrderSettlement);
+          void this.refreshBalances().catch(() => {});
+        } else {
+          this.emit('optionPositionUpdated', {
+            positionId: positionId || orderId,
+            orderId: orderId || null,
+            linkedIds,
+            asset,
+            modality: 'unknown',
+            direction,
+            amount,
+            status: 'OPEN',
+            resultPending: true,
+            openPrice,
+            closePrice,
+            expirationAtMs: this.normalizeEpochMs(body.expired ?? body.expiration),
+            rawBrokerResponse: serializeRawBrokerResponse(message),
+          } satisfies BrokerOptionPositionRecord);
+        }
       }
       return;
     }
@@ -2574,13 +3174,29 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         clearTimeout(waiter.timer);
         this.digitalInstrumentsWaiters.delete(reqId);
         const parsed: DigitalInstrumentEntry[] = [];
+        const inferPeriodFromSymbol = (sym: string, fallbackSec: number): number => {
+          const match = sym.match(/PT(\d+)([MH])/i);
+          if (match) {
+            const val = Number(match[1]);
+            const unit = match[2].toUpperCase();
+            if (Number.isFinite(val) && val > 0) {
+              return unit === 'H' ? val * 3600 : val * 60;
+            }
+          }
+          return fallbackSec;
+        };
         for (const item of rawInsts) {
           if (!item || typeof item !== 'object') continue;
           const r = item as Record<string, unknown>;
           const instrumentId = String(r.instrument_id || r.id || '');
           if (!instrumentId) continue;
-          const expiration = Number(r.expiration ?? r.deadtime ?? 0);
-          const periodSec = Number(r.period ?? 60);
+          const rawExp = Number(r.expiration ?? r.deadtime ?? 0);
+          const expiration = rawExp > 1e12 ? Math.floor(rawExp / 1000) : Math.floor(rawExp);
+          const rawPeriodSec = Number(r.period ?? 60);
+          const periodSec =
+            Number.isFinite(rawPeriodSec) && rawPeriodSec > 0
+              ? rawPeriodSec
+              : inferPeriodFromSymbol(instrumentId, 60);
           const dataArr = Array.isArray(r.data) ? r.data : null;
           if (dataArr) {
             for (const dItem of dataArr) {
@@ -2592,7 +3208,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
               parsed.push({
                 instrumentId: subId,
                 expiration,
-                periodSec,
+                periodSec: Number(r.period ?? inferPeriodFromSymbol(subId, periodSec)),
                 direction: dir,
                 strike: Number.isFinite(Number(d.strike ?? r.strike)) ? Number(d.strike ?? r.strike) : null,
                 askPrice: Number.isFinite(Number(d.ask)) ? Number(d.ask) : null,
@@ -2701,40 +3317,86 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     if (name === 'positions' && msg && typeof msg === 'object') {
       const body = msg as Record<string, unknown>;
       const rawList = Array.isArray(body.positions) ? body.positions : [];
-      const updates: BrokerForexPositionUpdate[] = [];
+      const forexUpdates: BrokerForexPositionUpdate[] = [];
+      const optionPositions: BrokerOptionPositionRecord[] = [];
       for (const item of rawList) {
         if (!item || typeof item !== 'object') continue;
         const p = item as Record<string, unknown>;
         const instType = String(p.instrument_type || '').toLowerCase();
-        if (instType && instType !== 'forex' && instType !== 'cfd') continue;
-        const posId = String(p.id || p.position_id || '');
-        if (!posId) continue;
-        const rawStatus = String(p.status || 'open').toLowerCase();
-        const status: ForexPositionStatus = rawStatus === 'closed' ? 'CLOSED_AUTO' : 'OPEN';
-        const unrealized = p.pnl !== undefined ? Number(p.pnl) : p.unrealized_pnl !== undefined ? Number(p.unrealized_pnl) : null;
-        updates.push({
-          positionId: posId,
-          orderId: p.external_id !== undefined ? String(p.external_id) : undefined,
-          asset: typeof p.instrument_id === 'string' ? p.instrument_id.replace('/', '') : undefined,
-          status,
-          entryPrice: p.open_quote !== undefined ? Number(p.open_quote) : null,
-          currentPrice: p.current_quote !== undefined ? Number(p.current_quote) : null,
-          closePrice: p.close_quote !== undefined ? Number(p.close_quote) : null,
-          unrealizedPnl: unrealized !== null && Number.isFinite(unrealized) ? Number(unrealized.toFixed(2)) : null,
-          realizedPnl:
-            status !== 'OPEN' && unrealized !== null && Number.isFinite(unrealized)
-              ? Number(unrealized.toFixed(2))
-              : null,
-        });
+        if (instType === 'forex' || instType === 'cfd') {
+          const posId = String(p.id || p.position_id || '');
+          if (!posId) continue;
+          const rawStatus = String(p.status || 'open').toLowerCase();
+          const status: ForexPositionStatus = rawStatus === 'closed' ? 'CLOSED_AUTO' : 'OPEN';
+          const unrealized = p.pnl !== undefined ? Number(p.pnl) : p.unrealized_pnl !== undefined ? Number(p.unrealized_pnl) : null;
+          forexUpdates.push({
+            positionId: posId,
+            orderId: p.external_id !== undefined ? String(p.external_id) : undefined,
+            asset: typeof p.instrument_id === 'string' ? p.instrument_id.replace('/', '') : undefined,
+            status,
+            entryPrice: p.open_quote !== undefined ? Number(p.open_quote) : null,
+            currentPrice: p.current_quote !== undefined ? Number(p.current_quote) : null,
+            closePrice: p.close_quote !== undefined ? Number(p.close_quote) : null,
+            unrealizedPnl: unrealized !== null && Number.isFinite(unrealized) ? Number(unrealized.toFixed(2)) : null,
+            realizedPnl:
+              status !== 'OPEN' && unrealized !== null && Number.isFinite(unrealized)
+                ? Number(unrealized.toFixed(2))
+                : null,
+          });
+        } else {
+          const parsedOpt = this.parseOptionPositionItem(p);
+          if (parsedOpt) {
+            optionPositions.push(parsedOpt);
+          }
+        }
       }
-      if (this.forexPositionsWaiter) {
+      if (reqId.startsWith('fxpos_') && this.forexPositionsWaiter) {
         clearTimeout(this.forexPositionsWaiter.timer);
         const w = this.forexPositionsWaiter;
         this.forexPositionsWaiter = null;
-        w.resolve(updates);
+        w.resolve(forexUpdates);
+      } else if (reqId.startsWith('optpos_') && this.optionPositionsWaiter) {
+        clearTimeout(this.optionPositionsWaiter.timer);
+        const w = this.optionPositionsWaiter;
+        this.optionPositionsWaiter = null;
+        w.resolve(optionPositions);
+      } else {
+        if (this.forexPositionsWaiter && forexUpdates.length > 0) {
+          clearTimeout(this.forexPositionsWaiter.timer);
+          const w = this.forexPositionsWaiter;
+          this.forexPositionsWaiter = null;
+          w.resolve(forexUpdates);
+        }
+        if (this.optionPositionsWaiter) {
+          clearTimeout(this.optionPositionsWaiter.timer);
+          const w = this.optionPositionsWaiter;
+          this.optionPositionsWaiter = null;
+          w.resolve(optionPositions);
+        }
       }
-      for (const u of updates) {
+      for (const u of forexUpdates) {
         this.emit('forexPositionUpdated', u);
+      }
+      for (const opt of optionPositions) {
+        this.emit('optionPositionUpdated', opt);
+      }
+      return;
+    }
+
+    if (name === 'history-positions' && msg && typeof msg === 'object') {
+      const body = msg as Record<string, unknown>;
+      const rawList = Array.isArray(body.positions) ? body.positions : [];
+      const historyItems: BrokerOptionPositionRecord[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const parsed = this.parseOptionPositionItem(item as Record<string, unknown>);
+        if (parsed) historyItems.push(parsed);
+      }
+      if (this.historyPositionsWaiter) {
+        clearTimeout(this.historyPositionsWaiter.timer);
+        const w = this.historyPositionsWaiter;
+        this.historyPositionsWaiter = null;
+        w.resolve(historyItems);
       }
       return;
     }
@@ -2777,6 +3439,39 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
             entryPrice: body.avg_price !== undefined ? Number(body.avg_price) : null,
           } satisfies BrokerForexPositionUpdate);
         }
+        return;
+      }
+
+      const orderId = body.id !== undefined ? String(body.id) : '';
+      const positionId = body.position_id !== undefined ? String(body.position_id) : '';
+      const statusStr = String(body.status || '').toLowerCase();
+      if (orderId || positionId) {
+        const linkedIds = Array.from(new Set([orderId, positionId].filter(Boolean)));
+        const activeIdNum = Number(body.active_id ?? 0);
+        const activeById = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
+        const optStatus: BrokerOptionPositionRecord['status'] =
+          statusStr === 'rejected' || statusStr === 'canceled' ? 'REJECTED' : 'OPEN';
+        this.emit('optionPositionUpdated', {
+          positionId: positionId || orderId,
+          orderId: orderId || null,
+          linkedIds,
+          asset:
+            activeById?.name ??
+            (typeof body.instrument_underlying === 'string'
+              ? normalizeIQSymbol(body.instrument_underlying)
+              : undefined),
+          modality: instType.includes('digital')
+            ? 'digital'
+            : instType.includes('turbo')
+              ? 'turbo'
+              : instType.includes('binary')
+                ? 'binary'
+                : 'unknown',
+          amount: parsePositiveNumber(body.execute_amount ?? body.amount ?? body.limit_price),
+          status: optStatus,
+          openPrice: body.avg_price !== undefined ? Number(body.avg_price) : null,
+          rawBrokerResponse: serializeRawBrokerResponse(message),
+        } satisfies BrokerOptionPositionRecord);
       }
       return;
     }
@@ -2817,42 +3512,102 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         return;
       }
 
-      if (String(body.status || '').toLowerCase() === 'closed') {
-        const orderId = String(body.external_id || body.id || '');
-        const invest = Number(body.invest ?? body.amount ?? 0);
-        const closeProfit = Number(body.close_profit ?? body.pnl ?? 0);
-        const net = body.pnl !== undefined ? Number(body.pnl) : closeProfit - invest;
-        if (orderId) {
+      const parsedOpt = this.parseOptionPositionItem(body);
+      if (parsedOpt) {
+        this.emit('optionPositionUpdated', parsedOpt);
+        if (
+          !parsedOpt.resultPending &&
+          (parsedOpt.status === 'WIN' || parsedOpt.status === 'LOSS' || parsedOpt.status === 'EQUAL') &&
+          typeof parsedOpt.profit === 'number' &&
+          Number.isFinite(parsedOpt.profit)
+        ) {
           this.emit('orderSettled', {
-            orderId,
-            status: net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL',
-            profit: Number(net.toFixed(2)),
-            closePrice: body.close_quote !== undefined ? Number(body.close_quote) : null,
+            orderId: parsedOpt.orderId || parsedOpt.positionId,
+            positionId: parsedOpt.positionId,
+            linkedIds: parsedOpt.linkedIds,
+            asset: parsedOpt.asset,
+            direction: parsedOpt.direction,
+            amount: parsedOpt.amount ?? null,
+            payoutAmount: parsedOpt.payoutAmount ?? null,
+            status: parsedOpt.status,
+            profit: parsedOpt.profit,
+            openPrice: parsedOpt.openPrice ?? null,
+            closePrice: parsedOpt.closePrice ?? null,
+            closedAtMs: parsedOpt.closedAtMs ?? Date.now(),
+            rawBrokerResponse: parsedOpt.rawBrokerResponse,
           } satisfies OrderSettlement);
+          void this.refreshBalances().catch(() => {});
         }
       }
       return;
     }
 
     if (name === 'listInfoData' && Array.isArray(msg)) {
+      let settledAny = false;
       for (const item of msg) {
         if (!item || typeof item !== 'object') continue;
         const row = item as Record<string, unknown>;
         if (Number(row.game_state) === 1 && row.id !== undefined) {
           const winStr = String(row.win || '').toLowerCase();
           const orderId = String(row.id);
-          const profitAmount = Number(row.profit_amount ?? 0);
-          const amount = Number(row.amount ?? 0);
-          const net = profitAmount > 0 ? profitAmount - amount : -amount;
-          const status: OrderSettlement['status'] =
-            winStr === 'win' ? 'WIN' : winStr === 'equal' ? 'EQUAL' : 'LOSS';
-          this.emit('orderSettled', {
-            orderId,
-            status,
-            profit: winStr === 'equal' ? 0 : Number(net.toFixed(2)),
-            closePrice: row.end_value !== undefined ? Number(row.end_value) : null,
-          } satisfies OrderSettlement);
+          const profitAmount = Number(row.profit_amount ?? row.win_amount ?? NaN);
+          const amount = Number(row.amount ?? row.deposit ?? NaN);
+          if (!Number.isFinite(amount) || amount <= 0) continue;
+          const activeIdNum = Number(row.active_id ?? 0);
+          const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
+          const dirRaw = String(row.direction ?? '').toLowerCase();
+          const direction: TradeDirection | null =
+            dirRaw === 'call' ? 'CALL' : dirRaw === 'put' ? 'PUT' : null;
+          let status: OrderSettlement['status'] | null = null;
+          let profit: number | null = null;
+          let payoutAmount: number | null = null;
+          if (winStr === 'equal') {
+            status = 'EQUAL';
+            profit = 0;
+            payoutAmount = Number(amount.toFixed(2));
+          } else if (winStr === 'win' && Number.isFinite(profitAmount)) {
+            status = 'WIN';
+            payoutAmount = Number(profitAmount.toFixed(2));
+            profit = Number((profitAmount - amount).toFixed(2));
+          } else if (winStr === 'loose' || winStr === 'loss') {
+            status = 'LOSS';
+            payoutAmount = Number.isFinite(profitAmount) ? Number(Math.max(0, profitAmount).toFixed(2)) : 0;
+            profit = Number.isFinite(profitAmount)
+              ? Number((profitAmount - amount).toFixed(2))
+              : Number((-amount).toFixed(2));
+          } else if (Number.isFinite(profitAmount)) {
+            const net = profitAmount - amount;
+            status = net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL';
+            profit = Number(net.toFixed(2));
+            payoutAmount = Number(Math.max(0, profitAmount).toFixed(2));
+          }
+
+          if (status && profit !== null) {
+            settledAny = true;
+            this.emit('orderSettled', {
+              orderId,
+              linkedIds: [orderId],
+              asset:
+                activeDef?.name ??
+                (typeof row.active === 'string' && row.active.trim() ? normalizeIQSymbol(row.active) : undefined),
+              direction,
+              amount,
+              payoutAmount,
+              status,
+              profit,
+              openPrice: row.value !== undefined && Number.isFinite(Number(row.value)) ? Number(row.value) : null,
+              closePrice:
+                row.end_value !== undefined && Number.isFinite(Number(row.end_value))
+                  ? Number(row.end_value)
+                  : null,
+              closedAtMs: this.normalizeEpochMs(row.expired ?? row.close_time) ?? Date.now(),
+              rawBrokerResponse: serializeRawBrokerResponse(row),
+            } satisfies OrderSettlement);
+          }
         }
+      }
+      if (settledAny) {
+        void this.refreshBalances().catch(() => {});
       }
       return;
     }
@@ -2862,25 +3617,124 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       if (body.isSuccessful && body.result && typeof body.result === 'object') {
         const dataMap = ((body.result as Record<string, unknown>).data || {}) as Record<string, Record<string, unknown>>;
         for (const [idKey, info] of Object.entries(dataMap)) {
+          const cleanKey = idKey.trim().replace(/^#/, '');
           const winStr = String(info.win || '').toLowerCase();
-          const waiter = this.betInfoWaiters.get(idKey);
-          if (winStr && winStr !== '' && waiter) {
-            clearTimeout(waiter.timer);
-            this.betInfoWaiters.delete(idKey);
-            const profit = Number(info.profit ?? 0);
-            const deposit = Number(info.deposit ?? 0);
-            const net = profit - deposit;
-            waiter.resolve({
-              orderId: idKey,
-              status: winStr === 'win' ? 'WIN' : winStr === 'equal' ? 'EQUAL' : 'LOSS',
-              profit: winStr === 'equal' ? 0 : Number(net.toFixed(2)),
-              closePrice: info.end_value !== undefined ? Number(info.end_value) : null,
-            });
-          } else if (waiter) {
-            clearTimeout(waiter.timer);
-            this.betInfoWaiters.delete(idKey);
-            waiter.resolve(null);
+          const depositRaw = Number(info.deposit ?? info.amount ?? info.invest ?? NaN);
+          const deposit = Number.isFinite(depositRaw) && depositRaw > 0 ? depositRaw : 0;
+          const grossProfitRaw = Number(info.profit ?? info.win_amount ?? info.profit_amount ?? NaN);
+          const activeIdNum = Number(info.active_id ?? 0);
+          const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
+          const asset =
+            activeDef?.name ??
+            (typeof info.active === 'string' && info.active.trim() ? normalizeIQSymbol(info.active) : undefined);
+          const dirRaw = String(info.direction ?? '').toLowerCase();
+          const direction: TradeDirection | null =
+            dirRaw === 'call' ? 'CALL' : dirRaw === 'put' ? 'PUT' : null;
+          const openPrice =
+            info.value !== undefined && Number.isFinite(Number(info.value)) ? Number(info.value) : null;
+          const closePrice =
+            info.end_value !== undefined && Number.isFinite(Number(info.end_value))
+              ? Number(info.end_value)
+              : null;
+          const openedAtMs = this.normalizeEpochMs(info.created ?? info.open_time);
+          const expirationAtMs = this.normalizeEpochMs(info.expired ?? info.expiration_time);
+          const closedAtMs =
+            winStr !== ''
+              ? this.normalizeEpochMs(info.close_time ?? info.expired ?? info.expiration_time) ?? Date.now()
+              : null;
+          const durationMinutes =
+            openedAtMs && expirationAtMs && expirationAtMs > openedAtMs
+              ? Math.max(1, Math.round((expirationAtMs - openedAtMs) / 60_000))
+              : undefined;
+          const rawStr = serializeRawBrokerResponse(info);
+
+          let resolvedSettlement: OrderSettlement | null = null;
+          let resolvedPosStatus: BrokerOptionPositionRecord['status'] = 'OPEN';
+          let resolvedNet: number | null = null;
+          let resolvedPayout: number | null = null;
+          let resultPending = false;
+
+          if (winStr === 'equal' && deposit > 0) {
+            resolvedPosStatus = 'EQUAL';
+            resolvedNet = 0;
+            resolvedPayout = Number(deposit.toFixed(2));
+          } else if (winStr === 'win' && Number.isFinite(grossProfitRaw) && deposit > 0) {
+            resolvedPosStatus = 'WIN';
+            resolvedPayout = Number(grossProfitRaw.toFixed(2));
+            resolvedNet = Number((grossProfitRaw - deposit).toFixed(2));
+          } else if ((winStr === 'loose' || winStr === 'loss') && deposit > 0) {
+            resolvedPosStatus = 'LOSS';
+            resolvedPayout = Number.isFinite(grossProfitRaw)
+              ? Number(Math.max(0, grossProfitRaw).toFixed(2))
+              : 0;
+            resolvedNet = Number.isFinite(grossProfitRaw)
+              ? Number((grossProfitRaw - deposit).toFixed(2))
+              : Number((-deposit).toFixed(2));
+          } else if (winStr !== '') {
+            resultPending = true;
           }
+
+          if (resolvedPosStatus !== 'OPEN' && resolvedNet !== null) {
+            resolvedSettlement = {
+              orderId: cleanKey,
+              linkedIds: [cleanKey],
+              asset,
+              direction,
+              amount: deposit > 0 ? deposit : null,
+              payoutAmount: resolvedPayout,
+              status: resolvedPosStatus,
+              profit: resolvedNet,
+              openPrice,
+              closePrice,
+              closedAtMs,
+              rawBrokerResponse: rawStr,
+            };
+          }
+
+          const waiter = this.betInfoWaiters.get(cleanKey);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            this.betInfoWaiters.delete(cleanKey);
+            waiter.resolve(resolvedSettlement);
+          }
+
+          const posWaiter = this.betInfoPositionWaiters.get(cleanKey);
+          if (posWaiter) {
+            clearTimeout(posWaiter.timer);
+            this.betInfoPositionWaiters.delete(cleanKey);
+            posWaiter.resolve({
+              positionId: cleanKey,
+              orderId: cleanKey,
+              linkedIds: [cleanKey],
+              asset,
+              modality: durationMinutes !== undefined && durationMinutes <= 5 ? 'turbo' : 'binary',
+              direction,
+              amount: deposit > 0 ? deposit : null,
+              durationMinutes,
+              status: resolvedPosStatus,
+              profit: resolvedNet,
+              payoutAmount: resolvedPayout,
+              resultPending,
+              openPrice,
+              closePrice,
+              openedAtMs,
+              closedAtMs,
+              expirationAtMs,
+              rawBrokerResponse: rawStr,
+            });
+          }
+        }
+      } else {
+        // Complete pending betinfo waiters cleanly when broker indicates unsuccessful/empty lookup
+        for (const [idKey, waiter] of this.betInfoWaiters.entries()) {
+          clearTimeout(waiter.timer);
+          this.betInfoWaiters.delete(idKey);
+          waiter.resolve(null);
+        }
+        for (const [idKey, posWaiter] of this.betInfoPositionWaiters.entries()) {
+          clearTimeout(posWaiter.timer);
+          this.betInfoPositionWaiters.delete(idKey);
+          posWaiter.resolve(null);
         }
       }
     }

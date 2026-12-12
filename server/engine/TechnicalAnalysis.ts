@@ -12,6 +12,7 @@ import type {
 } from '../../shared/types.ts';
 import { DEFAULT_COMMAND_CANDLE_THRESHOLDS, evaluateCommandCandleModule } from './CommandCandle.ts';
 import { evaluateLogicaDoPreco } from './ConfluenceDecision.ts';
+import { evaluateMhiStrategy } from './MhiStrategy.ts';
 import { analyzePriceAction } from './PriceAction.ts';
 import { evaluateAllStrategies, evaluateWyckoff } from './StrategyOrchestrator.ts';
 
@@ -386,6 +387,8 @@ export function analyzeMarketCandles(params: {
   commandCandleThresholds?: CommandCandleThresholds;
   preferredStrategy?: StrategyId;
   strategyMemoryBonus?: Partial<Record<ConcreteStrategyId, number>>;
+  mhiSequenceBonus?: Record<string, number>;
+  validatedSampleStats?: { sampleSize: number; winRatePercent: number | null };
 }): TradeSignalAnalysis {
   const {
     asset,
@@ -395,8 +398,9 @@ export function analyzeMarketCandles(params: {
     minConfidence,
     serverTimestampSec,
     commandCandleThresholds = DEFAULT_COMMAND_CANDLE_THRESHOLDS,
-    preferredStrategy = 'AUTO',
     strategyMemoryBonus,
+    mhiSequenceBonus,
+    validatedSampleStats,
   } = params;
   const sorted = [...candles].sort((a, b) => a.from - b.from);
   const lastCandle = sorted[sorted.length - 1];
@@ -473,8 +477,9 @@ export function analyzeMarketCandles(params: {
     volatilityState = 'EXTREMA';
   }
 
-  // Primary Brain: Price Action + Liquidity + SMC + 10-step Binary Decision Gate
+  // Primary Brain: Advanced Price Action + S&R Zones + Liquidity + Market Filters
   const paResult = analyzePriceAction({
+    asset,
     candles: closedCandles,
     atr: atr14,
     timeframeSeconds,
@@ -486,6 +491,11 @@ export function analyzeMarketCandles(params: {
     volatilityState,
     dataFresh,
     minConfidence,
+    closedCandlesOnly: true,
+    formingCandleExcluded: lastIsForming,
+    serverTimestampSec,
+    validatedSampleRatePercent: validatedSampleStats?.winRatePercent ?? null,
+    validatedSampleSize: validatedSampleStats?.sampleSize ?? 0,
   });
 
   const { priceAction } = paResult;
@@ -551,7 +561,33 @@ export function analyzeMarketCandles(params: {
     volatilityState,
   };
 
-  // Unified Strategy Orchestrator: evaluates all 8 independent strategies & selects best valid setup without deadlock
+  // Internal Module: Estratégia MHI — Método da Hora de Início (adaptada à expiração fixa escolhida)
+  const mhiPre = evaluateMhiStrategy({
+    closedCandles,
+    timeframeSeconds,
+    durationMinutes,
+    serverTimestampSec,
+    dataFresh,
+    indicators,
+    priceAction,
+    minConfidence,
+  });
+  const mhi =
+    mhiPre.sequenceTag && mhiSequenceBonus && mhiSequenceBonus[mhiPre.sequenceTag]
+      ? evaluateMhiStrategy({
+          closedCandles,
+          timeframeSeconds,
+          durationMinutes,
+          serverTimestampSec,
+          dataFresh,
+          indicators,
+          priceAction,
+          minConfidence,
+          sequenceBonus: mhiSequenceBonus[mhiPre.sequenceTag],
+        })
+      : mhiPre;
+
+  // Motor Central Único: A Lógica do Preço combina internamente todos os módulos compatíveis sem escolha manual
   const orchestrated = evaluateAllStrategies({
     candles: closedCandles,
     priceAction,
@@ -561,11 +597,12 @@ export function analyzeMarketCandles(params: {
     commandCandle,
     logicaDoPreco,
     wyckoff,
+    mhi,
     dataFresh,
     minConfidence,
     timeframeSeconds,
     durationMinutes,
-    preferredStrategy,
+    preferredStrategy: 'AUTO',
     strategyMemoryBonus,
   });
 
@@ -618,9 +655,15 @@ export function analyzeMarketCandles(params: {
     passed: wyckoff.event !== 'NENHUM',
     detail: `${wyckoff.phaseLabel} · ${wyckoff.eventLabel}`,
   });
+  breakdown.push({
+    criterion: '16. Estratégia MHI — Método da Hora de Início',
+    weight: 25,
+    passed: mhi.valid,
+    detail: `${mhi.cycleLabel} · ${mhi.sequenceLabel} · ${mhi.validationResult}`,
+  });
 
   const checksPassedCount = orchestrated.decisionChecks11.filter((c) => c.passed).length;
-  const diagnosticsSummary = `${orchestrated.selected.strategyName} · ${checksPassedCount}/11 critérios · ${finalDirection === 'AGUARDAR' ? (rejectionReasons[0] || 'A aguardar') : `SINAL ${finalDirection} (${finalConfidence}%)`}`;
+  const diagnosticsSummary = `A Lógica do Preço (${orchestrated.internalModulesUsed.slice(0, 3).join(' + ') || orchestrated.selected.strategyName}) · ${checksPassedCount}/11 critérios · ${finalDirection === 'AGUARDAR' ? (rejectionReasons[0] || 'A aguardar') : `SINAL ${finalDirection} (Qualidade ${finalConfidence}/100)`}`;
 
   return {
     asset,
@@ -639,9 +682,12 @@ export function analyzeMarketCandles(params: {
     commandCandle,
     logicaDoPreco,
     strategyUsed: orchestrated.selected.strategyId,
-    strategyName: orchestrated.selected.strategyName,
+    strategyName: 'A Lógica do Preço',
+    engineLabel: 'A Lógica do Preço',
+    internalModulesUsed: orchestrated.internalModulesUsed,
     strategyCandidates: orchestrated.candidates,
     wyckoff,
+    mhi,
     decisionChecks11: orchestrated.decisionChecks11,
     diagnosticsSummary,
   };

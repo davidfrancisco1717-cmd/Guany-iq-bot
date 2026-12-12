@@ -7,6 +7,8 @@ import type {
   PatternPerformanceStat,
   SessionSnapshot,
   StrategyId,
+  SyncStatus,
+  TradeRecord,
   TradingEngineMode,
 } from '../../shared/types.ts';
 
@@ -221,6 +223,20 @@ class ApiClient {
     });
   }
 
+  async confirmOpportunity(opportunityId: string): Promise<SessionSnapshot> {
+    return this.request<SessionSnapshot>('/api/bot/opportunity/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ opportunityId }),
+    });
+  }
+
+  async rejectOpportunity(opportunityId: string): Promise<SessionSnapshot> {
+    return this.request<SessionSnapshot>('/api/bot/opportunity/reject', {
+      method: 'POST',
+      body: JSON.stringify({ opportunityId }),
+    });
+  }
+
   async closeForexPosition(positionId: string): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/forex/close', {
       method: 'POST',
@@ -257,10 +273,44 @@ class ApiClient {
     });
   }
 
+  async syncReconciliation(): Promise<{ syncStatus: SyncStatus; snapshot: SessionSnapshot }> {
+    return this.request<{ syncStatus: SyncStatus; snapshot: SessionSnapshot }>(
+      '/api/reconciliation/sync',
+      { method: 'POST' },
+    );
+  }
+
+  async lookupBrokerOrder(orderId: string): Promise<{
+    result: {
+      found: boolean;
+      reconciled: boolean;
+      trade: TradeRecord | null;
+      message: string;
+    };
+    snapshot: SessionSnapshot;
+  }> {
+    return this.request('/api/reconciliation/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ orderId }),
+    });
+  }
+
+  async dismissSyncAlert(alertId: string): Promise<SessionSnapshot> {
+    const res = await this.request<{ snapshot: SessionSnapshot }>(
+      '/api/reconciliation/dismiss-alert',
+      {
+        method: 'POST',
+        body: JSON.stringify({ alertId }),
+      },
+    );
+    return res.snapshot;
+  }
+
   connectWebSocket(
     onSnapshot: (snapshot: SessionSnapshot) => void,
     onCandleUpdate: (payload: unknown) => void,
     onDisconnect: () => void,
+    onConnect?: () => void,
   ): () => void {
     if (!this.token) return () => {};
     let closed = false;
@@ -272,6 +322,12 @@ class ApiClient {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(this.token)}`;
       ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        if (!closed && onConnect) {
+          onConnect();
+        }
+      };
 
       ws.onmessage = (evt) => {
         try {
@@ -289,7 +345,7 @@ class ApiClient {
       ws.onclose = () => {
         if (!closed) {
           onDisconnect();
-          retryTimer = window.setTimeout(connect, 3000);
+          retryTimer = window.setTimeout(connect, 2500);
         }
       };
     };

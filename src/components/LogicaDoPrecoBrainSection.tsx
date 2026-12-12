@@ -5,8 +5,10 @@ import type {
   KnowledgeConceptEntry,
   LogicaDoPrecoSnapshot,
   PatternPerformanceStat,
+  PriceActionSnapshot,
   TradeSignalAnalysis,
 } from '../../shared/types.ts';
+import { formatTimeframeLabel } from '../utils/timeframeLabels.ts';
 import { CollapsiblePanel, DecisionBadge, EmptyState } from './ui/TerminalPrimitives.tsx';
 
 const STAGE_LABELS: Record<LogicaDoPrecoSnapshot['decisionStage'], string> = {
@@ -348,21 +350,155 @@ export function GuanyIntelligenceEngineGrid({
   );
 }
 
+export function PriceActionModuleDiagnosticCard({
+  asset,
+  analysis,
+  timeframeSeconds,
+  durationMinutes,
+}: {
+  asset: string;
+  analysis?: TradeSignalAnalysis;
+  timeframeSeconds: number;
+  durationMinutes: number;
+}) {
+  const pa: PriceActionSnapshot | undefined = analysis?.priceAction;
+  const report = pa?.moduleReport;
+  if (!analysis || !pa || !report) return null;
+
+  const sb = report.scoreBreakdown;
+
+  return (
+    <div className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.28)] space-y-3 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="font-display text-sm font-semibold text-[#EAF7F0]">
+            Módulo Interno: Price Action — {asset}
+          </h3>
+          <p className="text-[11px] text-[#82958B] mt-0.5">
+            Filtros de mercado, zonas S&amp;R adaptativas, gatilhos em velas fechadas e qualidade técnica verificável (sem probabilidade fictícia).
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`px-2.5 py-0.5 rounded border font-mono text-[11px] font-bold ${
+              report.approved
+                ? 'bg-[#00FF88]/15 text-[#00FF88] border-[#00FF88]/40'
+                : 'bg-[#F5C451]/15 text-[#F5C451] border-[#F5C451]/40'
+            }`}
+          >
+            Price Action: {report.approved ? 'APROVADO' : 'REJEITADO'}
+          </span>
+          <span className="px-2 py-0.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.28)] font-mono text-[11px] font-semibold text-[#EAF7F0]">
+            Direção: {report.proposedDirection}
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+          <span className="text-[11px] text-[#82958B] block">Padrão Identificado</span>
+          <span className="font-mono font-semibold text-[#00FF88] mt-0.5 block">
+            {report.patternIdentified}
+          </span>
+          <span className="font-mono text-[10px] text-[#82958B] block mt-0.5">
+            Grupo: {report.triggerGroup}
+          </span>
+        </div>
+
+        <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+          <span className="text-[11px] text-[#82958B] block">Zona Analisada</span>
+          <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block truncate" title={report.zoneAnalyzed}>
+            {report.zoneAnalyzed}
+          </span>
+          <span className="font-mono text-[10px] text-[#82958B] block mt-0.5">
+            {report.analysisDataUsed.activeZonesCount} zonas mapeadas · Tol. {report.analysisDataUsed.adaptiveZoneTolerance}
+          </span>
+        </div>
+
+        <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+          <span className="text-[11px] text-[#82958B] block">Qualidade Técnica (0–100)</span>
+          <span className="font-mono font-bold text-[#EAF7F0] mt-0.5 block tabular-nums">
+            {report.technicalQualityScore}/100
+          </span>
+          <span className="font-mono text-[10px] text-[#82958B] block mt-0.5 tabular-nums">
+            Z:{sb.zoneQuality}/20 · V:{sb.candleConfirmation}/20 · E:{sb.marketStructure}/20 · T:{sb.trendContext}/15 · R:{sb.riskAndRoom}/15 · M:{sb.internalModulesConfluence}/10
+          </span>
+        </div>
+
+        <div className="p-2.5 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)]">
+          <span className="text-[11px] text-[#82958B] block">Timeframe &amp; Expiração Fixa</span>
+          <span className="font-mono font-semibold text-[#EAF7F0] mt-0.5 block">
+            {report.timeframeLabel || formatTimeframeLabel(timeframeSeconds)} · Exp. {report.configuredExpirationMinutes || durationMinutes}m
+          </span>
+          <span
+            className={`font-mono text-[10px] block mt-0.5 ${
+              report.expirationCompatible ? 'text-[#00FF88]' : 'text-[#FF4655]'
+            }`}
+          >
+            {report.expirationCompatible ? 'Combinação compatível' : 'Combinação incompatível (HOLD)'}
+          </span>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+        <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+          <span className="text-[#82958B] font-medium block">Estado da Vela &amp; Motivo</span>
+          <p className="font-mono text-[#EAF7F0]">{report.candleStateLabel}</p>
+          {report.holdReason ? (
+            <p className="text-[#F5C451] pt-1 border-t border-[rgba(85,125,105,0.2)]">
+              <span className="font-semibold">Motivo de HOLD: </span>
+              {report.holdReason}
+            </p>
+          ) : (
+            <p className="text-[#00FF88] pt-1 border-t border-[rgba(85,125,105,0.2)]">
+              {report.technicalReason}
+            </p>
+          )}
+        </div>
+
+        <div className="p-3 rounded bg-[#0a100e] border border-[rgba(85,125,105,0.2)] space-y-1">
+          <span className="text-[#82958B] font-medium block">
+            Confirmações dos Outros Módulos ({report.otherModulesConfirmations.length})
+          </span>
+          {report.otherModulesConfirmations.length === 0 ? (
+            <p className="text-[#82958B]">
+              Nenhum outro módulo interno alinhado nesta vela fechada.
+            </p>
+          ) : (
+            <ul className="space-y-0.5 text-[#00FF88]">
+              {report.otherModulesConfirmations.map((c, idx) => (
+                <li key={idx}>• {c}</li>
+              ))}
+            </ul>
+          )}
+          <p className="text-[10px] text-[#82958B] pt-1 border-t border-[rgba(85,125,105,0.2)] font-mono">
+            {sb.validatedWinRateEstimatePercent !== null && sb.sampleSize >= 30
+              ? `Taxa empírica validada (${sb.sampleSize} ops): ${sb.validatedWinRateEstimatePercent}%`
+              : `Amostra empírica atual (${sb.sampleSize}/30 ops mín. para estimativa estatística)`}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function LogicaDoPrecoBrainSection({
   asset,
   logic,
+  analysis,
   timeframeSeconds,
   durationMinutes,
 }: {
   asset: string;
   logic?: LogicaDoPrecoSnapshot;
+  analysis?: TradeSignalAnalysis;
   timeframeSeconds: number;
   durationMinutes: number;
 }) {
   return (
     <CollapsiblePanel
       title={`Padrões — A Lógica do Preço (${asset})`}
-      subtitle={`Leitura integrada por velas fechadas (M${timeframeSeconds / 60} · Exp. ${durationMinutes}m)`}
+      subtitle={`Leitura integrada por velas fechadas (${formatTimeframeLabel(timeframeSeconds)} · Exp. ${durationMinutes}m)`}
       rightSlot={
         logic ? (
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
@@ -381,6 +517,12 @@ export function LogicaDoPrecoBrainSection({
         />
       ) : (
         <div className="space-y-4 text-xs">
+          <PriceActionModuleDiagnosticCard
+            asset={asset}
+            analysis={analysis}
+            timeframeSeconds={timeframeSeconds}
+            durationMinutes={durationMinutes}
+          />
           {/* Primeiro Registo */}
           <div className="p-4 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -682,7 +824,7 @@ export function CommandCandleSection({
                 {commandCandle.operationModelLabel}
               </span>
               <span className="font-mono text-[11px] text-[#82958B] mt-0.5 block tabular-nums">
-                M{timeframeSeconds / 60} · Exp. {durationMinutes}m
+                {formatTimeframeLabel(timeframeSeconds)} · Exp. {durationMinutes}m
               </span>
             </div>
           </div>
@@ -777,7 +919,7 @@ export function PatternPerformanceSection({ stats }: { stats?: PatternPerformanc
                     {row.asset}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-[#82958B]">
-                    M{Math.round(row.timeframeSeconds / 60)}
+                    {formatTimeframeLabel(row.timeframeSeconds)}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-[#00FF88]">{row.patternTag}</td>
                   <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#EAF7F0]">

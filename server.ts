@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { AccountMode, BotConfig, BrokerId, StrategyId, TradingEngineMode } from './shared/types.ts';
+import type { AccountMode, BotConfig, BrokerId, TradingEngineMode } from './shared/types.ts';
 import {
   decryptSecret,
   deleteSessionByToken,
@@ -70,6 +70,7 @@ async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime
       realAccountConfirmed: Boolean(row.real_confirmed),
       demoValidated: Boolean(row.demo_validated),
       client,
+      appVersion: APP_VERSION,
       isDuplicateEngineActive: (engine) =>
         botManager.hasActiveEngineForUser(row.user_key, engine, rawToken),
     });
@@ -141,6 +142,7 @@ async function createConnectedSession(params: {
     realAccountConfirmed: false,
     demoValidated: false,
     client,
+    appVersion: APP_VERSION,
     isDuplicateEngineActive: (engine) =>
       botManager.hasActiveEngineForUser(userKey, engine, rawToken),
   });
@@ -346,7 +348,7 @@ async function bootstrapServer() {
   app.put('/api/bot/config', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const body = (req.body || {}) as Partial<BotConfig>;
-      req.runtime!.updateConfig(body);
+      req.runtime!.updateConfig({ ...body, preferredStrategy: 'AUTO' });
       res.json(req.runtime!.getSnapshot());
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -388,6 +390,36 @@ async function bootstrapServer() {
       const msg = err instanceof Error ? err.message : String(err);
       const status = msg.includes('MOTOR JÁ EM EXECUÇÃO') ? 409 : 400;
       res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/bot/opportunity/confirm', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { opportunityId?: unknown };
+      const opportunityId = typeof body.opportunityId === 'string' ? body.opportunityId.trim() : '';
+      if (!opportunityId) {
+        res.status(400).json({ error: 'Identificador da oportunidade em falta.' });
+        return;
+      }
+      const snapshot = await req.runtime!.confirmPendingOpportunity(opportunityId);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/bot/opportunity/reject', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { opportunityId?: unknown };
+      const opportunityId = typeof body.opportunityId === 'string' ? body.opportunityId.trim() : '';
+      if (!opportunityId) {
+        res.status(400).json({ error: 'Identificador da oportunidade em falta.' });
+        return;
+      }
+      const snapshot = req.runtime!.rejectPendingOpportunity(opportunityId);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -446,41 +478,65 @@ async function bootstrapServer() {
         asset?: unknown;
         timeframeSeconds?: unknown;
         durationMinutes?: unknown;
-        strategyFilter?: unknown;
       };
-
-      const allowedStrategies = new Set<StrategyId>([
-        'AUTO',
-        'LOGICA_DO_PRECO',
-        'PRIMEIRO_REGISTO',
-        'DUPLA_POSICAO',
-        'VELA_DE_COMANDO',
-        'SMC_ESTRUTURA_LIQUIDEZ',
-        'ROMPIMENTO_RETESTE',
-        'TENDENCIA_CONFIRMACAO',
-        'WYCKOFF',
-      ]);
-
       const asset = typeof body.asset === 'string' && body.asset.trim() ? body.asset.trim() : undefined;
       const rawTf = Number(body.timeframeSeconds);
       const timeframeSeconds =
-        body.timeframeSeconds !== undefined && [60, 120, 300].includes(rawTf) ? rawTf : undefined;
+        body.timeframeSeconds !== undefined &&
+        [60, 300, 900, 1800, 3600, 14400].includes(rawTf)
+          ? rawTf
+          : undefined;
       const rawDur = Number(body.durationMinutes);
       const durationMinutes =
-        body.durationMinutes !== undefined && [1, 2, 5, 15].includes(rawDur) ? rawDur : undefined;
-      const strategyFilter =
-        typeof body.strategyFilter === 'string' && allowedStrategies.has(body.strategyFilter as StrategyId)
-          ? (body.strategyFilter as StrategyId)
+        body.durationMinutes !== undefined && [1, 5, 15, 30, 60].includes(rawDur)
+          ? rawDur
           : undefined;
 
       const report = await req.runtime!.runBacktest({
         asset,
         timeframeSeconds,
         durationMinutes,
-        strategyFilter,
+        strategyFilter: 'AUTO',
       });
 
       res.json({ report, snapshot: req.runtime!.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/reconciliation/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const syncStatus = await req.runtime!.syncReconciliationNow();
+      res.json({ syncStatus, snapshot: req.runtime!.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/reconciliation/lookup', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { orderId?: unknown };
+      const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+      if (!orderId) {
+        res.status(400).json({ error: 'Informe o ID da operação na corretora.' });
+        return;
+      }
+      const result = await req.runtime!.lookupBrokerOrder(orderId);
+      res.json({ result, snapshot: req.runtime!.getSnapshot() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/reconciliation/dismiss-alert', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { alertId?: unknown };
+      const alertId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
+      if (alertId) {
+        req.runtime!.dismissSyncAlert(alertId);
+      }
+      res.json({ snapshot: req.runtime!.getSnapshot() });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -535,6 +591,9 @@ async function bootstrapServer() {
     };
 
     sendPayload('snapshot', runtime.getSnapshot());
+    if (runtime.client.getConnectionStatus() === 'CONNECTED') {
+      void runtime.syncReconciliationNow().catch(() => {});
+    }
 
     const onState = (snapshot: unknown) => sendPayload('snapshot', snapshot);
     const onCandle = (payload: unknown) => sendPayload('candleUpdate', payload);

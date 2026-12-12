@@ -25,20 +25,53 @@ export interface BrokerLoginResult {
 
 export interface BinaryOrderResult {
   success: boolean;
+  ambiguous?: boolean;
   orderId?: string;
+  brokerPositionId?: string;
   rejectionReason?: string;
   rejectionCategory?: RejectionCategory;
   rawBrokerResponse?: string;
   expirationTimestamp?: number;
+  openedAtSec?: number;
   activeIdUsed?: number | null;
   modality?: MarketModality;
 }
 
 export interface OrderSettlement {
   orderId: string;
+  positionId?: string;
+  linkedIds?: string[];
+  asset?: string;
+  direction?: TradeDirection | null;
+  amount?: number | null;
   status: 'WIN' | 'LOSS' | 'EQUAL';
   profit: number;
+  payoutAmount?: number | null;
+  openPrice?: number | null;
   closePrice: number | null;
+  closedAtMs?: number | null;
+  rawBrokerResponse?: string;
+}
+
+export interface BrokerOptionPositionRecord {
+  positionId: string;
+  orderId?: string | null;
+  linkedIds: string[];
+  asset?: string;
+  modality?: MarketModality | 'unknown';
+  direction?: TradeDirection | null;
+  amount?: number | null;
+  durationMinutes?: number | null;
+  status: 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED';
+  profit?: number | null;
+  payoutAmount?: number | null;
+  resultPending?: boolean;
+  openPrice?: number | null;
+  closePrice?: number | null;
+  openedAtMs?: number | null;
+  closedAtMs?: number | null;
+  expirationAtMs?: number | null;
+  rawBrokerResponse?: string;
 }
 
 export interface AssetAvailabilityCheck {
@@ -97,6 +130,7 @@ export interface BrokerClient extends EventEmitter {
 
   getConnectionStatus(): ConnectionStatus;
   getServerTimestampSec(): number;
+  getServerTimestampMs?(): number;
   getBalancesList(): BrokerBalance[];
   getActiveBalance(): BrokerBalance | null;
   getAccountMode(): AccountMode;
@@ -160,4 +194,7 @@ export interface BrokerClient extends EventEmitter {
   }>;
   refreshForexPositions(): Promise<BrokerForexPositionUpdate[]>;
   queryBetInfo(orderId: string): Promise<OrderSettlement | null>;
+  queryOptionById?(orderId: string): Promise<BrokerOptionPositionRecord | null>;
+  queryOpenOptionPositions(): Promise<BrokerOptionPositionRecord[]>;
+  queryClosedOptionPositions(limit?: number): Promise<BrokerOptionPositionRecord[]>;
 }

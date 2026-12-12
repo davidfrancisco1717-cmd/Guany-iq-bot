@@ -5,6 +5,7 @@ import type {
   DecisionCheckItem,
   IndicatorSnapshot,
   LogicaDoPrecoSnapshot,
+  MhiSnapshot,
   PriceActionSnapshot,
   StrategyCandidateResult,
   StrategyId,
@@ -13,6 +14,7 @@ import type {
   WyckoffPhase,
   WyckoffSnapshot,
 } from '../../shared/types.ts';
+import { formatTimeframeLabel } from './MhiStrategy.ts';
 
 export function evaluateWyckoff(params: {
   candles: Candle[];
@@ -168,6 +170,7 @@ export function evaluateAllStrategies(params: {
   commandCandle: CommandCandleAnalysis;
   logicaDoPreco: LogicaDoPrecoSnapshot;
   wyckoff: WyckoffSnapshot;
+  mhi: MhiSnapshot;
   dataFresh: boolean;
   minConfidence: number;
   timeframeSeconds: number;
@@ -178,6 +181,7 @@ export function evaluateAllStrategies(params: {
   selected: StrategyCandidateResult;
   candidates: StrategyCandidateResult[];
   decisionChecks11: DecisionCheckItem[];
+  internalModulesUsed: string[];
   finalDirection: TradeDirection | 'AGUARDAR';
   finalConfidence: number;
   confirmedIndicators: string[];
@@ -192,24 +196,34 @@ export function evaluateAllStrategies(params: {
     commandCandle,
     logicaDoPreco,
     wyckoff,
+    mhi,
     dataFresh,
     minConfidence,
     timeframeSeconds,
     durationMinutes,
-    preferredStrategy = 'AUTO',
     strategyMemoryBonus = {},
   } = params;
 
   const last = candles[candles.length - 1];
   const price = last.close;
+  const paReport = priceAction.moduleReport;
   const volOk = indicators.volatilityState === 'IDEAL';
+  const marketHazardBlocked = Boolean(paReport && !paReport.marketFilterPassed);
   const finalRateBlocking =
     logicaDoPreco.finalRateCandle.detected &&
     logicaDoPreco.finalRateCandle.candleTime === logicaDoPreco.lastClosedCandleTime;
+  const tfMinutes = Math.max(1, Math.round(timeframeSeconds / 60));
+  const shortTermModuleCompatible =
+    durationMinutes >= 1 &&
+    durationMinutes <= Math.max(15, tfMinutes * 3) &&
+    (paReport ? paReport.expirationCompatible : true);
+  const longHorizonModuleCompatible =
+    [1, 5, 15, 30, 60].includes(durationMinutes) &&
+    (paReport ? paReport.expirationCompatible : true);
 
   const candidates: StrategyCandidateResult[] = [];
 
-  // 1. LOGICA_DO_PRECO
+  // 1. LOGICA_DO_PRECO (núcleo de leitura estrutural, lotes, defesas e Final de Taxa)
   {
     const dec = logicaDoPreco.decision;
     const confList =
@@ -220,9 +234,11 @@ export function evaluateAllStrategies(params: {
           : logicaDoPreco.confluencesBull.length >= logicaDoPreco.confluencesBear.length
             ? logicaDoPreco.confluencesBull
             : logicaDoPreco.confluencesBear;
+    const expOk = longHorizonModuleCompatible && logicaDoPreco.expirationCompatible;
     const valid =
       dataFresh &&
       volOk &&
+      expOk &&
       (dec === 'CALL' || dec === 'PUT') &&
       logicaDoPreco.confidenceScore >= minConfidence;
     candidates.push({
@@ -231,12 +247,14 @@ export function evaluateAllStrategies(params: {
       direction: valid ? dec : 'AGUARDAR',
       confidenceScore: logicaDoPreco.confidenceScore,
       valid,
+      expirationCompatible: expOk,
+      suggestedDurationMinutes: durationMinutes,
       identification: `Ciclo ${logicaDoPreco.marketCycleLabel} · Lotes (${logicaDoPreco.activeLots.length}) · Defesas (${logicaDoPreco.buyerDefenses.length + logicaDoPreco.sellerDefenses.length})`,
       confirmation: confList.slice(0, 2).join(' + ') || 'Aguardar conexão lote/defesa',
       entryCriteria: logicaDoPreco.timingNote,
       invalidationCriteria:
         logicaDoPreco.conflicts[0] || 'Travamento em defesa contrária ou Vela Final de Taxa ativa.',
-      riskNote: `Expiração ${durationMinutes}m · Volatilidade ${indicators.volatilityState}`,
+      riskNote: `Expiração fixa ${durationMinutes}m · Volatilidade ${indicators.volatilityState}`,
       reason: valid ? logicaDoPreco.explanation : (logicaDoPreco.conflicts[0] || logicaDoPreco.explanation),
       confirmCount: confList.length,
     });
@@ -245,9 +263,11 @@ export function evaluateAllStrategies(params: {
   // 2. PRIMEIRO_REGISTO
   {
     const fr = logicaDoPreco.firstRecord;
+    const expOk = shortTermModuleCompatible;
     const valid =
       dataFresh &&
       volOk &&
+      expOk &&
       !finalRateBlocking &&
       (fr.decision === 'CALL' || fr.decision === 'PUT') &&
       fr.confluencesFound.length >= 2;
@@ -262,14 +282,22 @@ export function evaluateAllStrategies(params: {
       direction: valid ? fr.decision : 'AGUARDAR',
       confidenceScore: score,
       valid,
+      expirationCompatible: expOk,
+      suggestedDurationMinutes: durationMinutes,
       identification: fr.activeRecord
         ? `${fr.statusLabel} (${fr.activeRecord.direction} em ${fr.activeRecord.openPrice.toFixed(5)})`
         : 'Sem Primeiro Registo ativo próximo',
       confirmation: fr.confluencesFound.join(' · ') || fr.returnAnalysis.summary,
       entryCriteria: 'Retorno ao Primeiro Registo com defesa ou recuperação confirmada em vela fechada.',
-      invalidationCriteria: fr.contradictions[0] || 'Rompimento limpo da região sem reação defensiva.',
+      invalidationCriteria: !expOk
+        ? `Módulo Primeiro Registo ignorado para expiração fixa de ${durationMinutes}m.`
+        : fr.contradictions[0] || 'Rompimento limpo da região sem reação defensiva.',
       riskNote: `Distância ATR: ${fr.returnAnalysis.distanceToRegionAtr.toFixed(2)}`,
-      reason: valid ? fr.decisionReason : (fr.contradictions[0] || fr.returnAnalysis.summary),
+      reason: !expOk
+        ? `Primeiro Registo incompatível com expiração fixa de ${durationMinutes}m neste timeframe.`
+        : valid
+          ? fr.decisionReason
+          : (fr.contradictions[0] || fr.returnAnalysis.summary),
       confirmCount: fr.confluencesFound.length,
     });
   }
@@ -277,9 +305,11 @@ export function evaluateAllStrategies(params: {
   // 3. DUPLA_POSICAO
   {
     const dp = logicaDoPreco.doublePositionDetail;
+    const expOk = shortTermModuleCompatible;
     const valid =
       dataFresh &&
       volOk &&
+      expOk &&
       !finalRateBlocking &&
       (dp.decision === 'CALL' || dp.decision === 'PUT') &&
       dp.confluencesFound.length >= 2;
@@ -294,14 +324,22 @@ export function evaluateAllStrategies(params: {
       direction: valid ? dp.decision : 'AGUARDAR',
       confidenceScore: score,
       valid,
+      expirationCompatible: expOk,
+      suggestedDurationMinutes: durationMinutes,
       identification: dp.identified
         ? `Dupla Posição ${dp.type} (${dp.scenario}) · ${dp.defenseIdentified}`
         : 'Sem padrão de Dupla Posição identificado',
       confirmation: dp.confluencesFound.join(' · ') || dp.nextCandleReading,
       entryCriteria: 'Fechamento dentro do pavio anterior com interesse alinhado e quebra/conexão de defesa.',
-      invalidationCriteria: dp.contradictions[0] || 'Travamento em defesa contrária na ponta do pavio.',
+      invalidationCriteria: !expOk
+        ? `Dupla Posição ignorada para expiração fixa de ${durationMinutes}m.`
+        : dp.contradictions[0] || 'Travamento em defesa contrária na ponta do pavio.',
       riskNote: dp.relevantLiquidity || 'Liquidez em avaliação',
-      reason: valid ? dp.explanation : (dp.contradictions[0] || dp.explanation),
+      reason: !expOk
+        ? `Dupla Posição incompatível com expiração fixa de ${durationMinutes}m neste timeframe.`
+        : valid
+          ? dp.explanation
+          : (dp.contradictions[0] || dp.explanation),
       confirmCount: dp.confluencesFound.length,
     });
   }
@@ -309,12 +347,13 @@ export function evaluateAllStrategies(params: {
   // 4. VELA_DE_COMANDO
   {
     const cmdDir = commandCandle.decision;
+    const expOk = shortTermModuleCompatible && commandCandle.expirationCompatible;
     const valid =
       dataFresh &&
       volOk &&
+      expOk &&
       !finalRateBlocking &&
       (cmdDir === 'CALL' || cmdDir === 'PUT') &&
-      commandCandle.expirationCompatible &&
       commandCandle.confidenceContribution >= minConfidence;
     candidates.push({
       strategyId: 'VELA_DE_COMANDO',
@@ -322,23 +361,34 @@ export function evaluateAllStrategies(params: {
       direction: valid ? cmdDir : 'AGUARDAR',
       confidenceScore: commandCandle.confidenceContribution,
       valid,
+      expirationCompatible: expOk,
+      suggestedDurationMinutes: durationMinutes,
       identification: `${commandCandle.operationModelLabel} · ${commandCandle.metrics.strengthLabel} (${commandCandle.metrics.bodyPercent}%)`,
       confirmation: commandCandle.presentConfirmations.join(' · ') || 'Sem confirmações suficientes',
-      entryCriteria: `Entrada em ${durationMinutes}m com corpo dominante e pavio contrário controlado.`,
-      invalidationCriteria: commandCandle.missingConfirmations[0] || 'Contradição estrutural ou exaustão anómala.',
+      entryCriteria: `Entrada fixa em ${durationMinutes}m com corpo dominante e pavio contrário controlado.`,
+      invalidationCriteria: !expOk
+        ? `Vela de Comando ignorada para expiração fixa de ${durationMinutes}m.`
+        : commandCandle.missingConfirmations[0] || 'Contradição estrutural ou exaustão anómala.',
       riskNote: commandCandle.timeframeAssessment,
-      reason: valid ? commandCandle.explanation : (commandCandle.missingConfirmations[0] || commandCandle.explanation),
+      reason: !expOk
+        ? `Vela de Comando incompatível com expiração fixa de ${durationMinutes}m neste timeframe.`
+        : valid
+          ? commandCandle.explanation
+          : (commandCandle.missingConfirmations[0] || commandCandle.explanation),
       confirmCount: commandCandle.presentConfirmations.length,
     });
   }
 
-  // 5. SMC_ESTRUTURA_LIQUIDEZ
+  // 5. SMC_ESTRUTURA_LIQUIDEZ (inclui módulo avançado de Price Action)
   {
+    const smcExpOk = longHorizonModuleCompatible && (paReport ? paReport.expirationCompatible : true);
     const smcValid =
       dataFresh &&
       volOk &&
+      !marketHazardBlocked &&
+      smcExpOk &&
       (priceActionDirection === 'CALL' || priceActionDirection === 'PUT') &&
-      priceActionScore >= minConfidence;
+      (paReport ? paReport.approved : priceActionScore >= minConfidence);
     const bullSignals =
       (priceAction.bosDirection === 'ALTA' || priceAction.chochDirection === 'ALTA') &&
       priceAction.candleReading.bias === 'ALTA';
@@ -354,52 +404,74 @@ export function evaluateAllStrategies(params: {
           : 'AGUARDAR';
     candidates.push({
       strategyId: 'SMC_ESTRUTURA_LIQUIDEZ',
-      strategyName: 'Estrutura & Liquidez SMC',
+      strategyName: 'Price Action & Estrutura SMC',
       direction: smcValid ? dir : 'AGUARDAR',
       confidenceScore: priceActionScore,
       valid: smcValid,
-      identification: `${priceAction.marketState} (${priceAction.structureTag}) · Sweep: ${priceAction.liquiditySweepDetected}`,
-      confirmation: priceAction.explanation.testedZone,
-      entryCriteria: 'BOS/CHoCH + zona OB/FVG/POI ou sweep de liquidez com confirmação de vela.',
-      invalidationCriteria: 'Liquidez contrária imediata sem espaço livre (R:R desfavorável).',
+      expirationCompatible: smcExpOk,
+      suggestedDurationMinutes: durationMinutes,
+      identification: paReport
+        ? `${paReport.triggerGroup} · ${paReport.patternIdentified}`
+        : `${priceAction.marketState} (${priceAction.structureTag}) · Sweep: ${priceAction.liquiditySweepDetected}`,
+      confirmation: paReport ? paReport.zoneAnalyzed : priceAction.explanation.testedZone,
+      entryCriteria: 'Filtros de mercado limpos + zona S&R/POI + gatilho fechado (Rejeição, Comando ou Rompimento).',
+      invalidationCriteria: paReport?.holdReason || 'Liquidez contrária imediata ou falso rompimento.',
       riskNote: `Zona ${priceAction.premiumDiscountZone} (${priceAction.rangePositionPercent}%)`,
-      reason: smcValid
-        ? priceAction.explanation.decisionSummary
-        : priceAction.explanation.decisionSummary,
+      reason: paReport ? paReport.technicalReason : priceAction.explanation.decisionSummary,
       confirmCount: priceAction.decisionChecks.filter((c) => c.passed).length,
     });
   }
 
   // 6. ROMPIMENTO_RETESTE
   {
-    const hasBreakoutRetest =
-      priceAction.retestDetected &&
-      (priceAction.bosDirection !== 'NENHUM' || priceAction.trendlineState !== 'SEM LINHA CLARA') &&
-      priceAction.candleReading.bias !== 'NEUTRO';
-    const brDir: TradeDirection | 'AGUARDAR' = hasBreakoutRetest
+    const breakoutTriggerConfirmed =
+      paReport?.triggerGroup === 'ROMPIMENTO_CONTINUIDADE' ||
+      (priceAction.retestDetected &&
+        !priceAction.fakeoutDetected &&
+        (priceAction.bosDirection !== 'NENHUM' || priceAction.trendlineState !== 'SEM LINHA CLARA') &&
+        priceAction.candleReading.bias !== 'NEUTRO');
+    const brDir: TradeDirection | 'AGUARDAR' = breakoutTriggerConfirmed
       ? priceAction.candleReading.bias === 'ALTA'
         ? 'CALL'
-        : 'PUT'
+        : priceAction.candleReading.bias === 'BAIXA'
+          ? 'PUT'
+          : 'AGUARDAR'
       : 'AGUARDAR';
     const alignedWithStruct =
       (brDir === 'CALL' && priceAction.marketState !== 'TENDÊNCIA DE BAIXA') ||
       (brDir === 'PUT' && priceAction.marketState !== 'TENDÊNCIA DE ALTA');
-    const score = hasBreakoutRetest && alignedWithStruct ? Math.min(92, Math.max(72, priceActionScore + 4)) : 40;
-    const valid = dataFresh && volOk && hasBreakoutRetest && alignedWithStruct && score >= minConfidence;
+    const score =
+      breakoutTriggerConfirmed && alignedWithStruct && !priceAction.fakeoutDetected
+        ? Math.min(94, Math.max(72, priceActionScore))
+        : 40;
+    const valid =
+      dataFresh &&
+      volOk &&
+      !marketHazardBlocked &&
+      !priceAction.fakeoutDetected &&
+      longHorizonModuleCompatible &&
+      breakoutTriggerConfirmed &&
+      brDir !== 'AGUARDAR' &&
+      alignedWithStruct &&
+      score >= Math.min(minConfidence, 72);
     candidates.push({
       strategyId: 'ROMPIMENTO_RETESTE',
       strategyName: 'Rompimento & Reteste',
       direction: valid ? brDir : 'AGUARDAR',
       confidenceScore: score,
       valid,
+      expirationCompatible: longHorizonModuleCompatible,
+      suggestedDurationMinutes: durationMinutes,
       identification: `Reteste: ${priceAction.retestDetected ? 'Sim' : 'Não'} · BOS: ${priceAction.bosDirection}`,
-      confirmation: `${priceAction.candleReading.name} após reteste em zona rompida`,
-      entryCriteria: 'Rompimento prévio seguido de reteste limpo e vela de rejeição na direção rompida.',
+      confirmation: `${priceAction.candleReading.name} após rompimento confirmado`,
+      entryCriteria: 'Fechamento confirmado fora da zona S&R ou reteste limpo com continuidade.',
       invalidationCriteria: 'Falso rompimento com retorno fechado para dentro da zona anterior.',
       riskNote: `Espaço livre e volatilidade ${indicators.volatilityState}`,
-      reason: valid
-        ? `Rompimento e reteste validado em ${brDir} (${priceAction.candleReading.name}).`
-        : 'Sem sequência completa de rompimento + reteste + rejeição confirmada.',
+      reason: priceAction.fakeoutDetected
+        ? 'Falso rompimento detetado — entrada em rompimento bloqueada por segurança.'
+        : valid
+          ? `Rompimento e continuidade validado em ${brDir} (${priceAction.candleReading.name}).`
+          : 'Sem sequência completa de rompimento fechado + reteste/continuidade.',
       confirmCount: valid ? 4 : 1,
     });
   }
@@ -442,13 +514,21 @@ export function evaluateAllStrategies(params: {
       }
       tScore = Math.min(95, tScore);
     }
-    const valid = dataFresh && volOk && !finalRateBlocking && tDir !== 'AGUARDAR' && tScore >= minConfidence;
+    const valid =
+      dataFresh &&
+      volOk &&
+      longHorizonModuleCompatible &&
+      !finalRateBlocking &&
+      tDir !== 'AGUARDAR' &&
+      tScore >= minConfidence;
     candidates.push({
       strategyId: 'TENDENCIA_CONFIRMACAO',
       strategyName: 'Tendência & Confirmação',
       direction: valid ? tDir : 'AGUARDAR',
       confidenceScore: tScore,
       valid,
+      expirationCompatible: longHorizonModuleCompatible,
+      suggestedDurationMinutes: durationMinutes,
       identification: `${priceAction.marketState} (${priceAction.structureTag}) · EMA9/21 + MACD + RSI(${indicators.rsi14.toFixed(1)})`,
       confirmation: `${priceAction.candleReading.name} (${priceAction.candleReading.bodyPercent}% corpo)`,
       entryCriteria: 'Tendência estrutural alinhada a EMA9>EMA21 (ou <), MACD favorável e vela impulsiva sem exaustão.',
@@ -474,13 +554,20 @@ export function evaluateAllStrategies(params: {
     if (wAligned && (wyckoff.event === 'SPRING' || wyckoff.event === 'UPTHRUST')) wScore += 10;
     if (wAligned && wyckoff.volumeConfirmed) wScore += 8;
     wScore = Math.min(96, wScore);
-    const valid = dataFresh && volOk && wAligned && wScore >= minConfidence;
+    const valid =
+      dataFresh &&
+      volOk &&
+      longHorizonModuleCompatible &&
+      wAligned &&
+      wScore >= minConfidence;
     candidates.push({
       strategyId: 'WYCKOFF',
       strategyName: 'Leitura Wyckoff',
       direction: valid ? wBiasDir : 'AGUARDAR',
       confidenceScore: wScore,
       valid,
+      expirationCompatible: longHorizonModuleCompatible,
+      suggestedDurationMinutes: durationMinutes,
       identification: wyckoff.summary,
       confirmation: `${wyckoff.eventLabel} + ${priceAction.candleReading.name}`,
       entryCriteria: 'Spring/Test em Acumulação (CALL) ou Upthrust/Test em Distribuição (PUT) ou SOS/SOW com força.',
@@ -491,22 +578,58 @@ export function evaluateAllStrategies(params: {
     });
   }
 
-  // Rank candidates considering historical memory bonus (bounded +-6 pts) without lowering risk safety
+  // 9. MHI — Método da Hora de Início (integrado dentro de A Lógica do Preço e validado contra a expiração fixa)
+  {
+    const mhiExpOk = shortTermModuleCompatible;
+    const mhiValid =
+      dataFresh &&
+      volOk &&
+      mhiExpOk &&
+      mhi.valid &&
+      mhi.entryWindowOpen &&
+      (mhi.direction === 'CALL' || mhi.direction === 'PUT') &&
+      mhi.confidenceScore >= minConfidence;
+    const mhiConfirmCount = mhiValid
+      ? (mhi.alternationType === 'ALTERNANCIA' ? 4 : 3) + (mhi.entryWindowOpen ? 1 : 0)
+      : 0;
+    candidates.push({
+      strategyId: 'MHI',
+      strategyName: 'MHI — Método da Hora de Início',
+      direction: mhiValid ? mhi.direction : 'AGUARDAR',
+      confidenceScore: mhi.confidenceScore,
+      valid: mhiValid,
+      expirationCompatible: mhiExpOk,
+      suggestedDurationMinutes: durationMinutes,
+      identification: `Ciclo ${mhi.cycleLabel} · Sequência ${mhi.sequenceLabel}${mhi.sequenceTag ? ` (${mhi.sequenceTag})` : ''}`,
+      confirmation: `${mhi.alternationLabel} · ${mhi.validationResult}`,
+      entryCriteria: `Leitura das 3 primeiras velas fechadas em ${mhi.timeframeLabel} com janela de entrada ativa (${mhi.entryWindowRemainingSec}s restantes).`,
+      invalidationCriteria: !mhiExpOk
+        ? `MHI ignorado para expiração fixa de ${durationMinutes}m neste timeframe.`
+        : 'Velas de indecisão incompatíveis, ausência de padrão 2x1, lateralização sem confirmação ou janela expirada.',
+      riskNote: `Timeframe ${mhi.timeframeLabel} · Expiração fixa ${durationMinutes}m · Volatilidade ${indicators.volatilityState}`,
+      reason: mhi.reason,
+      confirmCount: mhiConfirmCount,
+    });
+  }
+
+  // Motor central único: A Lógica do Preço combina e seleciona automaticamente apenas módulos compatíveis com a expiração fixa.
   const rankedCandidates = [...candidates].sort((a, b) => {
-    const scoreA = (a.valid ? 1000 : 0) + a.confidenceScore + Math.max(-6, Math.min(6, strategyMemoryBonus[a.strategyId] ?? 0));
-    const scoreB = (b.valid ? 1000 : 0) + b.confidenceScore + Math.max(-6, Math.min(6, strategyMemoryBonus[b.strategyId] ?? 0));
+    const scoreA =
+      (a.valid ? 1000 : 0) +
+      (a.expirationCompatible !== false ? 50 : 0) +
+      a.confidenceScore +
+      Math.max(-6, Math.min(6, strategyMemoryBonus[a.strategyId] ?? 0));
+    const scoreB =
+      (b.valid ? 1000 : 0) +
+      (b.expirationCompatible !== false ? 50 : 0) +
+      b.confidenceScore +
+      Math.max(-6, Math.min(6, strategyMemoryBonus[b.strategyId] ?? 0));
     return scoreB - scoreA;
   });
 
-  // Respect explicit preferredStrategy if chosen; otherwise pick top valid strategy (or top candidate for diagnostics)
-  let selected: StrategyCandidateResult;
-  if (preferredStrategy !== 'AUTO') {
-    selected = candidates.find((c) => c.strategyId === preferredStrategy) ?? rankedCandidates[0];
-  } else {
-    selected = rankedCandidates[0];
-  }
+  const selected = rankedCandidates[0];
 
-  // Direct contradiction protection: check if valid CALL and valid PUT strategies exist simultaneously with narrow score diff
+  // Direct contradiction protection: check if valid CALL and valid PUT modules exist simultaneously with narrow score diff
   const validCalls = candidates.filter((c) => c.valid && c.direction === 'CALL');
   const validPuts = candidates.filter((c) => c.valid && c.direction === 'PUT');
   const bestCallScore = validCalls.reduce((m, c) => Math.max(m, c.confidenceScore), 0);
@@ -515,10 +638,96 @@ export function evaluateAllStrategies(params: {
     validCalls.length > 0 && validPuts.length > 0 && Math.abs(bestCallScore - bestPutScore) < 8;
 
   const finalDirection: TradeDirection | 'AGUARDAR' =
-    selected.valid && !crossStrategyTieConflict ? selected.direction : 'AGUARDAR';
-  const finalConfidence = crossStrategyTieConflict
-    ? Math.min(selected.confidenceScore, 55)
-    : selected.confidenceScore;
+    selected.valid && !crossStrategyTieConflict && !marketHazardBlocked ? selected.direction : 'AGUARDAR';
+
+  const alignedModules =
+    finalDirection !== 'AGUARDAR'
+      ? rankedCandidates.filter((c) => c.valid && c.direction === finalDirection)
+      : rankedCandidates.filter((c) => c.expirationCompatible !== false);
+
+  const synergyBonus =
+    finalDirection !== 'AGUARDAR' && alignedModules.length > 1
+      ? Math.min(8, (alignedModules.length - 1) * 3)
+      : 0;
+
+  const finalConfidence =
+    marketHazardBlocked || crossStrategyTieConflict
+      ? Math.min(selected.confidenceScore, 55)
+      : Math.min(98, selected.confidenceScore + synergyBonus);
+
+  // Sync Price Action moduleReport internal modules confluence (0..10) & confirmations
+  if (paReport) {
+    const refDir: TradeDirection | null =
+      finalDirection !== 'AGUARDAR'
+        ? finalDirection
+        : paReport.proposedDirection === 'CALL' || paReport.proposedDirection === 'PUT'
+          ? paReport.proposedDirection
+          : null;
+
+    const moduleConfirmations: string[] = [];
+    for (const mod of candidates) {
+      if (mod.strategyId === 'SMC_ESTRUTURA_LIQUIDEZ') continue;
+      if (mod.valid && (!refDir || mod.direction === refDir)) {
+        moduleConfirmations.push(`${mod.strategyName} (${mod.direction} · ${mod.confidenceScore}/100)`);
+      }
+    }
+    if (logicaDoPreco.finalRateCandle.detected && !finalRateBlocking) {
+      moduleConfirmations.push('Final de Taxa (sem bloqueio)');
+    }
+    if (logicaDoPreco.activeLots.length > 0 && logicaDoPreco.decision !== 'AGUARDAR') {
+      moduleConfirmations.push(`Lotes & Defesas (${logicaDoPreco.decision})`);
+    }
+
+    const confluencePoints =
+      moduleConfirmations.length >= 3
+        ? 10
+        : moduleConfirmations.length === 2
+          ? 8
+          : moduleConfirmations.length === 1
+            ? 5
+            : paReport.triggerGroup !== 'NENHUM'
+              ? 3
+              : 0;
+
+    paReport.otherModulesConfirmations = moduleConfirmations;
+    paReport.scoreBreakdown.internalModulesConfluence = confluencePoints;
+    const sb = paReport.scoreBreakdown;
+    const recomputedTotal = Math.max(
+      0,
+      Math.min(
+        100,
+        sb.zoneQuality +
+          sb.candleConfirmation +
+          sb.marketStructure +
+          sb.trendContext +
+          sb.riskAndRoom +
+          sb.internalModulesConfluence,
+      ),
+    );
+    sb.totalTechnicalQuality = recomputedTotal;
+    paReport.technicalQualityScore = recomputedTotal;
+  }
+
+  const internalModulesUsedSet = new Set<string>();
+  if (finalDirection !== 'AGUARDAR') {
+    for (const mod of alignedModules) {
+      internalModulesUsedSet.add(mod.strategyName);
+    }
+    if (logicaDoPreco.finalRateCandle.detected) {
+      internalModulesUsedSet.add('Final de Taxa (filtro validado)');
+    }
+    if (logicaDoPreco.activeLots.length > 0) {
+      internalModulesUsedSet.add('Lotes & Defesas');
+    }
+  } else {
+    for (const mod of rankedCandidates.filter((c) => c.expirationCompatible !== false).slice(0, 5)) {
+      internalModulesUsedSet.add(mod.strategyName);
+    }
+    if (finalRateBlocking) {
+      internalModulesUsedSet.add('Final de Taxa (proteção ativa)');
+    }
+  }
+  const internalModulesUsed = Array.from(internalModulesUsedSet);
 
   // Build 11-Question Decision Check
   const decisionChecks11: DecisionCheckItem[] = [
@@ -600,21 +809,21 @@ export function evaluateAllStrategies(params: {
     },
     {
       step: 10,
-      question: '10. Timeframe e expiração estão compatíveis?',
-      answer: `Velas ${timeframeSeconds / 60}m vs Expiração ${durationMinutes}m`,
-      passed:
-        durationMinutes * 60 >= timeframeSeconds &&
-        durationMinutes * 60 <= timeframeSeconds * 5,
+      question: '10. Timeframe de análise e expiração da corretora estão válidos?',
+      answer: `Análise ${formatTimeframeLabel(timeframeSeconds)} · Expiração ${durationMinutes}m`,
+      passed: durationMinutes >= 1 && durationMinutes <= 60 && volOk,
     },
     {
       step: 11,
       question: '11. Não há conflito direto entre estratégias ou Final de Taxa?',
       answer: crossStrategyTieConflict
         ? 'Empate conflituoso entre estratégias CALL e PUT'
-        : finalRateBlocking
+        : finalRateBlocking && selected.strategyId !== 'LOGICA_DO_PRECO' && selected.strategyId !== 'MHI'
           ? 'Vela Final de Taxa ativa no último candle fechado'
           : `Sem conflito bloqueante (${price.toFixed(5)})`,
-      passed: !crossStrategyTieConflict && !(finalRateBlocking && selected.strategyId !== 'LOGICA_DO_PRECO'),
+      passed:
+        !crossStrategyTieConflict &&
+        !(finalRateBlocking && selected.strategyId !== 'LOGICA_DO_PRECO' && selected.strategyId !== 'MHI'),
     },
   ];
 
@@ -630,7 +839,9 @@ export function evaluateAllStrategies(params: {
       if (c.passed) confirmedIndicators.push(`${c.question} -> ${c.answer}`);
     }
   } else {
-    if (crossStrategyTieConflict) {
+    if (marketHazardBlocked && paReport?.holdReason) {
+      rejectionReasons.push(paReport.holdReason);
+    } else if (crossStrategyTieConflict) {
       rejectionReasons.push(
         `Conflito equilibrado entre estratégias compradoras (${bestCallScore}/100) e vendedoras (${bestPutScore}/100) — NÃO ENTRAR.`,
       );
@@ -652,6 +863,7 @@ export function evaluateAllStrategies(params: {
     selected,
     candidates: rankedCandidates,
     decisionChecks11,
+    internalModulesUsed,
     finalDirection,
     finalConfidence,
     confirmedIndicators: confirmedIndicators.slice(0, 8),

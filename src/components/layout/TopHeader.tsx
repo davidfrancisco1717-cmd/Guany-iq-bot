@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bell, Menu, Settings, X } from 'lucide-react';
+import { Bell, LogOut, Settings, X } from 'lucide-react';
 import type {
   AccountMode,
   BotStatus,
@@ -8,35 +8,39 @@ import type {
   ConnectionStatus,
   EventLogItem,
 } from '../../../shared/types.ts';
-import type { TerminalSectionId } from '../../types/navigation.ts';
+import { GuanyBrandLogo } from '../DigitalBullVisual.tsx';
 import { StatusIndicator } from '../ui/TerminalPrimitives.tsx';
 
 interface TopHeaderProps {
-  sectionTitle: string;
   broker: BrokerId;
+  userEmail: string;
+  appVersion?: string;
   connectionStatus: ConnectionStatus;
+  wsDisconnected?: boolean;
   botStatus: BotStatus;
   accountMode: AccountMode;
   activeBalance: BrokerBalance | null;
   events: EventLogItem[];
-  onOpenMobileMenu: () => void;
   onOpenSettings: () => void;
   onOpenAccountSwitch: () => void;
-  onOpenAllEvents: () => void;
+  onOpenHistory: () => void;
+  onLogout: () => void;
 }
 
 export function TopHeader({
-  sectionTitle,
   broker,
+  userEmail,
+  appVersion = '2.0.0',
   connectionStatus,
+  wsDisconnected = false,
   botStatus,
   accountMode,
   activeBalance,
   events,
-  onOpenMobileMenu,
   onOpenSettings,
   onOpenAccountSwitch,
-  onOpenAllEvents,
+  onOpenHistory,
+  onLogout,
 }: TopHeaderProps) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [lastSeenAt, setLastSeenAt] = useState<number>(() => Date.now());
@@ -44,24 +48,24 @@ export function TopHeader({
   const brokerLabel = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
 
   const connTone =
-    connectionStatus === 'CONNECTED'
-      ? 'green'
-      : connectionStatus === 'ERROR'
+    wsDisconnected || connectionStatus === 'ERROR' || connectionStatus === 'DISCONNECTED'
       ? 'red'
+      : connectionStatus === 'CONNECTED'
+      ? 'green'
       : connectionStatus === 'RECONNECTING' || connectionStatus === 'CONNECTING'
       ? 'yellow'
       : 'muted';
 
   const connText =
-    connectionStatus === 'CONNECTED'
+    wsDisconnected
+      ? 'CONEXÃO INTERROMPIDA'
+      : connectionStatus === 'CONNECTED'
       ? `Ligado à ${brokerLabel}`
       : connectionStatus === 'CONNECTING'
       ? 'A ligar...'
       : connectionStatus === 'RECONNECTING'
-      ? 'A reconectar...'
-      : connectionStatus === 'ERROR'
-      ? 'Erro de ligação'
-      : 'Desligado';
+      ? 'CONEXÃO INTERROMPIDA (A reconectar...)'
+      : 'CONEXÃO INTERROMPIDA';
 
   const botTone =
     botStatus === 'RUNNING'
@@ -85,25 +89,25 @@ export function TopHeader({
 
   return (
     <header className="sticky top-0 z-30 h-14 lg:h-16 bg-[#0a100e]/92 backdrop-blur-md border-b border-[rgba(85,125,105,0.22)] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
-      {/* Left: Mobile Drawer Button + Title */}
-      <div className="flex items-center gap-2 min-w-0">
-        <button
-          type="button"
-          onClick={onOpenMobileMenu}
-          aria-label="Abrir menu de navegação"
-          className="lg:hidden min-w-[40px] min-h-[40px] -ml-1 flex items-center justify-center rounded-lg text-[#EAF7F0] hover:bg-[#101a16] transition-colors"
-        >
-          <Menu className="w-5 h-5" />
-        </button>
-
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="lg:hidden font-display text-sm font-bold tracking-tight text-[#EAF7F0] whitespace-nowrap">
+      {/* Left: Brand Logo & Version */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <GuanyBrandLogo className="w-7 h-7 shrink-0" />
+        <div className="min-w-0 flex items-baseline gap-2">
+          <span className="font-display text-sm sm:text-base font-extrabold italic tracking-wide text-[#EAF7F0] whitespace-nowrap truncate">
             GUANY IQ BOT
           </span>
-          <span className="hidden lg:inline font-display text-sm font-semibold text-[#EAF7F0] truncate">
-            {sectionTitle}
+          <span className="hidden sm:inline font-mono text-[11px] text-[#7B9487]">
+            v{appVersion}
           </span>
         </div>
+        {userEmail && (
+          <span
+            className="hidden xl:inline text-[11px] font-mono text-[#82958B] truncate max-w-[180px] pl-2 border-l border-[rgba(85,125,105,0.25)]"
+            title={userEmail}
+          >
+            {userEmail}
+          </span>
+        )}
       </div>
 
       {/* Center: Connection & Bot State (desktop & tablet) */}
@@ -123,7 +127,7 @@ export function TopHeader({
         />
       </div>
 
-      {/* Right: Single Balance Display, DEMO/REAL, Notifications, Settings */}
+      {/* Right: Balance Display, DEMO/REAL, Notifications, Settings, Logout */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative">
         <div
           className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16]/90 flex items-center gap-2 font-mono text-xs tabular-nums"
@@ -180,9 +184,20 @@ export function TopHeader({
           type="button"
           onClick={onOpenSettings}
           aria-label="Configurações"
+          title="Configurações"
           className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-[#EAF7F0] hover:border-[#00f5a0]/50 transition-colors"
         >
           <Settings className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onLogout}
+          aria-label="Terminar Sessão"
+          title="Terminar Sessão"
+          className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-[#82958B] hover:text-[#FF4655] hover:border-[#FF4655]/50 transition-colors"
+        >
+          <LogOut className="w-4 h-4" />
         </button>
 
         {notifOpen && (
@@ -236,7 +251,7 @@ export function TopHeader({
                 type="button"
                 onClick={() => {
                   setNotifOpen(false);
-                  onOpenAllEvents();
+                  onOpenHistory();
                 }}
                 className="text-xs font-medium text-[#00FF88] hover:underline"
               >
@@ -249,5 +264,3 @@ export function TopHeader({
     </header>
   );
 }
-
-export type { TerminalSectionId };

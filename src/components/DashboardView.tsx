@@ -1,116 +1,23 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, X } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { AlertTriangle, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react';
 import type {
   AccountMode,
-  BacktestReport,
   BotConfig,
-  CommandCandleThresholds,
-  ForexCfdConfig,
-  KnowledgeConceptEntry,
   SessionSnapshot,
-  StrategyId,
   TradingEngineMode,
 } from '../../shared/types.ts';
 import { apiClient } from '../api/client.ts';
-import {
-  loadVisualPrefs,
-  saveVisualPrefs,
-  TERMINAL_NAV_ITEMS,
-  type TerminalSectionId,
-  type TerminalVisualPrefs,
-} from '../types/navigation.ts';
-import { MobileBottomNav } from './layout/MobileBottomNav.tsx';
-import { SidebarNav } from './layout/SidebarNav.tsx';
+import { formatExpirationLabel } from '../utils/timeframeLabels.ts';
+import { EntryConfirmationModal } from './EntryConfirmationModal.tsx';
+import { HistoryModal } from './HistoryModal.tsx';
 import { TopHeader } from './layout/TopHeader.tsx';
 import { RealAccountModal } from './RealAccountModal.tsx';
-import { DiagnosticsSection } from './views/DiagnosticsSection.tsx';
-import { HistoryStatsSection } from './views/HistoryStatsSection.tsx';
-import { IntelligentAnalysisSection } from './views/IntelligentAnalysisSection.tsx';
-import { KnowledgeLearningSection } from './views/KnowledgeLearningSection.tsx';
-import { LogicPatternsSection } from './views/LogicPatternsSection.tsx';
+import { SettingsModal } from './SettingsModal.tsx';
 import { MainDashboardSection } from './views/MainDashboardSection.tsx';
-import { MarketSection } from './views/MarketSection.tsx';
-import { OperationsSection } from './views/OperationsSection.tsx';
-import { RiskManagementSection } from './views/RiskManagementSection.tsx';
-import { SettingsSection } from './views/SettingsSection.tsx';
-import { SignalsSection } from './views/SignalsSection.tsx';
-
-const DEFAULT_THRESHOLDS: CommandCandleThresholds = {
-  lookbackCandles: 15,
-  minBodyPercentCommand: 70,
-  maxOpposingWickPercent: 18,
-  minClosePositionCallPercent: 80,
-  maxClosePositionPutPercent: 20,
-  minBodyExpansionMultiplier: 1.35,
-  maxAnomalyMultiplier: 3.2,
-};
-
-const DEFAULT_FOREX_CONFIG_UI: ForexCfdConfig = {
-  activeForexAsset: 'EURUSD',
-  selectedForexAssets: ['EURUSD', 'GBPUSD', 'USDJPY'],
-  timeframeSeconds: 300,
-  volumeMode: 'AUTO',
-  fixedVolumeAmount: 10,
-  riskPercentPerTrade: 1.5,
-  leverage: 50,
-  stopLossAtrMultiplier: 1.8,
-  takeProfitRiskReward: 2.0,
-  maxConcurrentPositions: 2,
-  dailyLossLimit: 50,
-  dailyProfitTarget: 100,
-  maxDailyTrades: 15,
-  minConfidence: 70,
-  cooldownSeconds: 120,
-};
-
-const DEFAULT_BOT_CONFIG_UI: BotConfig = {
-  tradingMode: 'BINARY',
-  activeChartAsset: 'EURUSD',
-  selectedAssets: ['EURUSD'],
-  assetSelectionMode: 'MANUAL',
-  preferredStrategy: 'AUTO',
-  timeframeSeconds: 60,
-  durationMinutes: 1,
-  stakeAmount: 2,
-  minConfidence: 75,
-  minPayoutPercent: 75,
-  allowDigitalFallback: true,
-  dailyLossLimit: 50,
-  dailyProfitTarget: 100,
-  maxConsecutiveLosses: 3,
-  maxDailyTrades: 20,
-  maxConcurrentTrades: 2,
-  cooldownSeconds: 60,
-  maxExposureAmount: 10,
-  commandCandleThresholds: DEFAULT_THRESHOLDS,
-  forexConfig: DEFAULT_FOREX_CONFIG_UI,
-};
-
-function buildSafeConfig(cfg?: Partial<BotConfig> | null): BotConfig {
-  return {
-    ...DEFAULT_BOT_CONFIG_UI,
-    ...(cfg ?? {}),
-    tradingMode: cfg?.tradingMode ?? 'BINARY',
-    assetSelectionMode: cfg?.assetSelectionMode ?? 'MANUAL',
-    preferredStrategy: cfg?.preferredStrategy ?? 'AUTO',
-    minPayoutPercent: cfg?.minPayoutPercent ?? 75,
-    allowDigitalFallback: cfg?.allowDigitalFallback ?? true,
-    maxConcurrentTrades: cfg?.maxConcurrentTrades ?? 2,
-    cooldownSeconds: cfg?.cooldownSeconds ?? 60,
-    maxExposureAmount: cfg?.maxExposureAmount ?? 10,
-    commandCandleThresholds: {
-      ...DEFAULT_THRESHOLDS,
-      ...(cfg?.commandCandleThresholds ?? {}),
-    },
-    forexConfig: {
-      ...DEFAULT_FOREX_CONFIG_UI,
-      ...(cfg?.forexConfig ?? {}),
-    },
-  };
-}
 
 interface DashboardViewProps {
   snapshot: SessionSnapshot;
+  wsDisconnected?: boolean;
   onSnapshotChange: (next: SessionSnapshot) => void;
   onLoggedOut: () => void;
 }
@@ -122,45 +29,51 @@ type ConfirmActionState =
       message: string;
       confirmLabel: string;
       tone: 'danger' | 'warning';
+      balanceId?: number;
+    }
+  | {
+      type: 'change_expiration';
+      durationMinutes: number;
+      title: string;
+      message: string;
+      confirmLabel: string;
+      tone: 'warning';
     }
   | null;
 
-export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: DashboardViewProps) {
-  const [activeSection, setActiveSection] = useState<TerminalSectionId>('painel');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+export function DashboardView({
+  snapshot,
+  wsDisconnected = false,
+  onSnapshotChange,
+  onLoggedOut,
+}: DashboardViewProps) {
   const [actionBusy, setActionBusy] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const controlLockRef = useRef(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [realModalOpen, setRealModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
-  const [knowledgeBase, setKnowledgeBase] = useState<KnowledgeConceptEntry[]>([]);
-  const [visualPrefs, setVisualPrefs] = useState<TerminalVisualPrefs>(() => loadVisualPrefs());
 
-  useEffect(() => {
-    let active = true;
-    apiClient
-      .getKnowledgeBase()
-      .then((concepts) => {
-        if (active) setKnowledgeBase(concepts);
-      })
-      .catch(() => {
-        // Non-fatal if knowledge base fails to preload
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const isBotStopped =
+    snapshot.botStatus === 'STOPPED' || snapshot.botStatus === 'EMERGENCY_STOP';
 
-  const safeConfig = buildSafeConfig(snapshot?.config);
-  const [draftConfig, setDraftConfig] = useState<BotConfig>(() => buildSafeConfig(snapshot?.config));
+  const realBalance = snapshot.balances.find((b) => b.mode === 'REAL');
+  const currency = snapshot.activeBalance?.currency || 'USD';
 
-  useEffect(() => {
-    setDraftConfig(buildSafeConfig(snapshot?.config));
-  }, [snapshot?.config]);
-
-  const activeNavMeta =
-    TERMINAL_NAV_ITEMS.find((item) => item.id === activeSection) || TERMINAL_NAV_ITEMS[0];
-  const realBalance = (snapshot?.balances ?? []).find((b) => b.mode === 'REAL');
+  const historyModalTrades = useMemo(
+    () =>
+      (snapshot.trades ?? []).filter(
+        (t) =>
+          t.accountMode === snapshot.accountMode &&
+          (t.status === 'WIN' ||
+            t.status === 'LOSS' ||
+            t.status === 'EQUAL' ||
+            t.status === 'REJECTED'),
+      ),
+    [snapshot.trades, snapshot.accountMode],
+  );
 
   const notifyError = (err: unknown) => {
     setFeedback({
@@ -178,13 +91,12 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     setFeedback(null);
     setActionBusy(true);
     try {
-      const targetEngine = engine ?? safeConfig.tradingMode ?? 'BINARY';
-      const next = await apiClient.controlBot(action, targetEngine);
+      const next = await apiClient.controlBot(action, engine ?? 'BINARY');
       onSnapshotChange(next);
       if (action === 'emergency_stop') {
         setFeedback({
           type: 'error',
-          text: 'Paragem de emergência ativada. Execução automática bloqueada.',
+          text: 'Paragem de emergência ativada. Execução bloqueada até reativação manual.',
         });
       }
     } catch (err) {
@@ -195,7 +107,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     }
   };
 
-  const handleControl = (
+  const handleBotControl = (
     action: 'start' | 'pause' | 'stop' | 'emergency_stop',
     engine?: TradingEngineMode,
   ) => {
@@ -204,7 +116,7 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         type: 'emergency_stop',
         title: 'Confirmar Paragem de Emergência',
         message:
-          'Esta ação interrompe imediatamente os motores automáticos (Binárias e Forex CFD) e bloqueia qualquer nova ordem até reativação manual.',
+          'Esta ação interrompe imediatamente o motor selecionado e impede novas ordens até reativação manual. Confirma?',
         confirmLabel: 'Ativar Paragem de Emergência',
         tone: 'danger',
       });
@@ -213,8 +125,82 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     void executeBotControl(action, engine);
   };
 
-  const executeSwitchMode = async (mode: AccountMode, balanceId?: number) => {
+  const handleStartAutonomous = async ({
+    stakeAmount,
+    dailyProfitTarget,
+  }: {
+    stakeAmount: number;
+    dailyProfitTarget: number;
+  }) => {
+    if (controlLockRef.current) return;
+    controlLockRef.current = true;
     setFeedback(null);
+    setActionBusy(true);
+    try {
+      if (
+        isBotStopped &&
+        (Math.abs(stakeAmount - snapshot.config.stakeAmount) > 0.0001 ||
+          Math.abs(dailyProfitTarget - snapshot.config.dailyProfitTarget) > 0.0001 ||
+          snapshot.config.tradingMode !== 'BINARY' ||
+          snapshot.config.assetSelectionMode !== 'AUTO' ||
+          snapshot.config.preferredStrategy !== 'AUTO')
+      ) {
+        const updated = await apiClient.updateConfig({
+          tradingMode: 'BINARY',
+          assetSelectionMode: 'AUTO',
+          preferredStrategy: 'AUTO',
+          stakeAmount,
+          dailyProfitTarget,
+          maxExposureAmount: Math.max(
+            snapshot.config.maxExposureAmount ?? 10,
+            stakeAmount * (snapshot.config.maxConcurrentTrades || 2),
+          ),
+        });
+        onSnapshotChange(updated);
+      }
+      const next = await apiClient.controlBot('start', 'BINARY');
+      onSnapshotChange(next);
+      setFeedback({
+        type: 'success',
+        text: `Robô autónomo iniciado · Entrada ${stakeAmount.toFixed(2)} ${currency} · Meta ${dailyProfitTarget.toFixed(2)} ${currency}.`,
+      });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      controlLockRef.current = false;
+      setActionBusy(false);
+    }
+  };
+
+  const handleSwitchMode = async (mode: AccountMode, balanceId?: number) => {
+    setFeedback(null);
+    if (!isBotStopped) {
+      setFeedback({
+        type: 'error',
+        text: 'Pare o robô antes de alternar o tipo de conta.',
+      });
+      return;
+    }
+    if (mode === 'REAL' && (!snapshot.realAccountConfirmed || !snapshot.demoValidated)) {
+      setRealModalOpen(true);
+      return;
+    }
+    if (mode === 'REAL' && snapshot.accountMode !== 'REAL') {
+      setConfirmAction({
+        type: 'switch_real',
+        title: 'Alternar para Conta REAL',
+        message:
+          'A conta REAL executa operações com dinheiro verdadeiro na corretora. Confirma a mudança para Conta REAL?',
+        confirmLabel: 'Mudar para Conta REAL',
+        tone: 'warning',
+        balanceId,
+      });
+      return;
+    }
+    await executeSwitchMode(mode, balanceId);
+  };
+
+  const executeSwitchMode = async (mode: AccountMode, balanceId?: number) => {
     setActionBusy(true);
     try {
       const next = await apiClient.switchAccount(mode, undefined, balanceId);
@@ -223,12 +209,9 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
         mode === 'REAL'
           ? 'REAL'
           : mode === 'TOURNAMENT'
-            ? `TORNEIO (${next.activeBalance?.tournamentName || next.activeBalance?.label || 'Ativo'})`
-            : 'DEMO (PRACTICE)';
-      setFeedback({
-        type: 'success',
-        text: `Conta alterada para ${label}.`,
-      });
+            ? next.activeBalance?.tournamentName || 'TORNEIO'
+            : 'DEMO';
+      setFeedback({ type: 'success', text: `Conta alterada para ${label}.` });
     } catch (err) {
       notifyError(err);
     } finally {
@@ -236,461 +219,337 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
     }
   };
 
-  const handleSwitchMode = (mode: AccountMode, balanceId?: number) => {
+  const handlePatchConfig = async (
+    patch: Partial<BotConfig>,
+    successMessage?: string,
+    rethrow = false,
+  ) => {
     setFeedback(null);
-    const sameMode = mode === snapshot.accountMode;
-    const sameBalance =
-      balanceId === undefined || balanceId === snapshot.activeBalance?.id;
-    if (sameMode && sameBalance) return;
-    if (mode === 'REAL' && (!snapshot.realAccountConfirmed || !snapshot.demoValidated)) {
-      setRealModalOpen(true);
+    if (!isBotStopped) {
+      const errMsg = 'Pare o robô antes de alterar as configurações.';
+      setFeedback({ type: 'error', text: errMsg });
+      if (rethrow) throw new Error(errMsg);
       return;
     }
-    if (mode === 'REAL') {
-      setConfirmAction({
-        type: 'switch_real',
-        title: 'Alternar para Conta REAL',
-        message:
-          'Atenção: ao ativar o modo REAL, as operações confirmadas utilizam capital financeiro verdadeiro. Confirma que pretende alternar para a conta REAL?',
-        confirmLabel: 'Confirmar Conta REAL',
-        tone: 'warning',
-      });
-      return;
-    }
-    void executeSwitchMode(mode, balanceId);
-  };
-
-  const handleRefreshBalances = async () => {
-    setFeedback(null);
     setActionBusy(true);
     try {
-      const next = await apiClient.getState();
-      onSnapshotChange(next);
-      const tCount = next.balances.filter((b) => b.mode === 'TOURNAMENT').length;
-      setFeedback({
-        type: 'success',
-        text:
-          tCount > 0
-            ? `Saldos atualizados (${tCount} conta(s) de torneio detetada(s)).`
-            : 'Saldos atualizados a partir da corretora.',
+      const next = await apiClient.updateConfig({
+        ...patch,
+        preferredStrategy: 'AUTO',
       });
-    } catch (err) {
-      notifyError(err);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleSaveConfig = async (e?: FormEvent) => {
-    if (e) e.preventDefault();
-    setFeedback(null);
-    setActionBusy(true);
-    try {
-      const next = await apiClient.updateConfig(draftConfig);
-      onSnapshotChange(next);
-      setFeedback({ type: 'success', text: 'Configurações guardadas e aplicadas ao motor do robô.' });
-    } catch (err) {
-      notifyError(err);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handlePatchConfig = async (patch: Partial<BotConfig>, successMessage?: string) => {
-    setFeedback(null);
-    try {
-      const next = await apiClient.updateConfig(patch);
       onSnapshotChange(next);
       if (successMessage) {
         setFeedback({ type: 'success', text: successMessage });
       }
     } catch (err) {
       notifyError(err);
-    }
-  };
-
-  const handleToggleAsset = async (assetName: string) => {
-    const exists = draftConfig.selectedAssets.includes(assetName);
-    const nextSelected = exists
-      ? draftConfig.selectedAssets.filter((a) => a !== assetName)
-      : [...draftConfig.selectedAssets, assetName];
-
-    if (nextSelected.length === 0) {
-      setFeedback({ type: 'error', text: 'Selecione pelo menos um ativo financeiro.' });
-      return;
-    }
-
-    const updated: BotConfig = {
-      ...draftConfig,
-      selectedAssets: nextSelected,
-      activeChartAsset: nextSelected.includes(draftConfig.activeChartAsset)
-        ? draftConfig.activeChartAsset
-        : nextSelected[0],
-    };
-    setDraftConfig(updated);
-    await handlePatchConfig({
-      selectedAssets: updated.selectedAssets,
-      activeChartAsset: updated.activeChartAsset,
-    });
-  };
-
-  const handleChartAssetChange = async (assetName: string) => {
-    const nextSelected = [
-      assetName,
-      ...draftConfig.selectedAssets.filter((a) => a !== assetName),
-    ];
-    await handlePatchConfig({
-      selectedAssets: nextSelected,
-      activeChartAsset: assetName,
-    });
-  };
-
-  const handleAnalyzeAsset = async (assetName: string, engine?: TradingEngineMode) => {
-    setFeedback(null);
-    try {
-      const next = await apiClient.analyzeAsset(assetName, engine);
-      onSnapshotChange(next);
-    } catch (err) {
-      notifyError(err);
-    }
-  };
-
-  const handleForexAssetChange = async (assetName: string) => {
-    const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
-    const nextSelected = [
-      assetName,
-      ...baseFx.selectedForexAssets.filter((a) => a !== assetName),
-    ];
-    await handlePatchConfig({
-      forexConfig: {
-        ...baseFx,
-        activeForexAsset: assetName,
-        selectedForexAssets: nextSelected,
-      },
-    });
-  };
-
-  const handleToggleForexAsset = async (assetName: string) => {
-    const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
-    const exists = baseFx.selectedForexAssets.includes(assetName);
-    const nextSelected = exists
-      ? baseFx.selectedForexAssets.filter((a) => a !== assetName)
-      : [...baseFx.selectedForexAssets, assetName];
-    if (nextSelected.length === 0) {
-      setFeedback({ type: 'error', text: 'Selecione pelo menos um par Forex CFD.' });
-      return;
-    }
-    await handlePatchConfig({
-      forexConfig: {
-        ...baseFx,
-        selectedForexAssets: nextSelected,
-        activeForexAsset: nextSelected.includes(baseFx.activeForexAsset)
-          ? baseFx.activeForexAsset
-          : nextSelected[0],
-      },
-    });
-  };
-
-  const handleCloseForexPosition = async (positionId: string) => {
-    setFeedback(null);
-    setActionBusy(true);
-    try {
-      const next = await apiClient.closeForexPosition(positionId);
-      onSnapshotChange(next);
-      setFeedback({ type: 'success', text: 'Posição Forex CFD encerrada na corretora.' });
-    } catch (err) {
-      notifyError(err);
+      if (rethrow) throw err;
     } finally {
       setActionBusy(false);
     }
   };
 
-  const handleResetDemoBalance = async () => {
-    setFeedback(null);
-    setActionBusy(true);
-    try {
-      const next = await apiClient.resetDemoBalance();
-      onSnapshotChange(next);
-      setFeedback({ type: 'success', text: 'Pedido de reposição de saldo DEMO enviado à corretora.' });
-    } catch (err) {
-      notifyError(err);
-    } finally {
-      setActionBusy(false);
+  const handleRequestExpirationChange = (durationMinutes: number) => {
+    if (durationMinutes === snapshot.config.durationMinutes) return;
+    if (!isBotStopped) {
+      setFeedback({
+        type: 'error',
+        text: 'Pare o robô antes de alterar o tempo de expiração.',
+      });
+      return;
     }
-  };
-
-  const handleUpdateVisualPrefs = (next: TerminalVisualPrefs) => {
-    setVisualPrefs(next);
-    saveVisualPrefs(next);
-  };
-
-  const handleRunBacktest = async (params: {
-    asset?: string;
-    timeframeSeconds?: number;
-    durationMinutes?: number;
-    strategyFilter?: StrategyId;
-  }): Promise<BacktestReport | null> => {
-    setFeedback(null);
-    const res = await apiClient.runBacktest(params);
-    onSnapshotChange(res.snapshot);
-    return res.report;
-  };
-
-  const handleRequestLogout = () => {
+    const label = formatExpirationLabel(durationMinutes);
     setConfirmAction({
-      type: 'logout',
-      title: 'Terminar Sessão',
-      message:
-        snapshot.botStatus === 'RUNNING'
-          ? 'O robô encontra-se em execução. Terminar sessão irá desligar a ligação local deste terminal.'
-          : 'Pretende encerrar a sessão atual e voltar ao ecrã de autenticação?',
-      confirmLabel: 'Terminar Sessão',
+      type: 'change_expiration',
+      durationMinutes,
+      title: 'Confirmar Alteração da Expiração Fixa',
+      message: `Pretende definir a expiração fixa da sessão para ${label}? Todas as operações serão executadas exclusivamente com ${label} e o robô nunca mudará este valor automaticamente.`,
+      confirmLabel: `Definir ${label}`,
       tone: 'warning',
     });
   };
 
+  const handleSyncNow = async () => {
+    setFeedback(null);
+    setActionBusy(true);
+    try {
+      const res = await apiClient.syncReconciliation();
+      onSnapshotChange(res.snapshot);
+      setFeedback({
+        type: res.syncStatus.state === 'DIVERGENCE_ALERT' ? 'error' : 'success',
+        text:
+          res.syncStatus.state === 'DIVERGENCE_ALERT'
+            ? 'Sincronização executada, mas há divergência pendente com a corretora.'
+            : 'Estado, posições e saldo sincronizados com a corretora.',
+      });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDismissSyncAlert = async (alertId: string) => {
+    try {
+      const next = await apiClient.dismissSyncAlert(alertId);
+      onSnapshotChange(next);
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleConfirmEntry = async (opportunityId: string) => {
+    setConfirmBusy(true);
+    setFeedback(null);
+    try {
+      const next = await apiClient.confirmOpportunity(opportunityId);
+      onSnapshotChange(next);
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const handleRejectEntry = async (opportunityId: string) => {
+    setConfirmBusy(true);
+    setFeedback(null);
+    try {
+      const next = await apiClient.rejectOpportunity(opportunityId);
+      onSnapshotChange(next);
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
   const handleConfirmModalAction = async () => {
     if (!confirmAction) return;
-    const actionType = confirmAction.type;
+    const current = confirmAction;
     setConfirmAction(null);
-    if (actionType === 'emergency_stop') {
+    if (current.type === 'emergency_stop') {
       await executeBotControl('emergency_stop');
-    } else if (actionType === 'switch_real') {
-      await executeSwitchMode('REAL');
-    } else if (actionType === 'logout') {
+    } else if (current.type === 'switch_real') {
+      await executeSwitchMode('REAL', current.balanceId);
+    } else if (current.type === 'change_expiration') {
+      const label = formatExpirationLabel(current.durationMinutes);
+      await handlePatchConfig(
+        { durationMinutes: current.durationMinutes },
+        `Expiração fixa definida para ${label}. O robô usará exclusivamente este tempo.`,
+      );
+    } else if (current.type === 'logout') {
       await apiClient.logout();
       onLoggedOut();
     }
   };
 
+  const requestLogout = () => {
+    setConfirmAction({
+      type: 'logout',
+      title: 'Terminar Sessão na Corretora',
+      message:
+        snapshot.botStatus === 'RUNNING'
+          ? 'O robô encontra-se ativo. Terminar sessão irá desligar este terminal.'
+          : 'Tem a certeza que pretende encerrar a sessão e regressar ao ecrã de autenticação?',
+      confirmLabel: 'Terminar Sessão',
+      tone: 'warning',
+    });
+  };
+
+  const unresolvedSyncAlerts = (snapshot.syncStatus?.activeAlerts ?? []).filter(
+    (a) =>
+      !a.resolved &&
+      (a.code === 'DIVERGENCE_DETECTED' || a.code === 'BALANCE_MISMATCH'),
+  );
+
   return (
-    <div className="min-h-screen bg-[#050807] text-[#EAF7F0] flex overflow-x-hidden">
-      <SidebarNav
-        activeSection={activeSection}
-        onSelectSection={(section) => setActiveSection(section)}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
+    <div className="min-h-screen bg-[#050807] text-[#EAF7F0] flex flex-col">
+      <TopHeader
         broker={snapshot.broker}
         userEmail={snapshot.userEmail}
+        appVersion={snapshot.appVersion || '2.0.0'}
         connectionStatus={snapshot.connectionStatus}
-        onLogout={handleRequestLogout}
+        wsDisconnected={wsDisconnected}
+        botStatus={snapshot.botStatus}
+        accountMode={snapshot.accountMode}
+        activeBalance={snapshot.activeBalance}
+        events={snapshot.events}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+        onOpenAccountSwitch={() => setSettingsModalOpen(true)}
+        onOpenHistory={() => setHistoryModalOpen(true)}
+        onLogout={requestLogout}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-8">
-        <TopHeader
-          sectionTitle={activeNavMeta.label}
-          broker={snapshot.broker}
-          connectionStatus={snapshot.connectionStatus}
-          botStatus={snapshot.botStatus}
-          accountMode={snapshot.accountMode}
-          activeBalance={snapshot.activeBalance}
-          events={snapshot.events}
-          onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onOpenSettings={() => setActiveSection('configuracoes')}
-          onOpenAccountSwitch={() => setActiveSection('configuracoes')}
-          onOpenAllEvents={() => setActiveSection('historico')}
-        />
-
-        <main
-          className={`flex-1 w-full max-w-[1480px] mx-auto px-3 sm:px-6 pt-4 sm:pt-5 space-y-4 min-w-0 ${
-            activeSection === 'painel' ? 'dashboard-workspace' : ''
-          }`}
-        >
-          {/* Compact header only on secondary sections (Painel stays ultra-clean) */}
-          {activeSection !== 'painel' && (
-            <div className="flex items-center justify-between gap-2 border-b border-[rgba(85,125,105,0.22)] pb-3">
-              <h1 className="font-display text-lg sm:text-xl font-semibold text-[#EAF7F0] tracking-tight truncate">
-                {activeNavMeta.label}
-              </h1>
-              <span className="font-mono text-[11px] text-[#82958B] shrink-0">
-                {snapshot.broker === 'QUOTEX' ? 'QUOTEX' : 'IQ OPTION'}
-              </span>
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 pt-5 pb-10 space-y-5 min-w-0">
+        {/* Connection Interrupted Banner */}
+        {(wsDisconnected ||
+          snapshot.connectionStatus === 'DISCONNECTED' ||
+          snapshot.connectionStatus === 'RECONNECTING' ||
+          snapshot.connectionStatus === 'ERROR') && (
+          <div
+            role="alert"
+            className="px-4 py-3 rounded-lg border border-[#FF4655]/55 bg-[#FF4655]/14 text-xs flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-[#FF4655]">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              <div>
+                <span className="font-mono font-bold uppercase tracking-wide mr-2">
+                  CONEXÃO INTERROMPIDA
+                </span>
+                <span className="text-[#EAF7F0]/90">
+                  A reconectar à corretora. Nenhuma nova operação será aberta e os estados reais serão sincronizados automaticamente.
+                </span>
+              </div>
             </div>
-          )}
-
-          {feedback && (
-            <div
-              role="status"
-              className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-3 ${
-                feedback.type === 'error'
-                  ? 'bg-[#FF4655]/12 border-[#FF4655]/40 text-[#FF4655]'
-                  : 'bg-[#00FF88]/10 border-[#00f5a0]/40 text-[#00FF88]'
-              }`}
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void handleSyncNow()}
+              className="min-h-[34px] px-3 py-1 rounded border border-[#FF4655]/50 bg-[#FF4655]/15 hover:bg-[#FF4655]/25 text-[#EAF7F0] font-mono text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
             >
-              <span className="font-medium">{feedback.text}</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
+              <span>Sincronizar</span>
+            </button>
+          </div>
+        )}
+
+        {/* Divergence Alert Banner */}
+        {(snapshot.syncStatus?.state === 'DIVERGENCE_ALERT' ||
+          unresolvedSyncAlerts.length > 0) && (
+          <div
+            role="alert"
+            className="px-4 py-3 rounded-lg border border-[#F5C451]/60 bg-[#F5C451]/12 text-xs flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[#F5C451] shrink-0" />
+              <div>
+                <span className="font-mono font-bold uppercase text-[#F5C451] mr-2">
+                  ALERTA DE DIVERGÊNCIA
+                </span>
+                <span className="text-[#EAF7F0]">
+                  {unresolvedSyncAlerts[0]?.message ||
+                    'Detetada divergência entre o painel e os registos da corretora.'}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setFeedback(null)}
-                className="text-xs underline opacity-85 hover:opacity-100 shrink-0"
+                disabled={actionBusy}
+                onClick={() => void handleSyncNow()}
+                className="min-h-[32px] px-2.5 py-1 rounded border border-[#F5C451]/50 bg-[#F5C451]/15 hover:bg-[#F5C451]/25 text-[#F5C451] font-mono text-[11px] font-semibold"
               >
-                Fechar
+                Sincronizar agora
               </button>
+              <button
+                type="button"
+                onClick={() => setHistoryModalOpen(true)}
+                className="text-[11px] text-[#EAF7F0] underline px-1.5"
+              >
+                Ver Histórico
+              </button>
+              {unresolvedSyncAlerts[0] && (
+                <button
+                  type="button"
+                  onClick={() => void handleDismissSyncAlert(unresolvedSyncAlerts[0].id)}
+                  className="text-[11px] text-[#82958B] hover:text-[#EAF7F0] underline px-1.5"
+                >
+                  Dispensar
+                </button>
+              )}
             </div>
-          )}
+          </div>
+        )}
 
-          {activeSection === 'painel' && (
-            <MainDashboardSection
-              snapshot={snapshot}
-              actionBusy={actionBusy}
-              visualPrefs={visualPrefs}
-              onControlBot={handleControl}
-              onChangeTradingMode={(mode) => void handlePatchConfig({ tradingMode: mode })}
-              onChangeChartAsset={handleChartAssetChange}
-              onChangeTimeframe={(tf) => void handlePatchConfig({ timeframeSeconds: tf })}
-              onChangeDuration={(dur) => void handlePatchConfig({ durationMinutes: dur })}
-              onChangeAssetSelectionMode={(mode) =>
-                void handlePatchConfig(
-                  { assetSelectionMode: mode },
-                  mode === 'AUTO'
-                    ? 'Seleção automática de pares ativada.'
-                    : 'Seleção manual de pares ativada.',
-                )
-              }
-              onChangePreferredStrategy={(strategy) =>
-                void handlePatchConfig({ preferredStrategy: strategy })
-              }
-              onChangeForexAsset={(assetName) => void handleForexAssetChange(assetName)}
-              onChangeForexTimeframe={(tf) => {
-                const baseFx = draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI;
-                void handlePatchConfig({ forexConfig: { ...baseFx, timeframeSeconds: tf } });
-              }}
-              onCloseForexPosition={(posId) => void handleCloseForexPosition(posId)}
-              onSwitchAccount={handleSwitchMode}
-              onRefreshAnalysis={handleAnalyzeAsset}
-              onNavigate={(section) => setActiveSection(section)}
-            />
-          )}
+        {feedback && (
+          <div
+            role="status"
+            className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-4 ${
+              feedback.type === 'error'
+                ? 'bg-[#FF4655]/12 border-[#FF4655]/45 text-[#FF8A94]'
+                : 'bg-[#00FF88]/10 border-[#00f5a0]/40 text-[#00FF88]'
+            }`}
+          >
+            <span className="font-medium">{feedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-xs underline opacity-85 hover:opacity-100 shrink-0"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
 
-          {activeSection === 'mercado' && (
-            <MarketSection
-              snapshot={snapshot}
-              onToggleAsset={handleToggleAsset}
-              onToggleForexAsset={(assetName) => void handleToggleForexAsset(assetName)}
-              onOpenAssetInChart={(assetName) => {
-                void handleChartAssetChange(assetName);
-                setActiveSection('painel');
-              }}
-              onSelectForexPair={(assetName) => {
-                void handlePatchConfig({
-                  tradingMode: 'FOREX_CFD',
-                  forexConfig: {
-                    ...(draftConfig.forexConfig ?? DEFAULT_FOREX_CONFIG_UI),
-                    activeForexAsset: assetName,
-                  },
-                });
-                setActiveSection('painel');
-              }}
-              onAnalyzeAsset={handleAnalyzeAsset}
-            />
-          )}
+        {/* Single Page: Painel Principal */}
+        <MainDashboardSection
+          snapshot={snapshot}
+          wsDisconnected={wsDisconnected}
+          actionBusy={actionBusy}
+          onStartAutonomous={(params) => void handleStartAutonomous(params)}
+          onControlBot={handleBotControl}
+          onRequestExpirationChange={handleRequestExpirationChange}
+          onUpdateConfig={(patch, msg) => void handlePatchConfig(patch, msg)}
+          onSwitchAccount={(mode, balanceId) => void handleSwitchMode(mode, balanceId)}
+          onSyncNow={() => void handleSyncNow()}
+          onOpenHistoryModal={() => setHistoryModalOpen(true)}
+          onOpenSettingsModal={() => setSettingsModalOpen(true)}
+        />
+      </main>
 
-          {activeSection === 'analise' && (
-            <IntelligentAnalysisSection
-              snapshot={snapshot}
-              onRefreshAnalysis={handleAnalyzeAsset}
-            />
-          )}
-
-          {activeSection === 'padroes' && (
-            <LogicPatternsSection
-              snapshot={snapshot}
-              onOpenRiskThresholds={() => setActiveSection('risco')}
-            />
-          )}
-
-          {activeSection === 'sinais' && (
-            <SignalsSection snapshot={snapshot} onAnalyzeAsset={handleAnalyzeAsset} />
-          )}
-
-          {activeSection === 'operacoes' && (
-            <OperationsSection
-              snapshot={snapshot}
-              compactTables={visualPrefs.compactTables}
-              actionBusy={actionBusy}
-              onCloseForexPosition={(posId) => void handleCloseForexPosition(posId)}
-            />
-          )}
-
-          {activeSection === 'historico' && <HistoryStatsSection snapshot={snapshot} />}
-
-          {activeSection === 'aprendizagem' && (
-            <KnowledgeLearningSection
-              concepts={knowledgeBase}
-              patternStats={snapshot.patternStats}
-            />
-          )}
-
-          {activeSection === 'risco' && (
-            <RiskManagementSection
-              snapshot={snapshot}
-              draftConfig={draftConfig}
-              setDraftConfig={setDraftConfig}
-              actionBusy={actionBusy}
-              onSaveConfig={handleSaveConfig}
-              onControlBot={handleControl}
-              onRequestRealUnlock={() => setRealModalOpen(true)}
-            />
-          )}
-
-          {activeSection === 'diagnostico' && (
-            <DiagnosticsSection
-              snapshot={snapshot}
-              actionBusy={actionBusy}
-              onRunBacktest={handleRunBacktest}
-              onAnalyzeAsset={(assetName) => void handleAnalyzeAsset(assetName, 'BINARY')}
-            />
-          )}
-
-          {activeSection === 'configuracoes' && (
-            <SettingsSection
-              snapshot={snapshot}
-              draftConfig={draftConfig}
-              visualPrefs={visualPrefs}
-              actionBusy={actionBusy}
-              onUpdateVisualPrefs={handleUpdateVisualPrefs}
-              onSwitchAccount={handleSwitchMode}
-              onRefreshBalances={() => void handleRefreshBalances()}
-              onResetDemoBalance={handleResetDemoBalance}
-              onOpenMarketSection={() => setActiveSection('mercado')}
-              onUpdateTimeframe={(tf) => void handlePatchConfig({ timeframeSeconds: tf })}
-              onUpdateDuration={(dur) => void handlePatchConfig({ durationMinutes: dur })}
-              onUpdateMinConfidence={(val) =>
-                void handlePatchConfig(
-                  { minConfidence: val },
-                  `Confluência mínima atualizada para ${val}/100.`,
-                )
-              }
-              onUpdateConfig={(patch, msg) => void handlePatchConfig(patch, msg)}
-              onOpenRiskSection={(section) => setActiveSection(section)}
-              onLogout={handleRequestLogout}
-            />
-          )}
-        </main>
-      </div>
-
-      <MobileBottomNav
-        activeSection={activeSection}
-        onSelectSection={(section) => setActiveSection(section)}
-        onOpenFullMenu={() => setMobileMenuOpen(true)}
+      {/* Quick Operational Settings Modal (TopHeader Gear Button) */}
+      <SettingsModal
+        open={settingsModalOpen}
+        botStatus={snapshot.botStatus}
+        accountMode={snapshot.accountMode}
+        balances={snapshot.balances}
+        config={snapshot.config}
+        busy={actionBusy}
+        onSaveConfig={async (patch) => {
+          await handlePatchConfig(patch, 'Configurações atualizadas com sucesso.', true);
+        }}
+        onSwitchAccount={(mode) => void handleSwitchMode(mode)}
+        onClose={() => setSettingsModalOpen(false)}
       />
 
+      {/* Manual Entry Confirmation Modal */}
+      <EntryConfirmationModal
+        opportunity={snapshot.pendingOpportunity ?? null}
+        currency={currency}
+        busy={confirmBusy}
+        onConfirm={handleConfirmEntry}
+        onReject={handleRejectEntry}
+      />
+
+      {/* Full Account History Modal */}
+      <HistoryModal
+        open={historyModalOpen}
+        trades={historyModalTrades}
+        currency={currency}
+        onClose={() => setHistoryModalOpen(false)}
+      />
+
+      {/* Real Account Modal */}
       <RealAccountModal
         open={realModalOpen}
         demoValidated={snapshot.demoValidated}
         realBalance={realBalance}
-        config={safeConfig}
+        config={snapshot.config}
         onValidateDemo={async () => {
           const next = await apiClient.validateDemo();
           onSnapshotChange(next);
+          setFeedback({ type: 'success', text: 'Validação na conta DEMO concluída.' });
         }}
         onConfirmReal={async (phrase) => {
           const next = await apiClient.switchAccount('REAL', phrase);
           onSnapshotChange(next);
-          setFeedback({ type: 'success', text: 'Conta REAL desbloqueada e ativa.' });
+          setFeedback({ type: 'success', text: 'Conta REAL ativada com sucesso.' });
         }}
         onClose={() => setRealModalOpen(false)}
       />
 
+      {/* In-app Confirmation Modal */}
       {confirmAction && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
           <div
@@ -699,46 +558,38 @@ export function DashboardView({ snapshot, onSnapshotChange, onLoggedOut }: Dashb
             aria-labelledby="confirm-action-title"
             className="w-full max-w-md terminal-panel rounded-lg overflow-hidden shadow-2xl"
           >
-            <div className="px-5 py-4 border-b border-[rgba(85,125,105,0.22)] flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <AlertTriangle
-                  className={`w-4 h-4 ${
-                    confirmAction.tone === 'danger' ? 'text-[#FF4655]' : 'text-[#F5C451]'
-                  }`}
-                />
-                <h3
-                  id="confirm-action-title"
-                  className="font-display text-sm font-semibold text-[#EAF7F0]"
-                >
-                  {confirmAction.title}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setConfirmAction(null)}
-                aria-label="Fechar confirmação"
-                className="text-[#82958B] hover:text-[#EAF7F0] p-1"
+            <div className="px-6 py-4 border-b border-[rgba(85,125,105,0.22)] flex items-center gap-2.5">
+              <ShieldAlert
+                className={`w-5 h-5 ${
+                  confirmAction.tone === 'danger' ? 'text-[#FF4655]' : 'text-[#F5C451]'
+                }`}
+              />
+              <h3
+                id="confirm-action-title"
+                className="font-display text-base font-semibold text-[#EAF7F0]"
               >
-                <X className="w-4 h-4" />
-              </button>
+                {confirmAction.title}
+              </h3>
             </div>
-            <div className="p-5 space-y-4">
+
+            <div className="p-6 space-y-5">
               <p className="text-xs text-[#EAF7F0]/90 leading-relaxed">{confirmAction.message}</p>
-              <div className="flex items-center justify-end gap-2.5">
+
+              <div className="flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setConfirmAction(null)}
-                  className="min-h-[40px] px-4 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-xs font-medium text-[#EAF7F0] hover:border-[#82958B]"
+                  className="min-h-[42px] px-4 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-xs font-medium text-[#EAF7F0] hover:border-[#82958B]"
                 >
                   Cancelar
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleConfirmModalAction()}
-                  className={`min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                  className={`min-h-[42px] px-5 py-2 rounded-lg text-xs font-bold transition-colors ${
                     confirmAction.tone === 'danger'
-                      ? 'bg-[#FF4655] text-white hover:bg-[#FF4655]/90'
-                      : 'bg-[#F5C451] text-[#050807] hover:bg-[#F5C451]/90'
+                      ? 'bg-[#FF4655] hover:bg-[#ff5c69] text-white'
+                      : 'bg-[#F5C451] hover:bg-[#ffd06d] text-[#050807]'
                   }`}
                 >
                   {confirmAction.confirmLabel}

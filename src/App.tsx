@@ -6,6 +6,7 @@ import { LoginView } from './components/LoginView.tsx';
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<SessionSnapshot | null>(null);
+  const [wsDisconnected, setWsDisconnected] = useState(false);
   const [restoringSession, setRestoringSession] = useState(() => {
     return Boolean(apiClient.restoreStoredToken());
   });
@@ -38,10 +39,12 @@ export default function App() {
 
   useEffect(() => {
     if (!snapshot?.authenticated || !apiClient.getToken()) return;
+    let hadDisconnect = false;
 
     const cleanup = apiClient.connectWebSocket(
       (nextSnapshot) => {
         if (nextSnapshot && nextSnapshot.config) {
+          setWsDisconnected(false);
           setSnapshot(nextSnapshot);
         }
       },
@@ -81,7 +84,20 @@ export default function App() {
         });
       },
       () => {
-        // WebSocket reconnects automatically inside apiClient
+        hadDisconnect = true;
+        setWsDisconnected(true);
+      },
+      () => {
+        setWsDisconnected(false);
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          void apiClient
+            .getState()
+            .then((fresh) => {
+              if (fresh && fresh.config) setSnapshot(fresh);
+            })
+            .catch(() => {});
+        }
       },
     );
 
@@ -117,6 +133,7 @@ export default function App() {
   return (
     <DashboardView
       snapshot={snapshot}
+      wsDisconnected={wsDisconnected}
       onSnapshotChange={(next) => {
         if (next && next.config) {
           setSnapshot(next);

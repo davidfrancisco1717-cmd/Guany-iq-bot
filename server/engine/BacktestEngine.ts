@@ -5,6 +5,7 @@ import type {
   Candle,
   CommandCandleThresholds,
   StrategyId,
+  TradeDirection,
 } from '../../shared/types.ts';
 import { analyzeMarketCandles } from './TechnicalAnalysis.ts';
 
@@ -104,6 +105,22 @@ function groupBucket(
     .sort((a, b) => b.trades - a.trades || b.winRatePercent - a.winRatePercent);
 }
 
+/**
+ * Legacy naive baseline signal (pre-upgrade Price Action heuristic: simple high/low band touch + single candle color)
+ * used strictly as a comparison benchmark on identical datasets without lookahead.
+ */
+function legacyBaselineDirection(windowCandles: Candle[]): TradeDirection | 'AGUARDAR' {
+  if (windowCandles.length < 20) return 'AGUARDAR';
+  const last = windowCandles[windowCandles.length - 1];
+  const prior = windowCandles.slice(-20, -1);
+  const simpleHigh = Math.max(...prior.map((c) => c.max));
+  const simpleLow = Math.min(...prior.map((c) => c.min));
+  const span = Math.max(1e-9, simpleHigh - simpleLow);
+  if (last.min <= simpleLow + span * 0.12 && last.close > last.open) return 'CALL';
+  if (last.max >= simpleHigh - span * 0.12 && last.close < last.open) return 'PUT';
+  return 'AGUARDAR';
+}
+
 export function runCandleBacktest(params: {
   asset: string;
   candles: Candle[];
@@ -112,6 +129,7 @@ export function runCandleBacktest(params: {
   minConfidence: number;
   payoutPercent?: number;
   stakeAmount?: number;
+  executionCostPerTrade?: number;
   strategyFilter?: StrategyId;
   commandCandleThresholds?: CommandCandleThresholds;
 }): BacktestReport {
@@ -123,7 +141,7 @@ export function runCandleBacktest(params: {
     minConfidence,
     payoutPercent = 85,
     stakeAmount = 2,
-    strategyFilter = 'AUTO',
+    executionCostPerTrade = 0.04,
     commandCandleThresholds,
   } = params;
 
@@ -137,6 +155,7 @@ export function runCandleBacktest(params: {
 
   for (let i = minLookback; i < sorted.length - expBars; i++) {
     if (i < nextAllowedBar) continue;
+    // Strictly causal slice [..i] (zero future lookahead)
     const windowCandles = sorted.slice(Math.max(0, i - 110), i + 1);
     const triggerCandle = windowCandles[windowCandles.length - 1];
     const settlementCandle = sorted[i + expBars];
@@ -147,9 +166,9 @@ export function runCandleBacktest(params: {
       timeframeSeconds,
       durationMinutes,
       minConfidence,
-      serverTimestampSec: triggerCandle.from + Math.max(5, Math.floor(timeframeSeconds * 0.5)),
+      serverTimestampSec: triggerCandle.from + timeframeSeconds + 2,
       commandCandleThresholds,
-      preferredStrategy: strategyFilter,
+      preferredStrategy: 'AUTO',
     });
 
     if (signal.direction !== 'CALL' && signal.direction !== 'PUT') {
@@ -165,17 +184,18 @@ export function runCandleBacktest(params: {
       outcome = close < entry ? 'WIN' : close > entry ? 'LOSS' : 'EQUAL';
     }
 
-    const profit =
+    const rawProfit =
       outcome === 'WIN'
-        ? Number((stakeAmount * (payoutPercent / 100)).toFixed(2))
+        ? stakeAmount * (payoutPercent / 100)
         : outcome === 'LOSS'
-          ? Number((-stakeAmount).toFixed(2))
+          ? -stakeAmount
           : 0;
+    const profit = Number((rawProfit - executionCostPerTrade).toFixed(2));
 
     simulated.push({
       barIndex: i,
       isOutOfSample: i >= splitIndex,
-      strategyLabel: signal.strategyName || signal.strategyUsed || 'Estratégia Ativa',
+      strategyLabel: signal.internalModulesUsed?.[0] || signal.strategyUsed || 'A Lógica do Preço',
       contextLabel: signal.wyckoff?.phaseLabel
         ? `${signal.priceAction.marketState} (${signal.wyckoff.phase})`
         : signal.priceAction.marketState,
@@ -201,9 +221,9 @@ export function runCandleBacktest(params: {
   if (sorted.length < minLookback + expBars + 5) {
     validationNote = `Histórico curto (${sorted.length} velas): mínimo recomendado de 80+ velas para validação estatística.`;
   } else if (outSampleSummary.trades < 30) {
-    validationNote = `Amostra Out-of-Sample atual (${outSampleSummary.trades} operações, Win Rate ${outSampleSummary.winRatePercent}%) inferior ao mínimo estatístico de 30 operações para validar meta de 97%.`;
+    validationNote = `Amostra Out-of-Sample atual (${outSampleSummary.trades} operações, Win Rate ${outSampleSummary.winRatePercent}%) inferior ao mínimo estatístico de 30 operações.`;
   } else if (!highPrecisionValidated) {
-    validationNote = `Win Rate Out-of-Sample empírico de ${outSampleSummary.winRatePercent}% em ${outSampleSummary.trades} operações (abaixo da meta de 97% — manter filtros rigorosos).`;
+    validationNote = `Win Rate Out-of-Sample empírico de ${outSampleSummary.winRatePercent}% em ${outSampleSummary.trades} operações (Profit Factor ${outSampleSummary.profitFactor}).`;
   } else {
     validationNote = `Validado estatisticamente fora da amostra: ${outSampleSummary.winRatePercent}% em ${outSampleSummary.trades} operações (Profit Factor ${outSampleSummary.profitFactor}).`;
   }
@@ -213,7 +233,7 @@ export function runCandleBacktest(params: {
     asset,
     timeframeSeconds,
     durationMinutes,
-    strategyFilter,
+    strategyFilter: 'AUTO',
     candlesTotal: sorted.length,
     inSampleCandles: Math.max(0, splitIndex - minLookback),
     outOfSampleCandles: Math.max(0, sorted.length - splitIndex),
@@ -244,5 +264,105 @@ export function runCandleBacktest(params: {
     highPrecisionValidated,
     validationNote,
     generatedAt: Date.now(),
+  };
+}
+
+export function compareBaselineVsImprovedBacktest(params: {
+  asset: string;
+  candles: Candle[];
+  timeframeSeconds: number;
+  durationMinutes: number;
+  minConfidence: number;
+  payoutPercent?: number;
+  stakeAmount?: number;
+  executionCostPerTrade?: number;
+}): {
+  baseline: {
+    trades: number;
+    wins: number;
+    losses: number;
+    winRatePercent: number;
+    netProfit: number;
+    profitFactor: number;
+  };
+  improved: BacktestReport;
+} {
+  const {
+    asset,
+    candles,
+    timeframeSeconds,
+    durationMinutes,
+    minConfidence,
+    payoutPercent = 85,
+    stakeAmount = 2,
+    executionCostPerTrade = 0.04,
+  } = params;
+
+  const sorted = [...candles].sort((a, b) => a.from - b.from);
+  const minLookback = 50;
+  const expBars = Math.max(1, Math.round((durationMinutes * 60) / Math.max(60, timeframeSeconds)));
+  const baselineTrades: SimulatedBacktestTrade[] = [];
+  let nextAllowed = minLookback;
+
+  for (let i = minLookback; i < sorted.length - expBars; i++) {
+    if (i < nextAllowed) continue;
+    const windowCandles = sorted.slice(Math.max(0, i - 110), i + 1);
+    const dir = legacyBaselineDirection(windowCandles);
+    if (dir === 'AGUARDAR') continue;
+
+    const entry = sorted[i].close;
+    const close = sorted[i + expBars].close;
+    const outcome: SimulatedBacktestTrade['outcome'] =
+      dir === 'CALL'
+        ? close > entry
+          ? 'WIN'
+          : close < entry
+            ? 'LOSS'
+            : 'EQUAL'
+        : close < entry
+          ? 'WIN'
+          : close > entry
+            ? 'LOSS'
+            : 'EQUAL';
+
+    const rawProfit =
+      outcome === 'WIN'
+        ? stakeAmount * (payoutPercent / 100)
+        : outcome === 'LOSS'
+          ? -stakeAmount
+          : 0;
+    baselineTrades.push({
+      barIndex: i,
+      isOutOfSample: false,
+      strategyLabel: 'BASELINE_ANTERIOR',
+      contextLabel: 'BASELINE',
+      outcome,
+      profit: Number((rawProfit - executionCostPerTrade).toFixed(2)),
+    });
+    nextAllowed = i + expBars;
+  }
+
+  const baseSum = summarizeTrades(baselineTrades);
+  const improved = runCandleBacktest({
+    asset,
+    candles: sorted,
+    timeframeSeconds,
+    durationMinutes,
+    minConfidence,
+    payoutPercent,
+    stakeAmount,
+    executionCostPerTrade,
+  });
+
+  return {
+    baseline: {
+      trades: baseSum.trades,
+      wins: baseSum.wins,
+      losses: baseSum.losses,
+      winRatePercent: baseSum.winRatePercent,
+      netProfit: baseSum.netProfit,
+      profitFactor: baseSum.profitFactor,
+    },
+    improved,
   };
 }

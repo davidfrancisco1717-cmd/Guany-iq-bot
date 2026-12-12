@@ -95,9 +95,8 @@ export function evaluateLogicaDoPreco(params: {
   );
   const { marketCycle, marketCycleLabel } = classifyEbookMarketCycle(closedCandles, marketState, atr);
 
-  const expSec = durationMinutes * 60;
   const expirationCompatible =
-    volatilityState === 'IDEAL' && expSec >= timeframeSeconds && expSec <= timeframeSeconds * 5;
+    volatilityState === 'IDEAL' && durationMinutes >= 1 && durationMinutes <= 60;
 
   const firstRecord = evaluateFirstRecord(closedCandles, atr, {
     lastClosedCandleTime: lastClosed.from,

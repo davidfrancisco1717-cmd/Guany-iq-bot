@@ -6,6 +6,7 @@ import type {
   AccountMode,
   AnalysisHistoryItem,
   AssetAvailabilityStatus,
+  AssetPerformanceMetric,
   BlockedOperationRecord,
   BlockedOperationStage,
   BotConfig,
@@ -15,10 +16,16 @@ import type {
   ExecutionStage,
   ForexCfdConfig,
   ForexPositionRecord,
+  MarketModality,
+  MhiPerformanceBucket,
+  MhiStats,
   OperationalMemoryEntry,
   PatternPerformanceStat,
+  PriceActionLearningStat,
   RejectionCategory,
   StrategyPerformanceMetric,
+  TradeDirection,
+  TradeExecutionState,
   TradeRecord,
 } from '../../shared/types.ts';
 
@@ -196,6 +203,26 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_op_memory_user_created ON operational_memory(user_key, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS mhi_telemetry (
+    id TEXT PRIMARY KEY,
+    user_key TEXT NOT NULL,
+    trade_id TEXT,
+    asset TEXT NOT NULL,
+    timeframe_seconds INTEGER NOT NULL,
+    cycle_start_sec INTEGER NOT NULL,
+    sequence_tag TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    confidence_score REAL NOT NULL,
+    executed INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT 'NOT_EXECUTED',
+    profit REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_mhi_unique_cycle
+    ON mhi_telemetry(user_key, asset, timeframe_seconds, cycle_start_sec);
+  CREATE INDEX IF NOT EXISTS idx_mhi_user_created ON mhi_telemetry(user_key, created_at DESC);
 `);
 
 // Safe incremental column migrations for existing databases
@@ -206,6 +233,9 @@ for (const ddl of [
   "ALTER TABLE analysis_history ADD COLUMN patterns_json TEXT NOT NULL DEFAULT '[]'",
   "ALTER TABLE analysis_history ADD COLUMN lots_defenses_summary TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE analysis_history ADD COLUMN confluences_summary TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE analysis_history ADD COLUMN zone_type TEXT',
+  'ALTER TABLE analysis_history ADD COLUMN pattern_type TEXT',
+  'ALTER TABLE analysis_history ADD COLUMN profit REAL NOT NULL DEFAULT 0',
   "ALTER TABLE sessions ADD COLUMN broker TEXT NOT NULL DEFAULT 'IQ_OPTION'",
   'ALTER TABLE trades ADD COLUMN rejection_category TEXT',
   'ALTER TABLE trades ADD COLUMN raw_broker_response TEXT',
@@ -215,11 +245,21 @@ for (const ddl of [
   'ALTER TABLE forex_positions ADD COLUMN raw_broker_response TEXT',
   'ALTER TABLE operational_memory ADD COLUMN rejection_category TEXT',
   'ALTER TABLE operational_memory ADD COLUMN raw_broker_response TEXT',
+  'ALTER TABLE trades ADD COLUMN broker_position_id TEXT',
+  'ALTER TABLE trades ADD COLUMN client_order_key TEXT',
+  'ALTER TABLE trades ADD COLUMN modality TEXT',
+  'ALTER TABLE trades ADD COLUMN execution_state TEXT',
+  'ALTER TABLE trades ADD COLUMN balance_before REAL',
+  'ALTER TABLE trades ADD COLUMN balance_after REAL',
+  'ALTER TABLE trades ADD COLUMN expected_expires_at INTEGER',
+  'ALTER TABLE trades ADD COLUMN reconciliation_note TEXT',
+  'ALTER TABLE trades ADD COLUMN payout_amount REAL',
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_client_order_key ON trades(client_order_key) WHERE client_order_key IS NOT NULL',
 ]) {
   try {
     db.exec(ddl);
   } catch {
-    // Column already exists
+    // Column or index already exists
   }
 }
 
@@ -243,7 +283,7 @@ export const DEFAULT_FOREX_CONFIG: ForexCfdConfig = {
 
 export const DEFAULT_BOT_CONFIG: BotConfig = {
   tradingMode: 'BINARY',
-  assetSelectionMode: 'MANUAL',
+  assetSelectionMode: 'AUTO',
   preferredStrategy: 'AUTO',
   minPayoutPercent: 75,
   allowDigitalFallback: true,
@@ -260,6 +300,7 @@ export const DEFAULT_BOT_CONFIG: BotConfig = {
   minConfidence: 70,
   cooldownSeconds: 60,
   maxExposureAmount: 10,
+  requireEntryConfirmation: false,
   commandCandleThresholds: {
     lookbackCandles: 15,
     minBodyPercentCommand: 70,
@@ -370,9 +411,18 @@ export function getBotConfig(userKey: string): BotConfig {
   }
   try {
     const parsed = JSON.parse(row.config_json) as Partial<BotConfig>;
+    const normalizedDuration = [1, 5, 15, 30, 60].includes(Number(parsed.durationMinutes))
+      ? Number(parsed.durationMinutes)
+      : Number(parsed.durationMinutes) === 2
+        ? 5
+        : DEFAULT_BOT_CONFIG.durationMinutes;
     return {
       ...DEFAULT_BOT_CONFIG,
       ...parsed,
+      preferredStrategy: 'AUTO',
+      assetSelectionMode: 'AUTO',
+      durationMinutes: normalizedDuration,
+      requireEntryConfirmation: Boolean(parsed.requireEntryConfirmation),
       tradingMode: parsed.tradingMode === 'FOREX_CFD' ? 'FOREX_CFD' : 'BINARY',
       commandCandleThresholds: {
         ...DEFAULT_BOT_CONFIG.commandCandleThresholds,
@@ -403,18 +453,42 @@ export function saveBotConfig(userKey: string, config: BotConfig): void {
   stmt.run(userKey, JSON.stringify(config), Date.now());
 }
 
+function inferExecutionStateFromStatus(status: TradeRecord['status']): TradeExecutionState {
+  switch (status) {
+    case 'PENDING':
+      return 'AGUARDANDO_CONFIRMACAO';
+    case 'OPEN':
+      return 'OPERACAO_EM_ANDAMENTO';
+    case 'WIN':
+    case 'LOSS':
+    case 'EQUAL':
+      return 'FINALIZADA';
+    case 'REJECTED':
+      return 'REJEITADA';
+    case 'UNKNOWN':
+      return 'ESTADO_DESCONHECIDO';
+  }
+}
+
 export function insertTrade(userKey: string, trade: TradeRecord): void {
+  const executionState = trade.executionState ?? inferExecutionStateFromStatus(trade.status);
   const stmt = db.prepare(`
     INSERT INTO trades (
-      id, user_key, broker_order_id, asset, direction, amount, duration_minutes,
-      account_mode, entry_price, close_price, status, profit, payout_percent,
-      confidence_score, indicators_json, rejection_reason, rejection_category, raw_broker_response, opened_at, closed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, user_key, broker_order_id, broker_position_id, client_order_key, modality, execution_state,
+      asset, direction, amount, duration_minutes,
+      account_mode, entry_price, close_price, status, profit, payout_amount, payout_percent,
+      confidence_score, indicators_json, rejection_reason, rejection_category, raw_broker_response,
+      balance_before, balance_after, expected_expires_at, reconciliation_note, opened_at, closed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     trade.id,
     userKey,
     trade.brokerOrderId,
+    trade.brokerPositionId ?? null,
+    trade.clientOrderKey ?? null,
+    trade.modality ?? null,
+    executionState,
     trade.asset,
     trade.direction,
     trade.amount,
@@ -424,29 +498,100 @@ export function insertTrade(userKey: string, trade: TradeRecord): void {
     trade.closePrice,
     trade.status,
     trade.profit,
+    trade.payoutAmount ?? null,
     trade.payoutPercent,
     trade.confidenceScore,
     JSON.stringify(trade.confirmedIndicators),
     trade.rejectionReason,
     trade.rejectionCategory ?? null,
     trade.rawBrokerResponse ?? null,
+    trade.balanceBefore ?? null,
+    trade.balanceAfter ?? null,
+    trade.expectedExpiresAt ?? null,
+    trade.reconciliationNote ?? null,
     trade.openedAt,
     trade.closedAt,
+  );
+}
+
+export function updateTradeExecution(tradeId: string, updates: {
+  brokerOrderId?: string | null;
+  brokerPositionId?: string | null;
+  modality?: MarketModality | 'unknown' | null;
+  executionState?: TradeExecutionState;
+  status?: TradeRecord['status'];
+  entryPrice?: number;
+  payoutAmount?: number | null;
+  balanceAfter?: number | null;
+  expectedExpiresAt?: number | null;
+  reconciliationNote?: string | null;
+  rejectionReason?: string | null;
+  rejectionCategory?: RejectionCategory | null;
+  rawBrokerResponse?: string | null;
+  closedAt?: number | null;
+}): void {
+  const stmt = db.prepare(`
+    UPDATE trades
+    SET
+      broker_order_id = COALESCE(?, broker_order_id),
+      broker_position_id = COALESCE(?, broker_position_id),
+      modality = COALESCE(?, modality),
+      execution_state = COALESCE(?, execution_state),
+      status = COALESCE(?, status),
+      entry_price = COALESCE(?, entry_price),
+      payout_amount = COALESCE(?, payout_amount),
+      balance_after = COALESCE(?, balance_after),
+      expected_expires_at = COALESCE(?, expected_expires_at),
+      reconciliation_note = COALESCE(?, reconciliation_note),
+      rejection_reason = COALESCE(?, rejection_reason),
+      rejection_category = COALESCE(?, rejection_category),
+      raw_broker_response = COALESCE(?, raw_broker_response),
+      closed_at = COALESCE(?, closed_at)
+    WHERE id = ?
+  `);
+  stmt.run(
+    updates.brokerOrderId ?? null,
+    updates.brokerPositionId ?? null,
+    updates.modality ?? null,
+    updates.executionState ?? null,
+    updates.status ?? null,
+    updates.entryPrice ?? null,
+    updates.payoutAmount ?? null,
+    updates.balanceAfter ?? null,
+    updates.expectedExpiresAt ?? null,
+    updates.reconciliationNote ?? null,
+    updates.rejectionReason ?? null,
+    updates.rejectionCategory ?? null,
+    updates.rawBrokerResponse ?? null,
+    updates.closedAt ?? null,
+    tradeId,
   );
 }
 
 export function updateTradeResult(tradeId: string, updates: {
   status: TradeRecord['status'];
   profit: number;
+  payoutAmount?: number | null;
   closePrice: number | null;
   closedAt: number;
+  executionState?: TradeExecutionState;
+  brokerOrderId?: string | null;
+  brokerPositionId?: string | null;
+  balanceAfter?: number | null;
+  reconciliationNote?: string | null;
   rejectionReason?: string | null;
   rejectionCategory?: RejectionCategory | null;
   rawBrokerResponse?: string | null;
 }): void {
+  const nextExecutionState = updates.executionState ?? inferExecutionStateFromStatus(updates.status);
   const stmt = db.prepare(`
     UPDATE trades
-    SET status = ?, profit = ?, close_price = ?, closed_at = ?,
+    SET status = ?, profit = ?, payout_amount = COALESCE(?, payout_amount), close_price = ?, closed_at = ?,
+        execution_state = ?,
+        broker_order_id = COALESCE(?, broker_order_id),
+        broker_position_id = COALESCE(?, broker_position_id),
+        balance_after = COALESCE(?, balance_after),
+        reconciliation_note = COALESCE(?, reconciliation_note),
         rejection_reason = COALESCE(?, rejection_reason),
         rejection_category = COALESCE(?, rejection_category),
         raw_broker_response = COALESCE(?, raw_broker_response)
@@ -455,8 +600,14 @@ export function updateTradeResult(tradeId: string, updates: {
   stmt.run(
     updates.status,
     updates.profit,
+    updates.payoutAmount ?? null,
     updates.closePrice,
     updates.closedAt,
+    nextExecutionState,
+    updates.brokerOrderId ?? null,
+    updates.brokerPositionId ?? null,
+    updates.balanceAfter ?? null,
+    updates.reconciliationNote ?? null,
     updates.rejectionReason ?? null,
     updates.rejectionCategory ?? null,
     updates.rawBrokerResponse ?? null,
@@ -471,6 +622,10 @@ export function listTrades(userKey: string, limit = 100): TradeRecord[] {
   const rows = stmt.all(userKey, limit) as Array<{
     id: string;
     broker_order_id: string | null;
+    broker_position_id?: string | null;
+    client_order_key?: string | null;
+    modality?: MarketModality | 'unknown' | null;
+    execution_state?: TradeExecutionState | null;
     asset: string;
     direction: TradeRecord['direction'];
     amount: number;
@@ -480,18 +635,27 @@ export function listTrades(userKey: string, limit = 100): TradeRecord[] {
     close_price: number | null;
     status: TradeRecord['status'];
     profit: number;
+    payout_amount?: number | null;
     payout_percent: number | null;
     confidence_score: number;
     indicators_json: string;
     rejection_reason: string | null;
     rejection_category?: RejectionCategory | null;
     raw_broker_response?: string | null;
+    balance_before?: number | null;
+    balance_after?: number | null;
+    expected_expires_at?: number | null;
+    reconciliation_note?: string | null;
     opened_at: number;
     closed_at: number | null;
   }>;
   return rows.map((r) => ({
     id: r.id,
     brokerOrderId: r.broker_order_id,
+    brokerPositionId: r.broker_position_id ?? null,
+    clientOrderKey: r.client_order_key ?? null,
+    modality: r.modality ?? null,
+    executionState: r.execution_state ?? inferExecutionStateFromStatus(r.status),
     asset: r.asset,
     direction: r.direction,
     amount: r.amount,
@@ -501,15 +665,32 @@ export function listTrades(userKey: string, limit = 100): TradeRecord[] {
     closePrice: r.close_price,
     status: r.status,
     profit: r.profit,
+    payoutAmount: r.payout_amount ?? null,
     payoutPercent: r.payout_percent,
     confidenceScore: r.confidence_score,
     confirmedIndicators: JSON.parse(r.indicators_json) as string[],
     rejectionReason: r.rejection_reason,
     rejectionCategory: r.rejection_category ?? null,
     rawBrokerResponse: r.raw_broker_response ?? null,
+    balanceBefore: r.balance_before ?? null,
+    balanceAfter: r.balance_after ?? null,
+    expectedExpiresAt: r.expected_expires_at ?? null,
+    reconciliationNote: r.reconciliation_note ?? null,
     openedAt: r.opened_at,
     closedAt: r.closed_at,
   }));
+}
+
+export function findTradeByBrokerId(userKey: string, brokerId: string): TradeRecord | null {
+  const clean = String(brokerId).replace(/^#/, '').trim();
+  if (!clean) return null;
+  return (
+    listTrades(userKey, 200).find(
+      (t) =>
+        (t.brokerOrderId && String(t.brokerOrderId).trim() === clean) ||
+        (t.brokerPositionId && String(t.brokerPositionId).trim() === clean),
+    ) ?? null
+  );
 }
 
 export function insertEventLog(userKey: string, event: EventLogItem): void {
@@ -547,8 +728,9 @@ export function insertAnalysisHistory(userKey: string, item: AnalysisHistoryItem
       id, user_key, asset, timeframe_seconds, duration_minutes, direction,
       confidence_score, market_state, command_model, candle_strength, payout_percent,
       patterns_json, lots_defenses_summary, confluences_summary,
+      zone_type, pattern_type, profit,
       explanation_summary, trade_id, outcome, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   stmt.run(
     item.id,
@@ -565,6 +747,9 @@ export function insertAnalysisHistory(userKey: string, item: AnalysisHistoryItem
     JSON.stringify(item.patternsIdentified ?? []),
     item.lotsDefensesSummary ?? '',
     item.confluencesSummary ?? '',
+    item.zoneType ?? null,
+    item.patternType ?? null,
+    item.profit ?? 0,
     item.explanationSummary,
     item.tradeId,
     item.outcome,
@@ -575,7 +760,13 @@ export function insertAnalysisHistory(userKey: string, item: AnalysisHistoryItem
 export function updateAnalysisOutcomeByTradeId(
   tradeId: string,
   outcome: AnalysisHistoryItem['outcome'],
+  profit?: number,
 ): void {
+  if (typeof profit === 'number' && Number.isFinite(profit)) {
+    const stmt = db.prepare('UPDATE analysis_history SET outcome = ?, profit = ? WHERE trade_id = ?');
+    stmt.run(outcome, profit, tradeId);
+    return;
+  }
   const stmt = db.prepare('UPDATE analysis_history SET outcome = ? WHERE trade_id = ?');
   stmt.run(outcome, tradeId);
 }
@@ -598,6 +789,9 @@ export function listAnalysisHistory(userKey: string, limit = 100): AnalysisHisto
     patterns_json?: string;
     lots_defenses_summary?: string;
     confluences_summary?: string;
+    zone_type?: string | null;
+    pattern_type?: string | null;
+    profit?: number | null;
     explanation_summary: string;
     trade_id: string | null;
     outcome: AnalysisHistoryItem['outcome'];
@@ -624,6 +818,9 @@ export function listAnalysisHistory(userKey: string, limit = 100): AnalysisHisto
       candleStrength: r.candle_strength || 'VELA_MODERADA',
       payoutPercent: r.payout_percent ?? null,
       patternsIdentified: parsedPatterns,
+      patternType: r.pattern_type ?? undefined,
+      zoneType: r.zone_type ?? undefined,
+      profit: r.profit ?? 0,
       lotsDefensesSummary: r.lots_defenses_summary || '',
       confluencesSummary: r.confluences_summary || '',
       explanationSummary: r.explanation_summary,
@@ -689,6 +886,91 @@ export function getPatternPerformanceStats(userKey: string): PatternPerformanceS
     })
     .sort((a, b) => b.executedTrades - a.executedTrades || b.totalSignals - a.totalSignals)
     .slice(0, 40);
+}
+
+export function getPriceActionLearningStats(userKey: string): PriceActionLearningStat[] {
+  const stmt = db.prepare(`
+    SELECT
+      ah.asset AS asset,
+      ah.timeframe_seconds AS timeframe_seconds,
+      COALESCE(ah.pattern_type, ah.command_model, 'GERAL') AS pattern_type,
+      ah.direction AS direction,
+      COALESCE(ah.zone_type, 'GERAL') AS zone_type,
+      ah.market_state AS market_condition,
+      ah.duration_minutes AS duration_minutes,
+      ah.outcome AS outcome,
+      COALESCE(t.profit, ah.profit, 0) AS profit
+    FROM analysis_history ah
+    LEFT JOIN trades t ON t.id = ah.trade_id
+    WHERE ah.user_key = ?
+      AND ah.direction IN ('CALL', 'PUT')
+      AND ah.outcome IN ('WIN', 'LOSS', 'EQUAL')
+    ORDER BY ah.created_at DESC
+    LIMIT 1000
+  `);
+  const rows = stmt.all(userKey) as Array<{
+    asset: string;
+    timeframe_seconds: number;
+    pattern_type: string;
+    direction: TradeDirection;
+    zone_type: string;
+    market_condition: string;
+    duration_minutes: number;
+    outcome: 'WIN' | 'LOSS' | 'EQUAL';
+    profit: number;
+  }>;
+
+  const buckets = new Map<string, PriceActionLearningStat>();
+  for (const r of rows) {
+    const key = [
+      r.asset,
+      r.timeframe_seconds,
+      r.pattern_type,
+      r.direction,
+      r.zone_type,
+      r.market_condition,
+      r.duration_minutes,
+    ].join('::');
+
+    let cur = buckets.get(key);
+    if (!cur) {
+      cur = {
+        asset: r.asset,
+        timeframeSeconds: r.timeframe_seconds,
+        patternType: r.pattern_type,
+        direction: r.direction,
+        zoneType: r.zone_type,
+        marketCondition: r.market_condition,
+        durationMinutes: r.duration_minutes,
+        tradesCount: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        winRatePercent: null,
+        netProfit: 0,
+        sampleAdequate: false,
+      };
+      buckets.set(key, cur);
+    }
+
+    cur.tradesCount += 1;
+    if (r.outcome === 'WIN') cur.wins += 1;
+    else if (r.outcome === 'LOSS') cur.losses += 1;
+    else cur.draws += 1;
+    cur.netProfit = Number((cur.netProfit + (Number.isFinite(r.profit) ? r.profit : 0)).toFixed(2));
+  }
+
+  return Array.from(buckets.values())
+    .map((b) => {
+      const decided = b.wins + b.losses;
+      return {
+        ...b,
+        winRatePercent: decided > 0 ? Number(((b.wins / decided) * 100).toFixed(1)) : null,
+        sampleAdequate: decided >= 30,
+      };
+    })
+    .sort((a, b) => b.tradesCount - a.tradesCount || b.netProfit - a.netProfit)
+    .slice(0, 60);
 }
 
 export function insertBlockedOperation(userKey: string, record: BlockedOperationRecord): void {
@@ -890,6 +1172,7 @@ export function listForexPositions(userKey: string, limit = 100): ForexPositionR
 }
 
 const STRATEGY_LABELS: Record<ConcreteStrategyId, string> = {
+  MHI: 'MHI — Método da Hora de Início',
   LOGICA_DO_PRECO: 'A Lógica do Preço',
   PRIMEIRO_REGISTO: 'Primeiro Registo',
   DUPLA_POSICAO: 'Dupla Posição',
@@ -1087,6 +1370,265 @@ export function getStrategyPerformanceMetrics(userKey: string): StrategyPerforma
     })
     .sort((a, b) => (b.winRatePercent ?? -1) - (a.winRatePercent ?? -1) || b.wins - a.wins);
 }
+
+export function getAssetPerformanceMetrics(userKey: string): AssetPerformanceMetric[] {
+  const rows = listTrades(userKey, 400);
+  const buckets = new Map<
+    string,
+    {
+      asset: string;
+      wins: number;
+      losses: number;
+      draws: number;
+      rejected: number;
+      netProfit: number;
+    }
+  >();
+
+  for (const r of rows) {
+    let b = buckets.get(r.asset);
+    if (!b) {
+      b = {
+        asset: r.asset,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        rejected: 0,
+        netProfit: 0,
+      };
+      buckets.set(r.asset, b);
+    }
+    if (r.status === 'WIN') {
+      b.wins += 1;
+      b.netProfit += r.profit;
+    } else if (r.status === 'LOSS') {
+      b.losses += 1;
+      b.netProfit += r.profit;
+    } else if (r.status === 'EQUAL') {
+      b.draws += 1;
+    } else if (r.status === 'REJECTED') {
+      b.rejected += 1;
+    }
+  }
+
+  return Array.from(buckets.values())
+    .map((b) => {
+      const settledTrades = b.wins + b.losses + b.draws;
+      const decided = b.wins + b.losses;
+      return {
+        asset: b.asset,
+        settledTrades,
+        wins: b.wins,
+        losses: b.losses,
+        draws: b.draws,
+        rejected: b.rejected,
+        winRatePercent: decided > 0 ? Number(((b.wins / decided) * 100).toFixed(1)) : null,
+        netProfit: Number(b.netProfit.toFixed(2)),
+      };
+    })
+    .sort((a, b) => (b.winRatePercent ?? -1) - (a.winRatePercent ?? -1) || b.netProfit - a.netProfit);
+}
+
+export function recordMhiOpportunity(
+  userKey: string,
+  params: {
+    asset: string;
+    timeframeSeconds: number;
+    cycleStartSec: number;
+    sequenceTag: string;
+    direction: TradeDirection;
+    confidenceScore: number;
+  },
+): void {
+  const stmt = db.prepare(`
+    INSERT INTO mhi_telemetry (
+      id, user_key, trade_id, asset, timeframe_seconds, cycle_start_sec,
+      sequence_tag, direction, confidence_score, executed, outcome, profit, created_at
+    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, 'NOT_EXECUTED', 0, ?)
+    ON CONFLICT(user_key, asset, timeframe_seconds, cycle_start_sec) DO UPDATE SET
+      sequence_tag = excluded.sequence_tag,
+      direction = excluded.direction,
+      confidence_score = MAX(mhi_telemetry.confidence_score, excluded.confidence_score)
+  `);
+  stmt.run(
+    crypto.randomUUID(),
+    userKey,
+    params.asset,
+    params.timeframeSeconds,
+    params.cycleStartSec,
+    params.sequenceTag,
+    params.direction,
+    params.confidenceScore,
+    Date.now(),
+  );
+}
+
+export function markMhiTradeExecution(
+  userKey: string,
+  params: {
+    tradeId: string;
+    asset: string;
+    timeframeSeconds: number;
+    cycleStartSec: number;
+    sequenceTag: string;
+    direction: TradeDirection;
+    confidenceScore: number;
+    outcome: 'PENDING' | 'REJECTED';
+  },
+): void {
+  const executed = params.outcome === 'PENDING' ? 1 : 0;
+  const stmt = db.prepare(`
+    INSERT INTO mhi_telemetry (
+      id, user_key, trade_id, asset, timeframe_seconds, cycle_start_sec,
+      sequence_tag, direction, confidence_score, executed, outcome, profit, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    ON CONFLICT(user_key, asset, timeframe_seconds, cycle_start_sec) DO UPDATE SET
+      trade_id = excluded.trade_id,
+      executed = excluded.executed,
+      outcome = excluded.outcome,
+      confidence_score = excluded.confidence_score
+  `);
+  stmt.run(
+    crypto.randomUUID(),
+    userKey,
+    params.tradeId,
+    params.asset,
+    params.timeframeSeconds,
+    params.cycleStartSec,
+    params.sequenceTag,
+    params.direction,
+    params.confidenceScore,
+    executed,
+    params.outcome,
+    Date.now(),
+  );
+}
+
+export function updateMhiOutcomeByTradeId(
+  tradeId: string,
+  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED',
+  profit: number,
+): void {
+  const stmt = db.prepare(`
+    UPDATE mhi_telemetry
+    SET outcome = ?, profit = ?, executed = CASE WHEN ? = 'REJECTED' THEN 0 ELSE 1 END
+    WHERE trade_id = ?
+  `);
+  stmt.run(outcome, profit, outcome, tradeId);
+}
+
+function formatMhiTimeframeKey(tfSeconds: number): string {
+  if (tfSeconds >= 3600 && tfSeconds % 3600 === 0) {
+    return `H${tfSeconds / 3600}`;
+  }
+  return `M${Math.max(1, Math.round(tfSeconds / 60))}`;
+}
+
+export function getMhiStats(userKey: string): MhiStats {
+  const stmt = db.prepare(`
+    SELECT asset, timeframe_seconds, sequence_tag, executed, outcome, profit
+    FROM mhi_telemetry
+    WHERE user_key = ?
+    ORDER BY created_at DESC
+    LIMIT 1000
+  `);
+  const rows = stmt.all(userKey) as Array<{
+    asset: string;
+    timeframe_seconds: number;
+    sequence_tag: string;
+    executed: number;
+    outcome: string;
+    profit: number;
+  }>;
+
+  let opportunitiesIdentified = 0;
+  let executedTrades = 0;
+  let wins = 0;
+  let losses = 0;
+  let draws = 0;
+  let netProfit = 0;
+
+  const mapByAsset = new Map<string, MhiPerformanceBucket>();
+  const mapByTimeframe = new Map<string, MhiPerformanceBucket>();
+  const mapBySequence = new Map<string, MhiPerformanceBucket>();
+
+  const bump = (
+    map: Map<string, MhiPerformanceBucket>,
+    key: string,
+    row: { executed: number; outcome: string; profit: number },
+  ) => {
+    let b = map.get(key);
+    if (!b) {
+      b = {
+        key,
+        opportunities: 0,
+        executedTrades: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        winRatePercent: null,
+        netProfit: 0,
+      };
+      map.set(key, b);
+    }
+    b.opportunities += 1;
+    if (row.executed === 1) b.executedTrades += 1;
+    if (row.outcome === 'WIN') {
+      b.wins += 1;
+      b.netProfit += row.profit;
+    } else if (row.outcome === 'LOSS') {
+      b.losses += 1;
+      b.netProfit += row.profit;
+    } else if (row.outcome === 'EQUAL') {
+      b.draws += 1;
+    }
+  };
+
+  for (const r of rows) {
+    opportunitiesIdentified += 1;
+    if (r.executed === 1) executedTrades += 1;
+    if (r.outcome === 'WIN') {
+      wins += 1;
+      netProfit += r.profit;
+    } else if (r.outcome === 'LOSS') {
+      losses += 1;
+      netProfit += r.profit;
+    } else if (r.outcome === 'EQUAL') {
+      draws += 1;
+    }
+
+    bump(mapByAsset, r.asset, r);
+    bump(mapByTimeframe, formatMhiTimeframeKey(r.timeframe_seconds), r);
+    bump(mapBySequence, r.sequence_tag, r);
+  }
+
+  const finalize = (map: Map<string, MhiPerformanceBucket>): MhiPerformanceBucket[] =>
+    Array.from(map.values())
+      .map((b) => {
+        const decided = b.wins + b.losses;
+        return {
+          ...b,
+          winRatePercent: decided > 0 ? Number(((b.wins / decided) * 100).toFixed(1)) : null,
+          netProfit: Number(b.netProfit.toFixed(2)),
+        };
+      })
+      .sort((a, b) => b.executedTrades - a.executedTrades || b.opportunities - a.opportunities);
+
+  const decidedTotal = wins + losses;
+  return {
+    opportunitiesIdentified,
+    executedTrades,
+    wins,
+    losses,
+    draws,
+    winRatePercent: decidedTotal > 0 ? Number(((wins / decidedTotal) * 100).toFixed(1)) : null,
+    netProfit: Number(netProfit.toFixed(2)),
+    byAsset: finalize(mapByAsset),
+    byTimeframe: finalize(mapByTimeframe),
+    bySequence: finalize(mapBySequence),
+  };
+}
+
 
 
 
