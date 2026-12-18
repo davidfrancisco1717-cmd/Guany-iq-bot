@@ -15,6 +15,13 @@ export const FIXED_EXPIRATIONS = [
   { minutes: 60, label: '1 hora', shortLabel: '1 hora' },
 ] as const;
 
+export const FOREX_TIMEFRAMES = [
+  { seconds: 60, label: 'M1', description: 'M1 (1 minuto)' },
+  { seconds: 300, label: 'M5', description: 'M5 (5 minutos)' },
+  { seconds: 900, label: 'M15', description: 'M15 (15 minutos)' },
+  { seconds: 3600, label: 'H1', description: 'H1 (1 hora)' },
+] as const;
+
 export function formatTimeframeLabel(timeframeSeconds: number): string {
   if (timeframeSeconds >= 3600 && timeframeSeconds % 3600 === 0) {
     return `H${timeframeSeconds / 3600}`;

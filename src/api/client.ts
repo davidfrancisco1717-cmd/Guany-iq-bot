@@ -3,14 +3,28 @@ import type {
   BacktestReport,
   BotConfig,
   BrokerId,
+  CatalogCategory,
+  CatalogEntry,
+  CatalogStrategySummary,
   KnowledgeConceptEntry,
+  MarketCategory,
+  MarketType,
   PatternPerformanceStat,
   SessionSnapshot,
   StrategyId,
   SyncStatus,
   TradeRecord,
-  TradingEngineMode,
 } from '../../shared/types.ts';
+
+export class ApiControlError extends Error {
+  readonly snapshot?: SessionSnapshot;
+
+  constructor(message: string, snapshot?: SessionSnapshot) {
+    super(message);
+    this.name = 'ApiControlError';
+    this.snapshot = snapshot;
+  }
+}
 
 export interface LoginResponse {
   status: 'SUCCESS' | '2FA_REQUIRED' | 'FAILED';
@@ -39,9 +53,16 @@ class ApiClient {
     this.token = token;
     if (typeof window === 'undefined') return;
     try {
-      if (token && persist) {
-        window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+      if (token) {
+        // Always keep in sessionStorage so page refreshes preserve live session & market state
+        window.sessionStorage.setItem(SESSION_STORAGE_KEY, token);
+        if (persist) {
+          window.localStorage.setItem(SESSION_STORAGE_KEY, token);
+        } else {
+          window.localStorage.removeItem(SESSION_STORAGE_KEY);
+        }
       } else {
+        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
         window.localStorage.removeItem(SESSION_STORAGE_KEY);
       }
     } catch {
@@ -52,9 +73,15 @@ class ApiClient {
   restoreStoredToken(): string | null {
     if (typeof window === 'undefined') return null;
     try {
+      const sessionSaved = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (sessionSaved && sessionSaved.trim()) {
+        this.token = sessionSaved.trim();
+        return this.token;
+      }
       const saved = window.localStorage.getItem(SESSION_STORAGE_KEY);
       if (saved && saved.trim()) {
         this.token = saved.trim();
+        window.sessionStorage.setItem(SESSION_STORAGE_KEY, this.token);
         return this.token;
       }
     } catch {
@@ -67,6 +94,7 @@ class ApiClient {
     this.token = null;
     if (typeof window === 'undefined') return;
     try {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
       window.localStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
       // ignore storage errors
@@ -97,7 +125,12 @@ class ApiClient {
     const res = await fetch(url, { ...options, headers });
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      throw new Error(typeof data.error === 'string' ? data.error : `Erro HTTP ${res.status}`);
+      const msg = typeof data.error === 'string' ? data.error : `Erro HTTP ${res.status}`;
+      const snapshot =
+        data.snapshot && typeof data.snapshot === 'object'
+          ? (data.snapshot as SessionSnapshot)
+          : undefined;
+      throw new ApiControlError(msg, snapshot);
     }
     return data as T;
   }
@@ -213,13 +246,20 @@ class ApiClient {
     });
   }
 
+  async selectMarket(market: MarketType): Promise<SessionSnapshot> {
+    return this.request<SessionSnapshot>('/api/market/select', {
+      method: 'POST',
+      body: JSON.stringify({ market }),
+    });
+  }
+
   async controlBot(
     action: 'start' | 'pause' | 'stop' | 'emergency_stop',
-    engine?: TradingEngineMode,
+    market?: MarketType,
   ): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/bot/control', {
       method: 'POST',
-      body: JSON.stringify({ action, engine }),
+      body: JSON.stringify({ action, ...(market ? { market } : {}) }),
     });
   }
 
@@ -244,10 +284,10 @@ class ApiClient {
     });
   }
 
-  async analyzeAsset(asset: string, engine?: TradingEngineMode): Promise<SessionSnapshot> {
+  async analyzeAsset(asset: string, market?: MarketType): Promise<SessionSnapshot> {
     return this.request<SessionSnapshot>('/api/market/analyze', {
       method: 'POST',
-      body: JSON.stringify({ asset, engine }),
+      body: JSON.stringify({ asset, ...(market ? { market } : {}) }),
     });
   }
 
@@ -259,6 +299,27 @@ class ApiClient {
   async getPatternStats(): Promise<PatternPerformanceStat[]> {
     const res = await this.request<{ stats: PatternPerformanceStat[] }>('/api/logic/stats');
     return res.stats;
+  }
+
+  async getCatalog(filters?: {
+    strategyId?: string;
+    asset?: string;
+    marketCategory?: MarketCategory;
+    timeframeSeconds?: number;
+    category?: CatalogCategory;
+    limit?: number;
+  }): Promise<{ entries: CatalogEntry[]; summary: CatalogStrategySummary[] }> {
+    const params = new URLSearchParams();
+    if (filters?.strategyId) params.set('strategyId', filters.strategyId);
+    if (filters?.asset) params.set('asset', filters.asset);
+    if (filters?.marketCategory) params.set('marketCategory', filters.marketCategory);
+    if (filters?.timeframeSeconds !== undefined) params.set('timeframeSeconds', String(filters.timeframeSeconds));
+    if (filters?.category) params.set('category', filters.category);
+    if (filters?.limit !== undefined) params.set('limit', String(filters.limit));
+    const qs = params.toString();
+    return this.request<{ entries: CatalogEntry[]; summary: CatalogStrategySummary[] }>(
+      `/api/catalog${qs ? `?${qs}` : ''}`,
+    );
   }
 
   async runBacktest(params?: {
@@ -316,20 +377,51 @@ class ApiClient {
     let closed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let lastMessageAt = Date.now();
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
 
     const connect = () => {
       if (closed || !this.token) return;
+      clearHeartbeat();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(this.token)}`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {
+        lastMessageAt = Date.now();
         if (!closed && onConnect) {
           onConnect();
         }
+        clearHeartbeat();
+        heartbeatTimer = window.setInterval(() => {
+          if (closed || !ws) return;
+          if (Date.now() - lastMessageAt > 35_000) {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              // ignore
+            }
+          }
+        }, 15_000);
       };
 
       ws.onmessage = (evt) => {
+        lastMessageAt = Date.now();
         try {
           const msg = JSON.parse(String(evt.data)) as { type: string; data: unknown };
           if (msg.type === 'snapshot') {
@@ -342,7 +434,18 @@ class ApiClient {
         }
       };
 
+      ws.onerror = () => {
+        if (!closed && ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
       ws.onclose = () => {
+        clearHeartbeat();
         if (!closed) {
           onDisconnect();
           retryTimer = window.setTimeout(connect, 2500);
@@ -354,6 +457,7 @@ class ApiClient {
 
     return () => {
       closed = true;
+      clearHeartbeat();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (ws) {
         try {

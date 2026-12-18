@@ -265,7 +265,7 @@ interface ModalityCooldownEntry {
 
 export class IQOptionClient extends EventEmitter implements BrokerClient {
   readonly brokerId: BrokerId = 'IQ_OPTION';
-  readonly brokerLabel = 'IQ Option';
+  readonly brokerLabel: string = 'IQ Option';
   private readonly wsUrl: string;
   private ws: WebSocket | null = null;
   private ssid: string | null = null;
@@ -287,6 +287,8 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
   private requestSeq = 1;
   private reconnectAttempts = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private livenessTimer: NodeJS.Timeout | null = null;
+  private lastIncomingMessageAt = 0;
   private manualClose = false;
   private dynamicActivesByName = new Map<string, ActiveDefinition>();
   private dynamicActivesById = new Map<number, ActiveDefinition>();
@@ -576,6 +578,11 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.livenessTimer) {
+      clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+    this.lastIncomingMessageAt = 0;
     this.subscribedCandles.clear();
     this.initAssetsCache.clear();
     this.assetSchedules.clear();
@@ -677,6 +684,44 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       }, 12000);
 
       ws.on('open', () => {
+        this.lastIncomingMessageAt = Date.now();
+        if (this.livenessTimer) {
+          clearInterval(this.livenessTimer);
+          this.livenessTimer = null;
+        }
+        this.livenessTimer = setInterval(() => {
+          if (this.manualClose || this.ws !== ws) return;
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const silentMs = Date.now() - this.lastIncomingMessageAt;
+          if (silentMs > 40_000) {
+            this.emit(
+              'brokerError',
+              `WebSocket IQ Option sem resposta há ${Math.round(silentMs / 1000)}s — a forçar reconexão.`,
+            );
+            try {
+              ws.terminate();
+            } catch {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+            }
+            return;
+          }
+          if (silentMs > 18_000 && this.status === 'CONNECTED') {
+            try {
+              this.sendRaw(
+                'sendMessage',
+                { name: 'get-balances', version: '1.0' },
+                this.nextRequestId('keepalive'),
+              );
+            } catch {
+              // ignore keepalive send error
+            }
+          }
+        }, 10_000);
+
         if (!settled) {
           settled = true;
           clearTimeout(timeout);
@@ -685,6 +730,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       });
 
       ws.on('message', (raw) => {
+        this.lastIncomingMessageAt = Date.now();
         this.handleMessage(raw.toString());
       });
 
@@ -699,6 +745,10 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       });
 
       ws.on('close', () => {
+        if (this.livenessTimer) {
+          clearInterval(this.livenessTimer);
+          this.livenessTimer = null;
+        }
         for (const [reqId, w] of this.orderWaiters.entries()) {
           clearTimeout(w.timer);
           this.orderWaiters.delete(reqId);
@@ -1312,12 +1362,32 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     const digitalSupportsRequested = digitalSupportedExps.includes(durationMinutes);
 
     if (requiredType === 'turbo' && turboActuallyOpen && turboSupportsRequested) {
+      const turboPayout = info.turboPayoutPercent ?? info.payoutPercent;
+      if (turboPayout !== null && turboPayout <= 0) {
+        return {
+          asset: cleanAsset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `ATIVO SUSPENSO: payout Turbo de ${cleanAsset} encontra-se a 0% neste momento.`,
+          rejectionCategory: 'ASSET_SUSPENDED',
+          optionType: 'turbo',
+          payoutPercent: turboPayout,
+          checkedAt: now,
+          activeId: info.turboActiveId ?? info.id,
+          assetInfo: info,
+        };
+      }
+      const effectiveDeadtime = Math.min(58, turboDeadtimeSec + 3);
       const { expTimestamp, optionTypeId } = computeExpirationTime(
         serverNowSec,
         durationMinutes,
-        turboDeadtimeSec,
+        effectiveDeadtime,
       );
-      if (optionTypeId !== 3 || !Number.isFinite(expTimestamp) || expTimestamp - serverNowSec <= turboDeadtimeSec) {
+      if (
+        optionTypeId !== 3 ||
+        !Number.isFinite(expTimestamp) ||
+        expTimestamp - serverNowSec <= turboDeadtimeSec + 2
+      ) {
         return {
           asset: cleanAsset,
           available: false,
@@ -1325,7 +1395,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           reason: `JANELA DE ENTRADA EXPIRADA em ${cleanAsset}: tempo restante insuficiente antes do encerramento Turbo (${durationMinutes} min · cutoff ${turboDeadtimeSec}s).`,
           rejectionCategory: 'ENTRY_WINDOW_EXPIRED',
           optionType: 'turbo',
-          payoutPercent: info.turboPayoutPercent ?? info.payoutPercent,
+          payoutPercent: turboPayout,
           checkedAt: now,
           activeId: info.turboActiveId ?? info.id,
           deadtimeSeconds: turboDeadtimeSec,
@@ -1743,6 +1813,11 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       digitalPayoutPercent: digitalOpen ? (existing?.digitalPayoutPercent ?? null) : null,
       supportedModalities: modalities,
       otc,
+      scheduleOpenNow: existing?.scheduleOpenNow,
+      isListed: true,
+      purchasableNow: stillOpenOption,
+      cooldownUntil: Date.now() + MODALITY_COOLDOWN_MS,
+      lastRejectionReason: reason,
       binarySupported: stillOpenOption,
       cfdSupported: existing?.cfdSupported,
       cfdAvailabilityStatus: existing?.cfdAvailabilityStatus,
@@ -2145,10 +2220,12 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       (modality === 'turbo'
         ? Math.min(55, Math.max(5, cachedInfo?.turboDeadtimeSeconds ?? 30))
         : (cachedInfo?.binaryDeadtimeSeconds ?? 300));
+    const effectiveDeadtimeSec =
+      modality === 'turbo' ? Math.min(58, deadtimeSec + 3) : deadtimeSec;
     const { expTimestamp, optionTypeId } = computeExpirationTime(
       this.getServerTimestampSec(),
       params.durationMinutes,
-      deadtimeSec,
+      effectiveDeadtimeSec,
     );
     const reqId = this.nextRequestId('buy');
 
@@ -2744,9 +2821,16 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       }
     }
 
-    const openPriceRaw = Number(p.open_quote ?? rawEvent?.value ?? p.value ?? NaN);
+    const openPriceRaw = Number(p.open_quote ?? rawEvent?.open_value ?? rawEvent?.open_quote ?? rawEvent?.value ?? p.value ?? NaN);
     const closePriceRaw = Number(
-      p.close_quote ?? rawEvent?.end_value ?? rawEvent?.close_value ?? p.close_value ?? NaN,
+      p.close_quote ??
+        rawEvent?.close_quote ??
+        rawEvent?.end_value ??
+        rawEvent?.expiration_value ??
+        rawEvent?.close_value ??
+        p.close_value ??
+        rawEvent?.closed_value ??
+        NaN,
     );
     const openedAtMs = this.normalizeEpochMs(
       p.open_time ?? p.created_at ?? rawEvent?.created ?? rawEvent?.open_time,
@@ -2909,18 +2993,38 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     if (name === 'candles' && msg && typeof msg === 'object') {
       const body = msg as Record<string, unknown>;
       const rawCandles = Array.isArray(body.candles) ? body.candles : [];
-      const candles: Candle[] = rawCandles
-        .map((c: Record<string, unknown>) => ({
+      const dedup = new Map<number, Candle>();
+      for (const c of rawCandles as Array<Record<string, unknown>>) {
+        const from = Number(c.from || 0);
+        const to = Number(c.to || 0);
+        const open = Number(c.open || 0);
+        const close = Number(c.close || 0);
+        const min = Number(c.min || 0);
+        const max = Number(c.max || 0);
+        const volume = Number(c.volume || 0);
+        if (
+          !Number.isFinite(from) ||
+          from <= 0 ||
+          !Number.isFinite(open) ||
+          !Number.isFinite(close) ||
+          !Number.isFinite(min) ||
+          !Number.isFinite(max) ||
+          min > max
+        ) {
+          continue;
+        }
+        dedup.set(from, {
           id: Number(c.id || 0),
-          from: Number(c.from || 0),
-          to: Number(c.to || 0),
-          open: Number(c.open || 0),
-          close: Number(c.close || 0),
-          min: Number(c.min || 0),
-          max: Number(c.max || 0),
-          volume: Number(c.volume || 0),
-        }))
-        .sort((a, b) => a.from - b.from);
+          from,
+          to: Number.isFinite(to) && to > 0 ? to : from,
+          open,
+          close,
+          min,
+          max,
+          volume: Number.isFinite(volume) ? volume : 0,
+        });
+      }
+      const candles = Array.from(dedup.values()).sort((a, b) => a.from - b.from);
 
       const waiter = this.candleHistoryWaiters.get(reqId);
       if (waiter) {
@@ -3009,8 +3113,14 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
               waiter.asset,
               details.summary,
               waiter.durationMinutes,
-              details.category === 'ASSET_CLOSED' ? 'ASSET_CLOSED' : 'ASSET_SUSPENDED',
+              details.category === 'ASSET_CLOSED'
+                ? 'ASSET_CLOSED'
+                : details.category === 'DEADTIME_ACTIVE' || details.category === 'ENTRY_WINDOW_EXPIRED'
+                  ? 'DEADTIME_ACTIVE'
+                  : 'ASSET_SUSPENDED',
             );
+            // Force background refresh so all asset availability/schedules stay aligned after any rejection
+            void this.refreshInitializationData(true).catch(() => {});
           }
           waiter.resolve({
             success: false,
@@ -3088,19 +3198,24 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : null;
         const closedAtMs =
           this.normalizeEpochMs(body.close_time ?? body.expired ?? body.expiration) ?? Date.now();
-        const openPrice = body.open_value !== undefined && Number.isFinite(Number(body.open_value))
-          ? Number(body.open_value)
-          : body.open_quote !== undefined && Number.isFinite(Number(body.open_quote))
-            ? Number(body.open_quote)
-            : null;
-        const closePrice =
-          body.end_value !== undefined && Number.isFinite(Number(body.end_value))
-            ? Number(body.end_value)
-            : body.value !== undefined && Number.isFinite(Number(body.value))
-              ? Number(body.value)
-              : body.close_value !== undefined && Number.isFinite(Number(body.close_value))
-                ? Number(body.close_value)
-                : null;
+        const openPriceCandidates = [body.open_value, body.open_quote, body.value, body.strike];
+        const openPriceNum = openPriceCandidates.find(
+          (v) => v !== undefined && v !== null && Number.isFinite(Number(v)) && Number(v) > 0,
+        );
+        const openPrice = openPriceNum !== undefined ? Number(openPriceNum) : null;
+
+        const closePriceCandidates = [
+          body.close_quote,
+          body.end_value,
+          body.expiration_value,
+          body.close_value,
+          body.closed_value,
+          body.exit_quote,
+        ];
+        const closePriceNum = closePriceCandidates.find(
+          (v) => v !== undefined && v !== null && Number.isFinite(Number(v)) && Number(v) > 0,
+        );
+        const closePrice = closePriceNum !== undefined ? Number(closePriceNum) : null;
         const linkedIds = Array.from(new Set([orderId, positionId || ''].filter(Boolean)));
 
         let status: OrderSettlement['status'] | null = null;
@@ -4058,6 +4173,15 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         supportedModalities: modalities,
         otc,
         scheduleOpenNow: dig?.scheduleOpen ?? existing?.scheduleOpenNow,
+        isListed: true,
+        purchasableNow: anyOptionOpen,
+        cooldownUntil: turboCooldown?.until ?? binaryCooldown?.until ?? digitalCooldown?.until ?? null,
+        lastRejectionReason:
+          turboCooldown?.reason ??
+          binaryCooldown?.reason ??
+          digitalCooldown?.reason ??
+          existing?.lastRejectionReason ??
+          null,
         binarySupported: anyOptionOpen,
         cfdSupported: Boolean(cfd?.available),
         cfdAvailabilityStatus: cfd ? cfd.status : this.cfdFetchedAt > 0 ? 'UNAVAILABLE' : 'UNKNOWN',
@@ -4179,7 +4303,19 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const suspended = Boolean(activeObj.is_suspended ?? activeObj.suspended);
         const sched = this.isScheduleOpen(activeObj.schedule);
         const cooldown = this.getActiveCooldown(entryKey, optionKey);
-        const enabled = flagEnabled && !suspended && (!sched.hasSchedule || sched.openNow) && !cooldown;
+
+        const optionMeta = activeObj.option as Record<string, Record<string, unknown>> | undefined;
+        const commission = Number(optionMeta?.profit?.commission ?? 0);
+        const optionExplicitDisabled =
+          optionMeta && typeof optionMeta.enabled === 'boolean' ? optionMeta.enabled === false : false;
+        const rawPayout = Number.isFinite(commission) ? Math.max(0, Math.round(100 - commission)) : 0;
+        const payoutUsable = !optionExplicitDisabled && rawPayout > 0;
+        const enabled =
+          flagEnabled &&
+          !suspended &&
+          payoutUsable &&
+          (!sched.hasSchedule || sched.openNow) &&
+          !cooldown;
 
         const alreadyOpenForModality =
           optionKey === 'turbo' ? existing.turboOpen === true : existing.binaryOpen === true;
@@ -4195,9 +4331,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           [optionKey]: activeObj.schedule,
         });
 
-        const optionMeta = activeObj.option as Record<string, Record<string, unknown>> | undefined;
-        const commission = Number(optionMeta?.profit?.commission ?? 0);
-        const payout = enabled ? Math.max(0, Math.round(100 - commission)) : null;
+        const payout = enabled ? rawPayout : null;
 
         const minBet = parsePositiveNumber(
           activeObj.minimal_bet ?? activeObj.min_bet ?? optionMeta?.minimal_bet,
@@ -4206,13 +4340,14 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           activeObj.maximal_bet ?? activeObj.max_bet ?? optionMeta?.maximal_bet,
         );
         const deadtime = extractDeadtimeSeconds(activeObj, optionMeta);
-        const modStatus: 'OPEN' | 'CLOSED' | 'SUSPENDED' = suspended
-          ? 'SUSPENDED'
-          : !flagEnabled || !sched.openNow
-            ? 'CLOSED'
-            : cooldown
-              ? 'SUSPENDED'
-              : 'OPEN';
+        const modStatus: 'OPEN' | 'CLOSED' | 'SUSPENDED' =
+          suspended || !payoutUsable
+            ? 'SUSPENDED'
+            : !flagEnabled || !sched.openNow
+              ? 'CLOSED'
+              : cooldown
+                ? 'SUSPENDED'
+                : 'OPEN';
 
         if (optionKey === 'turbo') {
           existing.turboOpen = enabled;

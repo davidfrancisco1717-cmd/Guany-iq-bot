@@ -1,18 +1,21 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react';
+import { normalizeMarketType } from '../../shared/market.ts';
 import type {
   AccountMode,
   BotConfig,
+  CentralExecutionState,
+  MarketType,
   SessionSnapshot,
-  TradingEngineMode,
 } from '../../shared/types.ts';
-import { apiClient } from '../api/client.ts';
+import { ApiControlError, apiClient } from '../api/client.ts';
 import { formatExpirationLabel } from '../utils/timeframeLabels.ts';
 import { EntryConfirmationModal } from './EntryConfirmationModal.tsx';
 import { HistoryModal } from './HistoryModal.tsx';
 import { TopHeader } from './layout/TopHeader.tsx';
 import { RealAccountModal } from './RealAccountModal.tsx';
 import { SettingsModal } from './SettingsModal.tsx';
+import { PanelErrorBoundary } from './ui/PanelErrorBoundary.tsx';
 import { MainDashboardSection } from './views/MainDashboardSection.tsx';
 
 interface DashboardViewProps {
@@ -56,8 +59,22 @@ export function DashboardView({
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
 
+  const selectedMarket: MarketType =
+    snapshot.selectedMarket ??
+    normalizeMarketType(snapshot.config.selectedMarket ?? snapshot.config.tradingMode, 'BINARY');
+  const executionSnapshot = snapshot.executionStateSnapshot;
+  const operationalState: CentralExecutionState =
+    executionSnapshot?.operationalState ??
+    (snapshot.botStatus === 'RUNNING' || snapshot.forexBotStatus === 'RUNNING'
+      ? 'RUNNING'
+      : snapshot.botStatus === 'PAUSED' || snapshot.forexBotStatus === 'PAUSED'
+        ? 'PAUSED'
+        : 'STOPPED');
+  const activeBotStatus =
+    selectedMarket === 'FOREX' ? snapshot.forexBotStatus : snapshot.botStatus;
+
   const isBotStopped =
-    snapshot.botStatus === 'STOPPED' || snapshot.botStatus === 'EMERGENCY_STOP';
+    operationalState === 'STOPPED' || operationalState === 'ERROR';
 
   const realBalance = snapshot.balances.find((b) => b.mode === 'REAL');
   const currency = snapshot.activeBalance?.currency || 'USD';
@@ -75,28 +92,71 @@ export function DashboardView({
     [snapshot.trades, snapshot.accountMode],
   );
 
+  const historyModalForexPositions = useMemo(
+    () =>
+      (snapshot.forexPositions ?? []).filter(
+        (p) => p.accountMode === snapshot.accountMode && p.status !== 'OPEN',
+      ),
+    [snapshot.forexPositions, snapshot.accountMode],
+  );
+
   const notifyError = (err: unknown) => {
+    if (err instanceof ApiControlError && err.snapshot) {
+      onSnapshotChange(err.snapshot);
+    }
     setFeedback({
       type: 'error',
       text: err instanceof Error ? err.message : 'Ocorreu um erro inesperado.',
     });
   };
 
+  const handleSelectMarket = async (market: MarketType) => {
+    if (controlLockRef.current) return;
+    controlLockRef.current = true;
+    setFeedback(null);
+    setActionBusy(true);
+    try {
+      const next = await apiClient.selectMarket(market);
+      onSnapshotChange(next);
+      setFeedback({
+        type: 'success',
+        text:
+          next.controlNotice?.message ||
+          (market === 'FOREX'
+            ? 'Mercado definido para FOREX (SMC & Wyckoff).'
+            : 'Mercado definido para BINARY (A Lógica do Preço).'),
+      });
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      controlLockRef.current = false;
+      setActionBusy(false);
+    }
+  };
+
   const executeBotControl = async (
     action: 'start' | 'pause' | 'stop' | 'emergency_stop',
-    engine?: TradingEngineMode,
+    market?: MarketType,
   ) => {
     if (controlLockRef.current) return;
     controlLockRef.current = true;
     setFeedback(null);
     setActionBusy(true);
     try {
-      const next = await apiClient.controlBot(action, engine ?? 'BINARY');
+      const targetMarket = market ?? selectedMarket;
+      const next = await apiClient.controlBot(action, targetMarket);
       onSnapshotChange(next);
       if (action === 'emergency_stop') {
         setFeedback({
           type: 'error',
-          text: 'Paragem de emergência ativada. Execução bloqueada até reativação manual.',
+          text:
+            next.controlNotice?.message ||
+            'Paragem de emergência ativada. Execução bloqueada até reativação manual.',
+        });
+      } else if (next.controlNotice?.message) {
+        setFeedback({
+          type: next.controlNotice.outcome === 'ERROR' ? 'error' : 'success',
+          text: next.controlNotice.message,
         });
       }
     } catch (err) {
@@ -109,7 +169,7 @@ export function DashboardView({
 
   const handleBotControl = (
     action: 'start' | 'pause' | 'stop' | 'emergency_stop',
-    engine?: TradingEngineMode,
+    market?: MarketType,
   ) => {
     if (action === 'emergency_stop') {
       setConfirmAction({
@@ -122,13 +182,15 @@ export function DashboardView({
       });
       return;
     }
-    void executeBotControl(action, engine);
+    void executeBotControl(action, market);
   };
 
   const handleStartAutonomous = async ({
+    tradingMode,
     stakeAmount,
     dailyProfitTarget,
   }: {
+    tradingMode: MarketType;
     stakeAmount: number;
     dailyProfitTarget: number;
   }) => {
@@ -137,37 +199,87 @@ export function DashboardView({
     setFeedback(null);
     setActionBusy(true);
     try {
-      if (
-        isBotStopped &&
-        (Math.abs(stakeAmount - snapshot.config.stakeAmount) > 0.0001 ||
-          Math.abs(dailyProfitTarget - snapshot.config.dailyProfitTarget) > 0.0001 ||
-          snapshot.config.tradingMode !== 'BINARY' ||
-          snapshot.config.assetSelectionMode !== 'AUTO' ||
-          snapshot.config.preferredStrategy !== 'AUTO')
-      ) {
-        const updated = await apiClient.updateConfig({
-          tradingMode: 'BINARY',
-          assetSelectionMode: 'AUTO',
-          preferredStrategy: 'AUTO',
-          stakeAmount,
-          dailyProfitTarget,
-          maxExposureAmount: Math.max(
-            snapshot.config.maxExposureAmount ?? 10,
-            stakeAmount * (snapshot.config.maxConcurrentTrades || 2),
-          ),
-        });
-        onSnapshotChange(updated);
+      const targetMarket = normalizeMarketType(tradingMode, selectedMarket);
+      if (targetMarket === 'FOREX') {
+        const fx = snapshot.config.forexConfig;
+        if (
+          isBotStopped &&
+          fx &&
+          (Math.abs(
+            stakeAmount -
+              (fx.volumeMode === 'FIXED' ? fx.fixedVolumeAmount : fx.riskPercentPerTrade),
+          ) > 0.0001 ||
+            Math.abs(dailyProfitTarget - fx.dailyProfitTarget) > 0.0001)
+        ) {
+          const updated = await apiClient.updateConfig({
+            selectedMarket: targetMarket,
+            tradingMode: targetMarket,
+            preferredStrategy: 'AUTO',
+            forexConfig: {
+              ...fx,
+              ...(fx.volumeMode === 'FIXED'
+                ? { fixedVolumeAmount: Math.max(1, stakeAmount) }
+                : { riskPercentPerTrade: Math.max(0.25, Math.min(10, stakeAmount)) }),
+              dailyProfitTarget: Math.max(1, dailyProfitTarget),
+            },
+          });
+          onSnapshotChange(updated);
+        }
+      } else {
+        if (
+          isBotStopped &&
+          (Math.abs(stakeAmount - snapshot.config.stakeAmount) > 0.0001 ||
+            Math.abs(dailyProfitTarget - snapshot.config.dailyProfitTarget) > 0.0001 ||
+            snapshot.config.assetSelectionMode !== 'AUTO' ||
+            snapshot.config.preferredStrategy !== 'AUTO')
+        ) {
+          const updated = await apiClient.updateConfig({
+            selectedMarket: targetMarket,
+            tradingMode: targetMarket,
+            assetSelectionMode: 'AUTO',
+            preferredStrategy: 'AUTO',
+            stakeAmount,
+            dailyProfitTarget,
+            maxExposureAmount: Math.max(
+              snapshot.config.maxExposureAmount ?? 10,
+              stakeAmount * (snapshot.config.maxConcurrentTrades || 2),
+            ),
+          });
+          onSnapshotChange(updated);
+        }
       }
-      const next = await apiClient.controlBot('start', 'BINARY');
+
+      const next = await apiClient.controlBot('start', targetMarket);
       onSnapshotChange(next);
       setFeedback({
         type: 'success',
-        text: `Robô autónomo iniciado · Entrada ${stakeAmount.toFixed(2)} ${currency} · Meta ${dailyProfitTarget.toFixed(2)} ${currency}.`,
+        text:
+          next.controlNotice?.message ||
+          (targetMarket === 'FOREX'
+            ? `Motor Forex CFD (SMC & Wyckoff) iniciado · Meta ${dailyProfitTarget.toFixed(2)} ${currency}.`
+            : `Motor Opções Binárias (A Lógica do Preço) iniciado · Entrada ${stakeAmount.toFixed(2)} ${currency} · Meta ${dailyProfitTarget.toFixed(2)} ${currency}.`),
       });
     } catch (err) {
       notifyError(err);
     } finally {
       controlLockRef.current = false;
+      setActionBusy(false);
+    }
+  };
+
+  const handleCloseForexPosition = async (positionId: string) => {
+    setFeedback(null);
+    setActionBusy(true);
+    try {
+      const next = await apiClient.closeForexPosition(positionId);
+      onSnapshotChange(next);
+      setFeedback({
+        type: 'success',
+        text: 'Posição Forex CFD encerrada junto da corretora.',
+      });
+    } catch (err) {
+      notifyError(err);
+    } finally {
       setActionBusy(false);
     }
   };
@@ -349,8 +461,8 @@ export function DashboardView({
       type: 'logout',
       title: 'Terminar Sessão na Corretora',
       message:
-        snapshot.botStatus === 'RUNNING'
-          ? 'O robô encontra-se ativo. Terminar sessão irá desligar este terminal.'
+        snapshot.botStatus === 'RUNNING' || snapshot.forexBotStatus === 'RUNNING'
+          ? 'Um motor encontra-se ativo. Terminar sessão irá desligar este terminal.'
           : 'Tem a certeza que pretende encerrar a sessão e regressar ao ecrã de autenticação?',
       confirmLabel: 'Terminar Sessão',
       tone: 'warning',
@@ -363,41 +475,95 @@ export function DashboardView({
       (a.code === 'DIVERGENCE_DETECTED' || a.code === 'BALANCE_MISMATCH'),
   );
 
-  return (
-    <div className="min-h-screen bg-[#050807] text-[#EAF7F0] flex flex-col">
-      <TopHeader
-        broker={snapshot.broker}
-        userEmail={snapshot.userEmail}
-        appVersion={snapshot.appVersion || '2.0.0'}
-        connectionStatus={snapshot.connectionStatus}
-        wsDisconnected={wsDisconnected}
-        botStatus={snapshot.botStatus}
-        accountMode={snapshot.accountMode}
-        activeBalance={snapshot.activeBalance}
-        events={snapshot.events}
-        onOpenSettings={() => setSettingsModalOpen(true)}
-        onOpenAccountSwitch={() => setSettingsModalOpen(true)}
-        onOpenHistory={() => setHistoryModalOpen(true)}
-        onLogout={requestLogout}
-      />
+  const handleOpenSettings = useCallback(() => setSettingsModalOpen(true), []);
+  const handleOpenHistory = useCallback(() => setHistoryModalOpen(true), []);
 
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 pt-5 pb-10 space-y-5 min-w-0">
-        {/* Connection Interrupted Banner */}
-        {(wsDisconnected ||
-          snapshot.connectionStatus === 'DISCONNECTED' ||
-          snapshot.connectionStatus === 'RECONNECTING' ||
-          snapshot.connectionStatus === 'ERROR') && (
+  const handleStartAutonomousProp = useCallback(
+    (params: {
+      tradingMode: MarketType;
+      stakeAmount: number;
+      dailyProfitTarget: number;
+    }) => {
+      void handleStartAutonomous(params);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isBotStopped, selectedMarket, snapshot.config, currency],
+  );
+
+  return (
+    <div className="min-h-screen bg-[var(--theme-bg-canvas)] text-[var(--theme-text-primary)] flex flex-col">
+      <PanelErrorBoundary label="Barra Superior">
+        <TopHeader
+          broker={snapshot.broker}
+          userEmail={snapshot.userEmail}
+          appVersion={snapshot.appVersion || '2.0.0'}
+          connectionStatus={snapshot.connectionStatus}
+          wsDisconnected={wsDisconnected}
+          syncStatus={snapshot.syncStatus}
+          botStatus={activeBotStatus}
+          operationalState={operationalState}
+          selectedMarket={selectedMarket}
+          emergencyActive={executionSnapshot?.emergencyActive}
+          accountMode={snapshot.accountMode}
+          activeBalance={snapshot.activeBalance}
+          events={snapshot.events}
+          onOpenSettings={handleOpenSettings}
+          onOpenAccountSwitch={handleOpenSettings}
+          onOpenHistory={handleOpenHistory}
+          onLogout={requestLogout}
+        />
+      </PanelErrorBoundary>
+
+      <main className="flex-1 w-full max-w-[1400px] mx-auto px-3 sm:px-5 pt-3.5 pb-6 space-y-3.5 min-w-0">
+        {/* WebSocket Syncing Banner (never assumes bot stopped) */}
+        {wsDisconnected && (
+          <div
+            role="status"
+            className="px-3.5 py-2.5 rounded-lg border border-[#F5C451]/60 bg-[#1a1506] text-xs flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-[#F5C451]">
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+              <div>
+                <span className="font-mono font-bold uppercase tracking-wide mr-2">
+                  A SINCRONIZAR
+                </span>
+                <span className="text-[var(--theme-text-primary)]/90">
+                  A reconectar ao servidor. O estado real e o mercado selecionado serão reconstruídos automaticamente sem parar o robô.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void handleSyncNow()}
+              className="min-h-[32px] px-3 py-1 rounded border border-[#F5C451]/50 bg-[#2b2209] hover:bg-[#3a2e0c] text-[#F5C451] font-mono text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
+              <span>Ressincronizar</span>
+            </button>
+          </div>
+        )}
+
+        {/* Broker Connection Interrupted Banner */}
+        {!wsDisconnected &&
+          (snapshot.connectionStatus === 'DISCONNECTED' ||
+            snapshot.connectionStatus === 'RECONNECTING' ||
+            snapshot.connectionStatus === 'ERROR') && (
           <div
             role="alert"
-            className="px-4 py-3 rounded-lg border border-[#FF4655]/55 bg-[#FF4655]/14 text-xs flex flex-wrap items-center justify-between gap-3"
+            className="px-3.5 py-2.5 rounded-lg border border-[#FF4655]/55 bg-[#1b080b] text-xs flex flex-wrap items-center justify-between gap-3"
           >
             <div className="flex items-center gap-2.5 text-[#FF4655]">
               <WifiOff className="w-4 h-4 shrink-0" />
               <div>
                 <span className="font-mono font-bold uppercase tracking-wide mr-2">
-                  CONEXÃO INTERROMPIDA
+                  {snapshot.connectionStatus === 'RECONNECTING'
+                    ? 'RECONETANDO'
+                    : snapshot.connectionStatus === 'ERROR'
+                      ? 'ERRO DE SINCRONIZAÇÃO'
+                      : 'DESCONETADO'}
                 </span>
-                <span className="text-[#EAF7F0]/90">
+                <span className="text-[var(--theme-text-primary)]/90">
                   A reconectar à corretora. Nenhuma nova operação será aberta e os estados reais serão sincronizados automaticamente.
                 </span>
               </div>
@@ -406,7 +572,7 @@ export function DashboardView({
               type="button"
               disabled={actionBusy}
               onClick={() => void handleSyncNow()}
-              className="min-h-[34px] px-3 py-1 rounded border border-[#FF4655]/50 bg-[#FF4655]/15 hover:bg-[#FF4655]/25 text-[#EAF7F0] font-mono text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+              className="min-h-[32px] px-3 py-1 rounded border border-[#FF4655]/50 bg-[#2b0b10] hover:bg-[#3a1017] text-[var(--theme-text-primary)] font-mono text-[11px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
               <span>Sincronizar</span>
@@ -419,15 +585,15 @@ export function DashboardView({
           unresolvedSyncAlerts.length > 0) && (
           <div
             role="alert"
-            className="px-4 py-3 rounded-lg border border-[#F5C451]/60 bg-[#F5C451]/12 text-xs flex flex-wrap items-center justify-between gap-3"
+            className="px-3.5 py-2.5 rounded-lg border border-[#F5C451]/60 bg-[#1a1506] text-xs flex flex-wrap items-center justify-between gap-3"
           >
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-[#F5C451] shrink-0" />
               <div>
                 <span className="font-mono font-bold uppercase text-[#F5C451] mr-2">
-                  ALERTA DE DIVERGÊNCIA
+                  ERRO DE SINCRONIZAÇÃO
                 </span>
-                <span className="text-[#EAF7F0]">
+                <span className="text-[var(--theme-text-primary)]">
                   {unresolvedSyncAlerts[0]?.message ||
                     'Detetada divergência entre o painel e os registos da corretora.'}
                 </span>
@@ -438,14 +604,14 @@ export function DashboardView({
                 type="button"
                 disabled={actionBusy}
                 onClick={() => void handleSyncNow()}
-                className="min-h-[32px] px-2.5 py-1 rounded border border-[#F5C451]/50 bg-[#F5C451]/15 hover:bg-[#F5C451]/25 text-[#F5C451] font-mono text-[11px] font-semibold"
+                className="min-h-[30px] px-2.5 py-1 rounded border border-[#F5C451]/50 bg-[#2b2209] hover:bg-[#3a2e0c] text-[#F5C451] font-mono text-[11px] font-semibold"
               >
                 Sincronizar agora
               </button>
               <button
                 type="button"
                 onClick={() => setHistoryModalOpen(true)}
-                className="text-[11px] text-[#EAF7F0] underline px-1.5"
+                className="text-[11px] text-[var(--theme-text-primary)] underline px-1.5"
               >
                 Ver Histórico
               </button>
@@ -453,7 +619,7 @@ export function DashboardView({
                 <button
                   type="button"
                   onClick={() => void handleDismissSyncAlert(unresolvedSyncAlerts[0].id)}
-                  className="text-[11px] text-[#82958B] hover:text-[#EAF7F0] underline px-1.5"
+                  className="text-[11px] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] underline px-1.5"
                 >
                   Dispensar
                 </button>
@@ -465,10 +631,10 @@ export function DashboardView({
         {feedback && (
           <div
             role="status"
-            className={`px-4 py-3 rounded-lg border text-xs flex items-center justify-between gap-4 ${
+            className={`px-3.5 py-2 rounded-lg border text-xs flex items-center justify-between gap-4 ${
               feedback.type === 'error'
-                ? 'bg-[#FF4655]/12 border-[#FF4655]/45 text-[#FF8A94]'
-                : 'bg-[#00FF88]/10 border-[#00f5a0]/40 text-[#00FF88]'
+                ? 'bg-[#1a080b] border-[#FF4655]/45 text-[#FF8A94]'
+                : 'bg-[var(--theme-accent-soft)] border-[var(--theme-accent-border)] text-[var(--theme-accent-text)]'
             }`}
           >
             <span className="font-medium">{feedback.text}</span>
@@ -482,27 +648,35 @@ export function DashboardView({
           </div>
         )}
 
-        {/* Single Page: Painel Principal */}
-        <MainDashboardSection
-          snapshot={snapshot}
-          wsDisconnected={wsDisconnected}
-          actionBusy={actionBusy}
-          onStartAutonomous={(params) => void handleStartAutonomous(params)}
-          onControlBot={handleBotControl}
-          onRequestExpirationChange={handleRequestExpirationChange}
-          onUpdateConfig={(patch, msg) => void handlePatchConfig(patch, msg)}
-          onSwitchAccount={(mode, balanceId) => void handleSwitchMode(mode, balanceId)}
-          onSyncNow={() => void handleSyncNow()}
-          onOpenHistoryModal={() => setHistoryModalOpen(true)}
-          onOpenSettingsModal={() => setSettingsModalOpen(true)}
-        />
+        {/* Single Page: Painel Principal com recuperação visual isolada */}
+        <PanelErrorBoundary label="Painel Operacional" onRecover={() => void handleSyncNow()}>
+          <MainDashboardSection
+            snapshot={snapshot}
+            wsDisconnected={wsDisconnected}
+            actionBusy={actionBusy}
+            onSelectMarket={(market) => void handleSelectMarket(market)}
+            onStartAutonomous={handleStartAutonomousProp}
+            onControlBot={handleBotControl}
+            onRequestExpirationChange={handleRequestExpirationChange}
+            onUpdateConfig={(patch, msg) => void handlePatchConfig(patch, msg)}
+            onSwitchAccount={(mode, balanceId) => void handleSwitchMode(mode, balanceId)}
+            onCloseForexPosition={(positionId) => void handleCloseForexPosition(positionId)}
+            onSyncNow={() => void handleSyncNow()}
+            onOpenHistoryModal={handleOpenHistory}
+            onOpenSettingsModal={handleOpenSettings}
+          />
+        </PanelErrorBoundary>
       </main>
 
       {/* Quick Operational Settings Modal (TopHeader Gear Button) */}
       <SettingsModal
         open={settingsModalOpen}
-        botStatus={snapshot.botStatus}
+        broker={snapshot.broker}
+        botStatus={activeBotStatus}
+        selectedMarket={selectedMarket}
+        isAllStopped={isBotStopped}
         accountMode={snapshot.accountMode}
+        currency={currency}
         balances={snapshot.balances}
         config={snapshot.config}
         busy={actionBusy}
@@ -525,7 +699,9 @@ export function DashboardView({
       {/* Full Account History Modal */}
       <HistoryModal
         open={historyModalOpen}
+        tradingMode={selectedMarket}
         trades={historyModalTrades}
+        forexPositions={historyModalForexPositions}
         currency={currency}
         onClose={() => setHistoryModalOpen(false)}
       />
@@ -558,7 +734,7 @@ export function DashboardView({
             aria-labelledby="confirm-action-title"
             className="w-full max-w-md terminal-panel rounded-lg overflow-hidden shadow-2xl"
           >
-            <div className="px-6 py-4 border-b border-[rgba(85,125,105,0.22)] flex items-center gap-2.5">
+            <div className="px-6 py-4 border-b border-[var(--theme-border-muted)] flex items-center gap-2.5">
               <ShieldAlert
                 className={`w-5 h-5 ${
                   confirmAction.tone === 'danger' ? 'text-[#FF4655]' : 'text-[#F5C451]'
@@ -566,20 +742,20 @@ export function DashboardView({
               />
               <h3
                 id="confirm-action-title"
-                className="font-display text-base font-semibold text-[#EAF7F0]"
+                className="font-display text-base font-semibold text-[var(--theme-text-primary)]"
               >
                 {confirmAction.title}
               </h3>
             </div>
 
             <div className="p-6 space-y-5">
-              <p className="text-xs text-[#EAF7F0]/90 leading-relaxed">{confirmAction.message}</p>
+              <p className="text-xs text-[var(--theme-text-primary)]/90 leading-relaxed">{confirmAction.message}</p>
 
               <div className="flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setConfirmAction(null)}
-                  className="min-h-[42px] px-4 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-xs font-medium text-[#EAF7F0] hover:border-[#82958B]"
+                  className="min-h-[42px] px-4 py-2 rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-xs font-medium text-[var(--theme-text-primary)] hover:border-[var(--theme-accent-border)]"
                 >
                   Cancelar
                 </button>
@@ -589,7 +765,7 @@ export function DashboardView({
                   className={`min-h-[42px] px-5 py-2 rounded-lg text-xs font-bold transition-colors ${
                     confirmAction.tone === 'danger'
                       ? 'bg-[#FF4655] hover:bg-[#ff5c69] text-white'
-                      : 'bg-[#F5C451] hover:bg-[#ffd06d] text-[#050807]'
+                      : 'bg-[#F5C451] hover:bg-[#ffd06d] text-[#0A0A0A]'
                   }`}
                 >
                   {confirmAction.confirmLabel}

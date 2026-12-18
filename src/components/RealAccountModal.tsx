@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { AlertTriangle, CheckCircle2, ShieldAlert, X } from 'lucide-react';
 import type { BotConfig, BrokerBalance } from '../../shared/types.ts';
+import { useBrokerTheme } from '../context/ThemeContext.tsx';
 
 interface RealAccountModalProps {
   open: boolean;
@@ -21,6 +22,7 @@ export function RealAccountModal({
   onConfirmReal,
   onClose,
 }: RealAccountModalProps) {
+  const { theme } = useBrokerTheme();
   const [confirmPhrase, setConfirmPhrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -50,12 +52,12 @@ export function RealAccountModal({
         aria-labelledby="real-account-modal-title"
         className="w-full max-w-lg terminal-panel rounded-lg overflow-hidden shadow-2xl"
       >
-        <div className="px-6 py-4 border-b border-[rgba(85,125,105,0.22)] flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-[var(--theme-border-muted)] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <ShieldAlert className="w-5 h-5 text-[#F5C451]" />
             <h3
               id="real-account-modal-title"
-              className="font-display text-base font-semibold text-[#EAF7F0]"
+              className="font-display text-base font-semibold text-[var(--theme-text-primary)]"
             >
               Ativação da Conta REAL
             </h3>
@@ -64,7 +66,7 @@ export function RealAccountModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar"
-            className="text-[#82958B] hover:text-[#EAF7F0] p-1"
+            className="text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)] p-1"
           >
             <X className="w-4 h-4" />
           </button>
@@ -80,10 +82,10 @@ export function RealAccountModal({
           </div>
 
           <div className="space-y-2.5 text-xs">
-            <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)]">
-              <span className="text-[#EAF7F0]">1. Validação em Conta DEMO (PRACTICE)</span>
+            <div className="flex items-center justify-between gap-2 p-3 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)]">
+              <span className="text-[var(--theme-text-primary)]">1. Validação em Conta DEMO (PRACTICE)</span>
               {demoValidated ? (
-                <span className="text-[#00FF88] font-medium flex items-center gap-1 shrink-0">
+                <span className="text-[#00FF91] font-medium flex items-center gap-1 shrink-0">
                   <CheckCircle2 className="w-3.5 h-3.5" /> Concluída
                 </span>
               ) : (
@@ -98,23 +100,27 @@ export function RealAccountModal({
                       setBusy(false);
                     }
                   }}
-                  className="min-h-[36px] px-3 py-1.5 rounded bg-[#00FF88] hover:bg-[#00bd78] text-[#050807] font-semibold shrink-0"
+                  style={{
+                    backgroundColor: theme.buttonStartBg,
+                    color: theme.buttonStartText,
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 rounded hover:brightness-110 font-semibold shrink-0 transition-all"
                 >
                   Confirmar Teste DEMO
                 </button>
               )}
             </div>
 
-            <div className="p-3 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] space-y-1.5">
-              <p className="text-[#EAF7F0] font-medium">2. Limites de Risco Ativos</p>
-              <div className="grid grid-cols-2 gap-2 font-mono text-[11px] text-[#82958B] tabular-nums">
+            <div className="p-3 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] space-y-1.5">
+              <p className="text-[var(--theme-text-primary)] font-medium">2. Limites de Risco Ativos</p>
+              <div className="grid grid-cols-2 gap-2 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
                 <span>Entrada Fixa: {config.stakeAmount.toFixed(2)}</span>
                 <span>Stop Loss Diário: {config.dailyLossLimit.toFixed(2)}</span>
                 <span>Take Profit Diário: {config.dailyProfitTarget.toFixed(2)}</span>
                 <span>Máx. Operações/Dia: {config.maxDailyTrades}</span>
               </div>
               {realBalance && (
-                <p className="font-mono text-[11px] text-[#EAF7F0] pt-1 tabular-nums">
+                <p className="font-mono text-[11px] text-[var(--theme-text-primary)] pt-1 tabular-nums">
                   Saldo REAL detetado: {realBalance.amount.toFixed(2)} {realBalance.currency}
                 </p>
               )}
@@ -129,8 +135,8 @@ export function RealAccountModal({
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-[#EAF7F0] mb-1.5">
-                Escreva <code className="font-mono text-[#00FF88]">CONFIRMAR REAL</code> para desbloquear a conta real:
+              <label className="block text-xs font-medium text-[var(--theme-text-primary)] mb-1.5">
+                Escreva <code className="font-mono text-[var(--theme-accent-text)]">CONFIRMAR REAL</code> para desbloquear a conta real:
               </label>
               <input
                 type="text"
@@ -139,7 +145,7 @@ export function RealAccountModal({
                 value={confirmPhrase}
                 onChange={(e) => setConfirmPhrase(e.target.value)}
                 placeholder="CONFIRMAR REAL"
-                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#101a16] border border-[rgba(85,125,105,0.22)] text-sm font-mono text-[#EAF7F0] placeholder-[#82958B]/60 focus:outline-none focus:border-[#00f5a0] disabled:opacity-40"
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] text-sm font-mono text-[var(--theme-text-primary)] placeholder-[var(--theme-text-muted)] focus:outline-none disabled:opacity-40"
               />
             </div>
 
@@ -147,7 +153,7 @@ export function RealAccountModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="min-h-[40px] px-4 py-2 rounded-lg border border-[rgba(85,125,105,0.22)] bg-[#101a16] text-xs font-medium text-[#82958B] hover:text-[#EAF7F0]"
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-xs font-medium text-[var(--theme-text-muted)] hover:text-[var(--theme-text-primary)]"
               >
                 Cancelar
               </button>

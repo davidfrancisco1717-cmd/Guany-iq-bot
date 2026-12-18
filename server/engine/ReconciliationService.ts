@@ -16,7 +16,15 @@ import {
   updateTradeResult,
 } from '../db/database.ts';
 import type {
+  AccountMode,
+  AssetMarketInfo,
+  BalanceSyncInfo,
+  BrokerBalance,
+  CandleSyncHealth,
   SyncAlert,
+  SyncErrorEntry,
+  SyncHealthState,
+  SyncSource,
   SyncStatus,
   TradeRecord,
 } from '../../shared/types.ts';
@@ -41,24 +49,75 @@ export interface BrokerOrderLookupResult {
 
 export class ReconciliationService {
   private readonly cb: ReconciliationCallbacks;
+  private readonly sessionId: string = crypto.randomUUID();
+  private seq = 0;
+  private lastEventId: string = crypto.randomUUID();
+  private lastSource: SyncSource = 'LOCAL_CACHE';
+  private updatedAt: number = Date.now();
   private statusState: SyncStatus['state'] = 'DISCONNECTED';
+  private healthState: SyncHealthState = 'DISCONNECTED';
   private lastSyncedAt: number | null = null;
   private lastBalanceCheckedAt: number | null = null;
+  private lastBalanceConfirmedAt: number | null = null;
   private divergencesDetectedCount = 0;
   private divergencesFixedCount = 0;
   private pendingResultCount = 0;
   private openPositionsOnBroker = 0;
   private activeAlerts: SyncAlert[] = [];
+  private syncErrors: SyncErrorEntry[] = [];
+  private candleHealthMap: Record<string, CandleSyncHealth> = {};
+  private listedAssetsCount = 0;
+  private openAssetsCount = 0;
+  private purchasableAssetsCount = 0;
   private inFlight: Promise<SyncStatus> | null = null;
+  private isDeepSyncInFlight = false;
+  private initialSyncDone = false;
+  private reconnectSyncPending = false;
   private lastFullHistoryCheckAt = 0;
   private activeAlertSignatures = new Set<string>();
+  private lastConfirmedAnchor: { mode: AccountMode; amount: number; checkedAt: number } | null = null;
+  private lastBalanceSyncInfo: BalanceSyncInfo;
 
   constructor(cb: ReconciliationCallbacks) {
     this.cb = cb;
+    const mode = cb.client.getAccountMode();
+    const bal = cb.client.getActiveBalance()?.amount ?? null;
+    this.lastBalanceSyncInfo = {
+      state: bal !== null ? 'SYNCHRONIZED' : 'BALANCE_SYNCING',
+      accountMode: mode,
+      confirmedBalance: bal,
+      expectedBalance: bal,
+      pendingDebits: 0,
+      pendingCredits: 0,
+      discrepancy: 0,
+      lastConfirmedAt: bal !== null ? Date.now() : null,
+      reason: bal !== null ? null : 'A aguardar leitura inicial do saldo pela corretora.',
+    };
   }
 
-  setDisconnected(reason?: string): void {
+  private bumpEvent(source: SyncSource): void {
+    this.seq += 1;
+    this.lastEventId = crypto.randomUUID();
+    this.lastSource = source;
+    this.updatedAt = Date.now();
+  }
+
+  private defaultBrokerSource(): SyncSource {
+    return this.cb.client.brokerId === 'QUOTEX' ? 'QUOTEX_WS' : 'IQ_OPTION_WS';
+  }
+
+  setConnecting(): void {
+    this.initialSyncDone = false;
+    this.healthState = 'CONNECTED';
+    this.statusState = 'SYNCING';
+    this.bumpEvent(this.defaultBrokerSource());
+  }
+
+  setReconnecting(reason?: string): void {
+    this.reconnectSyncPending = true;
+    this.healthState = 'RECONNECTING';
     this.statusState = 'DISCONNECTED';
+    this.bumpEvent(this.defaultBrokerSource());
     if (reason) {
       this.pushAlert({
         severity: 'warn',
@@ -66,23 +125,399 @@ export class ReconciliationService {
         message: reason,
         resolved: false,
       });
+      this.recordError('WebSocket', 'RECONNECTING', reason);
     }
+  }
+
+  setReconnectSyncPending(pending: boolean): void {
+    this.reconnectSyncPending = pending;
+    this.recomputeStatusState();
+  }
+
+  isReconnectSyncPending(): boolean {
+    return this.reconnectSyncPending;
+  }
+
+  setSyncing(source: SyncSource = 'RECONCILIATION'): void {
+    this.healthState = 'SYNCING';
+    this.statusState = 'SYNCING';
+    this.bumpEvent(source);
+  }
+
+  setDisconnected(reason?: string): void {
+    const conn = this.cb.client.getConnectionStatus();
+    if (conn === 'RECONNECTING') {
+      this.setReconnecting(reason);
+      return;
+    }
+    this.healthState = conn === 'ERROR' ? 'ERROR' : 'DISCONNECTED';
+    this.statusState = 'DISCONNECTED';
+    this.bumpEvent(this.defaultBrokerSource());
+    if (reason) {
+      this.pushAlert({
+        severity: conn === 'ERROR' ? 'error' : 'warn',
+        code: 'CONNECTION_INTERRUPTED',
+        message: reason,
+        resolved: false,
+      });
+      if (conn === 'ERROR') {
+        this.recordError('Conexão', 'BROKER_DISCONNECTED', reason);
+      }
+    }
+  }
+
+  recordError(module: string, code: string, message: string): void {
+    const existing = this.syncErrors.find(
+      (e) => !e.resolved && e.module === module && e.code === code && e.message === message,
+    );
+    if (existing) {
+      existing.timestamp = Date.now();
+    } else {
+      this.syncErrors.unshift({
+        id: crypto.randomUUID(),
+        timestamp: Date.now(),
+        module,
+        code,
+        message,
+        resolved: false,
+      });
+      if (this.syncErrors.length > 25) {
+        this.syncErrors = this.syncErrors.slice(0, 25);
+      }
+    }
+    this.bumpEvent('ENGINE_RUNTIME');
+    this.recomputeStatusState();
+  }
+
+  resolveErrorsByModule(module: string, code?: string): void {
+    let changed = false;
+    for (const err of this.syncErrors) {
+      if (!err.resolved && err.module === module && (!code || err.code === code)) {
+        err.resolved = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.bumpEvent('RECONCILIATION');
+      this.recomputeStatusState();
+    }
+  }
+
+  updateAssetCounts(assets: AssetMarketInfo[]): void {
+    this.listedAssetsCount = assets.length;
+    this.openAssetsCount = assets.filter((a) => a.isOpen).length;
+    this.purchasableAssetsCount = assets.filter((a) => a.purchasableNow ?? a.isOpen).length;
+    this.bumpEvent(this.defaultBrokerSource());
+  }
+
+  recordCandleHealth(health: CandleSyncHealth): void {
+    const prev = this.candleHealthMap[health.asset];
+    this.candleHealthMap[health.asset] = health;
+    if (!prev || prev.status !== health.status || prev.gapCount !== health.gapCount) {
+      this.bumpEvent(this.defaultBrokerSource());
+    }
+    if (health.status === 'GAPS' || health.status === 'STALE') {
+      this.pushAlert({
+        severity: 'warn',
+        code: 'CANDLE_GAP_DETECTED',
+        asset: health.asset,
+        message: health.message || `Velas de ${health.asset} com falhas de sincronização.`,
+        resolved: false,
+      });
+      this.recordError(
+        'Velas/Análise',
+        health.status === 'GAPS' ? 'CANDLE_GAP' : 'CANDLE_STALE',
+        health.message || `${health.asset}: ${health.status}`,
+      );
+    } else if (health.status === 'OK') {
+      for (const alert of this.activeAlerts) {
+        if (!alert.resolved && alert.code === 'CANDLE_GAP_DETECTED' && alert.asset === health.asset) {
+          alert.resolved = true;
+        }
+      }
+      this.resolveErrorsByModule('Velas/Análise');
+    }
+  }
+
+  evaluateBalanceSync(activeBalance: BrokerBalance | null, mode: AccountMode): BalanceSyncInfo {
+    const now = Date.now();
+    const trades = listTrades(this.cb.userKey, 120).filter((t) => t.accountMode === mode);
+    const confirmedAmount =
+      activeBalance && Number.isFinite(activeBalance.amount)
+        ? Number(activeBalance.amount.toFixed(2))
+        : null;
+
+    if (confirmedAmount !== null) {
+      this.lastBalanceConfirmedAt = now;
+    }
+
+    // Pending debits: trades in pre-send/in-flight OR OPEN trades created within last 10s where debit hasn't shown in balanceAfter yet
+    const pendingDebits = Number(
+      trades
+        .filter(
+          (t) =>
+            t.status === 'PENDING' ||
+            t.status === 'UNKNOWN' ||
+            (t.status === 'OPEN' && t.balanceAfter === null && now - t.openedAt < 12_000),
+        )
+        .reduce((acc, t) => acc + t.amount, 0)
+        .toFixed(2),
+    );
+
+    // Pending credits: expired operations awaiting official outcome or settled < 6s ago before balance refresh confirmed
+    const pendingCredits = Number(
+      trades
+        .filter((t) => t.executionState === 'RESULTADO_PENDENTE')
+        .reduce((acc, t) => acc + t.amount, 0)
+        .toFixed(2),
+    );
+
+    let expectedBalance = confirmedAmount;
+    let discrepancy = 0;
+    let state: BalanceSyncInfo['state'] = 'SYNCHRONIZED';
+    let reason: string | null = null;
+
+    if (confirmedAmount === null) {
+      state = 'BALANCE_SYNCING';
+      reason = 'Saldo ainda não confirmado pela corretora.';
+    } else {
+      if (this.lastConfirmedAnchor && this.lastConfirmedAnchor.mode === mode) {
+        // Check only the latest settled trade if no newer trade activity occurred after it and confirmedAmount is still below its expected post-payout balance
+        const latestSettled = trades.find(
+          (t) =>
+            (t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') &&
+            t.closedAt !== null &&
+            t.balanceAfter !== null &&
+            now - t.closedAt < 15_000,
+        );
+        if (latestSettled && latestSettled.closedAt !== null && latestSettled.balanceAfter !== null) {
+          const hasNewerActivity = trades.some(
+            (other) =>
+              other.id !== latestSettled.id &&
+              (other.openedAt > latestSettled.closedAt! ||
+                (other.closedAt !== null && other.closedAt > latestSettled.closedAt!)),
+          );
+          const expectedCredit =
+            latestSettled.payoutAmount ??
+            (latestSettled.status === 'WIN'
+              ? latestSettled.amount + latestSettled.profit
+              : latestSettled.status === 'EQUAL'
+                ? latestSettled.amount
+                : 0);
+          if (
+            !hasNewerActivity &&
+            expectedCredit > 0 &&
+            confirmedAmount < Number(latestSettled.balanceAfter) - 0.10
+          ) {
+            expectedBalance = Number((confirmedAmount + expectedCredit).toFixed(2));
+            discrepancy = Number((expectedBalance - confirmedAmount).toFixed(2));
+          }
+        }
+      }
+
+      if (pendingDebits > 0 || pendingCredits > 0) {
+        state = 'BALANCE_SYNCING';
+        expectedBalance = Number(Math.max(0, confirmedAmount - pendingDebits + pendingCredits).toFixed(2));
+        discrepancy = Number((expectedBalance - confirmedAmount).toFixed(2));
+        reason =
+          pendingDebits > 0
+            ? `Débito pendente de ${pendingDebits.toFixed(2)} a aguardar confirmação da corretora.`
+            : `Resultado de operação pendente de crédito na corretora.`;
+      } else if (Math.abs(discrepancy) > 0.1) {
+        state = 'MISMATCH';
+        reason = `Divergência temporária de saldo detetada (${discrepancy >= 0 ? '+' : ''}${discrepancy.toFixed(2)}) — a sincronizar com a corretora.`;
+      } else {
+        this.lastConfirmedAnchor = { mode, amount: confirmedAmount, checkedAt: now };
+      }
+    }
+
+    this.lastBalanceSyncInfo = {
+      state,
+      accountMode: mode,
+      confirmedBalance: confirmedAmount,
+      expectedBalance,
+      pendingDebits,
+      pendingCredits,
+      discrepancy,
+      lastConfirmedAt: this.lastBalanceConfirmedAt,
+      reason,
+    };
+
+    if (state === 'SYNCHRONIZED') {
+      for (const alert of this.activeAlerts) {
+        if (!alert.resolved && alert.code === 'BALANCE_MISMATCH') {
+          alert.resolved = true;
+        }
+      }
+    }
+
+    this.recomputeStatusState();
+    return this.lastBalanceSyncInfo;
   }
 
   dismissAlert(alertId: string): void {
     this.activeAlerts = this.activeAlerts.filter((a) => a.id !== alertId);
+    this.bumpEvent('ENGINE_RUNTIME');
     this.recomputeStatusState();
     this.cb.onEmitState();
   }
 
   clearConnectionAlerts(): void {
     this.activeAlerts = this.activeAlerts.filter((a) => a.code !== 'CONNECTION_INTERRUPTED');
+    this.resolveErrorsByModule('WebSocket');
+    this.resolveErrorsByModule('Conexão');
     this.recomputeStatusState();
   }
 
-  getStatus(): SyncStatus {
+  canAuthorizeEntry(asset?: string | null, timeframeSeconds?: number | null): {
+    ok: boolean;
+    reason: string | null;
+    assetsReady: boolean;
+    candlesReady: boolean;
+    reconnectSyncPending: boolean;
+  } {
+    const conn = this.cb.client.getConnectionStatus();
+    const assetsReady = this.listedAssetsCount > 0;
+    const candleValues = Object.values(this.candleHealthMap);
+    const targetedCandleHealth = asset ? this.candleHealthMap[asset] : undefined;
+    const candlesReady = targetedCandleHealth
+      ? targetedCandleHealth.status === 'OK' &&
+        (timeframeSeconds == null || targetedCandleHealth.timeframeSeconds === timeframeSeconds)
+      : candleValues.length === 0 || candleValues.some((c) => c.status === 'OK');
+
+    if (conn !== 'CONNECTED') {
+      return {
+        ok: false,
+        reason: `Corretora não ligada (${conn}). Novas entradas bloqueadas.`,
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    if (this.reconnectSyncPending) {
+      return {
+        ok: false,
+        reason: 'Reconexão em curso — a concluir reconciliação de saldo, posições e velas antes de operar.',
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: true,
+      };
+    }
+
+    if (!this.initialSyncDone || this.lastSyncedAt === null) {
+      return {
+        ok: false,
+        reason: 'Sincronização inicial com a corretora ainda não concluída.',
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    if (!assetsReady) {
+      return {
+        ok: false,
+        reason: 'Lista de ativos da corretora ainda não carregada.',
+        assetsReady: false,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    if (
+      this.lastBalanceSyncInfo.state !== 'SYNCHRONIZED' ||
+      this.lastBalanceSyncInfo.confirmedBalance === null
+    ) {
+      return {
+        ok: false,
+        reason: this.lastBalanceSyncInfo.reason || 'Saldo da conta ainda em sincronização.',
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    const mode = this.cb.client.getAccountMode();
+    const recentTrades = listTrades(this.cb.userKey, 40).filter((t) => t.accountMode === mode);
+    const unconfirmedTrade = recentTrades.find(
+      (t) =>
+        t.status === 'PENDING' ||
+        t.status === 'UNKNOWN' ||
+        t.executionState === 'RESULTADO_PENDENTE',
+    );
+    if (unconfirmedTrade) {
+      return {
+        ok: false,
+        reason: `Operação #${unconfirmedTrade.brokerOrderId || unconfirmedTrade.id.slice(0, 8)} (${unconfirmedTrade.asset}) aguarda confirmação/resultado oficial.`,
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    const blockingAlert = this.activeAlerts.find(
+      (a) =>
+        !a.resolved &&
+        (a.code === 'DIVERGENCE_DETECTED' ||
+          a.code === 'BALANCE_MISMATCH' ||
+          a.code === 'SYNC_ERROR'),
+    );
+    if (blockingAlert) {
+      return {
+        ok: false,
+        reason: blockingAlert.message,
+        assetsReady,
+        candlesReady,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
+    if (targetedCandleHealth && targetedCandleHealth.status !== 'OK') {
+      return {
+        ok: false,
+        reason:
+          targetedCandleHealth.message ||
+          `Série de velas de ${targetedCandleHealth.asset} indisponível (${targetedCandleHealth.status}).`,
+        assetsReady,
+        candlesReady: false,
+        reconnectSyncPending: this.reconnectSyncPending,
+      };
+    }
+
     return {
-      state: this.cb.client.getConnectionStatus() !== 'CONNECTED' ? 'DISCONNECTED' : this.statusState,
+      ok: true,
+      reason: null,
+      assetsReady,
+      candlesReady,
+      reconnectSyncPending: this.reconnectSyncPending,
+    };
+  }
+
+  getStatus(): SyncStatus {
+    const conn = this.cb.client.getConnectionStatus();
+    const effectiveState: SyncStatus['state'] =
+      conn !== 'CONNECTED' ? 'DISCONNECTED' : this.statusState;
+    const effectiveHealth: SyncHealthState =
+      conn === 'RECONNECTING'
+        ? 'RECONNECTING'
+        : conn === 'DISCONNECTED'
+          ? 'DISCONNECTED'
+          : conn === 'ERROR'
+            ? 'ERROR'
+            : conn === 'CONNECTING'
+              ? 'CONNECTED'
+              : this.healthState;
+    const gate = this.canAuthorizeEntry(null, null);
+
+    return {
+      state: effectiveState,
+      healthState: effectiveHealth,
+      sessionId: this.sessionId,
+      eventId: this.lastEventId,
+      seq: this.seq,
+      source: this.lastSource,
+      updatedAt: this.updatedAt,
       lastSyncedAt: this.lastSyncedAt,
       lastBalanceCheckedAt: this.lastBalanceCheckedAt,
       lastReconciledAt: this.lastSyncedAt,
@@ -92,6 +527,17 @@ export class ReconciliationService {
       pendingResultCount: this.pendingResultCount,
       openPositionsOnBroker: this.openPositionsOnBroker,
       activeAlerts: this.activeAlerts.slice(0, 12),
+      balanceSync: this.lastBalanceSyncInfo,
+      errors: this.syncErrors.slice(0, 12),
+      candleHealth: { ...this.candleHealthMap },
+      listedAssetsCount: this.listedAssetsCount,
+      openAssetsCount: this.openAssetsCount,
+      purchasableAssetsCount: this.purchasableAssetsCount,
+      assetsReady: gate.assetsReady,
+      candlesReady: gate.candlesReady,
+      reconnectSyncPending: gate.reconnectSyncPending,
+      entrySyncReady: gate.ok,
+      entryBlockReason: gate.reason,
     };
   }
 
@@ -136,14 +582,58 @@ export class ReconciliationService {
   }
 
   private recomputeStatusState(): void {
-    if (this.cb.client.getConnectionStatus() !== 'CONNECTED') {
+    const conn = this.cb.client.getConnectionStatus();
+    if (conn === 'RECONNECTING') {
       this.statusState = 'DISCONNECTED';
+      this.healthState = 'RECONNECTING';
       return;
     }
+    if (conn === 'DISCONNECTED') {
+      this.statusState = 'DISCONNECTED';
+      this.healthState = 'DISCONNECTED';
+      return;
+    }
+    if (conn === 'ERROR') {
+      this.statusState = 'DIVERGENCE_ALERT';
+      this.healthState = 'ERROR';
+      return;
+    }
+    if (conn === 'CONNECTING') {
+      this.statusState = 'SYNCING';
+      this.healthState = 'CONNECTED';
+      return;
+    }
+
     const hasUnresolvedDivergence = this.activeAlerts.some(
-      (a) => !a.resolved && (a.code === 'DIVERGENCE_DETECTED' || a.code === 'BALANCE_MISMATCH'),
+      (a) =>
+        !a.resolved &&
+        (a.code === 'DIVERGENCE_DETECTED' ||
+          a.code === 'BALANCE_MISMATCH' ||
+          a.code === 'SYNC_ERROR'),
     );
-    this.statusState = hasUnresolvedDivergence ? 'DIVERGENCE_ALERT' : 'SYNCHRONIZED';
+    const hasUnresolvedCriticalError = this.syncErrors.some(
+      (e) => !e.resolved && (e.code === 'RECONNECT_SYNC_FAILED' || e.code === 'BROKER_DISCONNECTED'),
+    );
+
+    if (hasUnresolvedDivergence || hasUnresolvedCriticalError) {
+      this.statusState = 'DIVERGENCE_ALERT';
+      this.healthState = 'ERROR';
+      return;
+    }
+
+    if (
+      !this.initialSyncDone ||
+      this.reconnectSyncPending ||
+      this.isDeepSyncInFlight ||
+      this.lastBalanceSyncInfo.state !== 'SYNCHRONIZED'
+    ) {
+      this.statusState = 'SYNCING';
+      this.healthState = 'SYNCING';
+      return;
+    }
+
+    this.statusState = 'SYNCHRONIZED';
+    this.healthState = 'SYNCHRONIZED';
   }
 
   private findMatchingBrokerPosition(
@@ -223,17 +713,38 @@ export class ReconciliationService {
 
   async reconcile(options?: { forceBalanceRefresh?: boolean; forceFullCheck?: boolean }): Promise<SyncStatus> {
     if (this.cb.client.getConnectionStatus() !== 'CONNECTED') {
-      this.statusState = 'DISCONNECTED';
+      this.setDisconnected();
       return this.getStatus();
     }
 
     if (this.inFlight) {
-      return this.inFlight;
+      if (options?.forceFullCheck) {
+        await this.inFlight.catch(() => {});
+        if (this.cb.client.getConnectionStatus() !== 'CONNECTED') {
+          this.setDisconnected();
+          return this.getStatus();
+        }
+        if (this.inFlight) {
+          return this.inFlight;
+        }
+      } else {
+        return this.inFlight;
+      }
     }
 
     const run = async (): Promise<SyncStatus> => {
       const prevState = this.statusState;
-      this.statusState = 'SYNCING';
+      const prevHealth = this.healthState;
+      const isDeep =
+        !this.initialSyncDone ||
+        this.reconnectSyncPending ||
+        Boolean(options?.forceFullCheck);
+      this.isDeepSyncInFlight = isDeep;
+      if (isDeep) {
+        this.statusState = 'SYNCING';
+        this.healthState = 'SYNCING';
+        this.bumpEvent('RECONCILIATION');
+      }
 
       const mode = this.cb.client.getAccountMode();
       const localNow = Date.now();
@@ -260,6 +771,7 @@ export class ReconciliationService {
         Boolean(options?.forceFullCheck) ||
         unconfirmed.length > 0 ||
         expiredOpen.length > 0 ||
+        this.lastBalanceSyncInfo.state !== 'SYNCHRONIZED' ||
         !this.lastBalanceCheckedAt ||
         localNow - this.lastBalanceCheckedAt >= 10_000;
 
@@ -276,7 +788,8 @@ export class ReconciliationService {
       ]);
 
       this.openPositionsOnBroker = openPositions.length;
-      const currentBalance = this.cb.client.getActiveBalance()?.amount ?? null;
+      const activeBalObj = this.cb.client.getActiveBalance();
+      const currentBalance = activeBalObj?.amount ?? null;
       let mutated = false;
 
       // 1. Discover any active OPEN position on broker that isn't stored locally yet (deduplicated strictly by ID)
@@ -356,7 +869,14 @@ export class ReconciliationService {
           typeof closedMatch.profit === 'number' &&
           Number.isFinite(closedMatch.profit)
         ) {
-          if (trade.status === 'UNKNOWN' || trade.executionState === 'ACEITE_PELA_CORRETORA') {
+          const isExpiredDrift = Boolean(
+            trade.expectedExpiresAt && localNow >= trade.expectedExpiresAt + 5_000,
+          );
+          if (
+            trade.status === 'UNKNOWN' ||
+            trade.executionState === 'ACEITE_PELA_CORRETORA' ||
+            isExpiredDrift
+          ) {
             this.divergencesDetectedCount += 1;
             this.divergencesFixedCount += 1;
             this.pushAlert({
@@ -432,7 +952,6 @@ export class ReconciliationService {
           const lookupId = trade.brokerOrderId || trade.brokerPositionId;
 
           if (brokerNowMs >= expAt + 1_500) {
-            // Expired: check betinfo or queryOptionById for official outcome
             if (lookupId) {
               const betSettled = await this.cb.client.queryBetInfo(lookupId).catch(() => null);
               if (betSettled) {
@@ -509,7 +1028,6 @@ export class ReconciliationService {
               pendingResCount += 1;
             }
           } else {
-            // Unexpired OPEN trade: if still stuck in ACEITE_PELA_CORRETORA, query by ID or promote to EM ANDAMENTO
             if (trade.executionState === 'ACEITE_PELA_CORRETORA' && localNow - trade.openedAt >= 2_000) {
               if (lookupId && this.cb.client.queryOptionById) {
                 const queried = await this.cb.client.queryOptionById(lookupId).catch(() => null);
@@ -767,9 +1285,23 @@ export class ReconciliationService {
 
       this.pendingResultCount = pendingResCount;
       this.lastSyncedAt = Date.now();
+      this.initialSyncDone = true;
+      if (options?.forceFullCheck || !this.reconnectSyncPending) {
+        this.reconnectSyncPending = false;
+      } else if (this.lastBalanceSyncInfo.state === 'SYNCHRONIZED' || openPositions.length >= 0) {
+        this.reconnectSyncPending = false;
+      }
+      this.evaluateBalanceSync(activeBalObj, mode);
+      if (mutated || isDeep) {
+        this.bumpEvent('RECONCILIATION');
+      }
+
+      // Clear inFlight sentinel before recomputing final statusState so state doesn't remain SYNCING
+      this.isDeepSyncInFlight = false;
+      this.inFlight = null;
       this.recomputeStatusState();
 
-      if (mutated || prevState !== this.statusState) {
+      if (mutated || prevState !== this.statusState || prevHealth !== this.healthState) {
         this.cb.onEmitState();
       }
 
@@ -777,7 +1309,9 @@ export class ReconciliationService {
     };
 
     this.inFlight = run().finally(() => {
+      this.isDeepSyncInFlight = false;
       this.inFlight = null;
+      this.recomputeStatusState();
     });
     return this.inFlight;
   }
@@ -825,7 +1359,8 @@ export class ReconciliationService {
     let localTrade = this.findLocalTradeForBrokerRecord(trades, brokerRecord);
     const localNow = Date.now();
     await this.cb.client.refreshBalances().catch(() => []);
-    const currentBal = this.cb.client.getActiveBalance()?.amount ?? null;
+    const activeBal = this.cb.client.getActiveBalance();
+    const currentBal = activeBal?.amount ?? null;
 
     if (!localTrade) {
       const openedAtMs = brokerRecord.openedAtMs ?? localNow;
@@ -908,6 +1443,8 @@ export class ReconciliationService {
     }
 
     this.lastSyncedAt = Date.now();
+    this.evaluateBalanceSync(activeBal, mode);
+    this.bumpEvent('RECONCILIATION');
     this.recomputeStatusState();
     this.cb.onEmitState();
 
@@ -915,7 +1452,7 @@ export class ReconciliationService {
       brokerRecord.resultPending
         ? 'RESULTADO PENDENTE'
         : brokerRecord.status === 'OPEN'
-          ? 'EM ANDAMENTO'
+          ? 'EM EXECUÇÃO'
           : brokerRecord.status;
 
     return {

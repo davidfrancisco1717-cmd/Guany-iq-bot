@@ -8,7 +8,7 @@ import type {
   TradeDirection,
 } from '../../shared/types.ts';
 
-export const SUPPORTED_TIMEFRAMES_SECONDS = [60, 300, 900, 1800, 3600, 14400] as const;
+export const SUPPORTED_TIMEFRAMES_SECONDS = [60] as const;
 
 export function formatTimeframeLabel(timeframeSeconds: number): string {
   if (timeframeSeconds >= 3600 && timeframeSeconds % 3600 === 0) {
@@ -17,441 +17,518 @@ export function formatTimeframeLabel(timeframeSeconds: number): string {
   return `M${Math.max(1, Math.round(timeframeSeconds / 60))}`;
 }
 
-export function getMhiCandlesPerCycle(timeframeSeconds: number): number {
-  switch (timeframeSeconds) {
-    case 60: // M1 -> 5-minute blocks (:00, :05, :10...)
-      return 5;
-    case 300: // M5 -> 30-minute blocks (:00, :30)
-      return 6;
-    case 900: // M15 -> 1-hour blocks (:00)
-      return 4;
-    case 1800: // M30 -> 2-hour blocks (00:00, 02:00...)
-      return 4;
-    case 3600: // H1 -> 4-hour blocks (00:00, 04:00...)
-      return 4;
-    case 14400: // H4 -> 24-hour blocks (00:00)
-      return 6;
-    default:
-      return 5;
-  }
+export function getMhiCandlesPerCycle(timeframeSeconds = 60): number {
+  return 5;
 }
 
-export function getMhiEntryWindowSeconds(timeframeSeconds: number): number {
-  switch (timeframeSeconds) {
-    case 60:
-      return 45;
-    case 300:
-      return 120;
-    case 900:
-      return 240;
-    case 1800:
-      return 360;
-    case 3600:
-      return 600;
-    case 14400:
-      return 900;
-    default:
-      return Math.min(300, Math.max(30, Math.round(timeframeSeconds * 0.6)));
-  }
+export function getMhiEntryWindowSeconds(timeframeSeconds = 60): number {
+  return 48;
 }
 
-function formatUtcClock(sec: number): string {
+export function formatUtcClock(sec: number): string {
   const d = new Date(sec * 1000);
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
 }
 
-function classifyMhiCandle(candle: Candle, avgBody: number): {
+export function formatQuadrantLabel(startSec: number): string {
+  // startSec is :00, end minute is :04 (startSec + 240)
+  return `${formatUtcClock(startSec)}–${formatUtcClock(startSec + 240)}`;
+}
+
+function classifyCandleColor(candle: Candle): {
+  color: 'VERDE' | 'VERMELHA' | 'NEUTRA';
   type: MhiCandleType;
   bodyPercent: number;
 } {
   const range = Math.max(0, candle.max - candle.min);
   const body = Math.abs(candle.close - candle.open);
-  const bodyRatio = range > 0 ? body / range : 0;
-  const bodyPercent = Math.round(bodyRatio * 100);
+  const bodyPercent = range > 0 ? Math.round((body / range) * 100) : 0;
 
-  if (
-    range <= 0 ||
-    body <= 1e-12 ||
-    bodyRatio < 0.22 ||
-    (avgBody > 0 && body < avgBody * 0.18 && bodyRatio < 0.35)
-  ) {
-    return { type: 'INDECISAO', bodyPercent };
+  if (candle.close > candle.open) {
+    return { color: 'VERDE', type: 'VERDE', bodyPercent };
+  } else if (candle.close < candle.open) {
+    return { color: 'VERMELHA', type: 'VERMELHA', bodyPercent };
+  } else {
+    return { color: 'NEUTRA', type: 'NEUTRA', bodyPercent: 0 };
   }
-
-  return {
-    type: candle.close > candle.open ? 'ALTA' : 'BAIXA',
-    bodyPercent,
-  };
 }
 
-function shortTypeChar(type: MhiCandleType): string {
-  return type === 'ALTA' ? 'A' : type === 'BAIXA' ? 'B' : 'I';
+function shortColorChar(color: 'VERDE' | 'VERMELHA' | 'NEUTRA'): string {
+  return color === 'VERDE' ? 'V' : color === 'VERMELHA' ? 'B' : 'N';
 }
 
 /**
- * Estratégia MHI — Método da Hora de Início.
- * Totalmente independente das regras da Lógica do Preço.
- * Lê exclusivamente as 3 primeiras velas fechadas de cada ciclo no timeframe escolhido.
+ * Parâmetros para avaliação da Estratégia MHI.
+ * Nota: indicatorSnapshot e priceAction são aceites apenas por compatibilidade
+ * com interfaces legadas, mas JAMAIS influenciam ou alteram a decisão da MHI.
  */
-export function evaluateMhiStrategy(params: {
+export interface EvaluateMhiStrategyParams {
   closedCandles: Candle[];
   timeframeSeconds: number;
   durationMinutes?: number;
   serverTimestampSec?: number;
-  dataFresh: boolean;
-  indicators: IndicatorSnapshot;
-  priceAction: PriceActionSnapshot;
-  minConfidence: number;
+  dataFresh?: boolean;
+  minConfidence?: number;
   sequenceBonus?: number;
-}): MhiSnapshot {
+  executedQuadrants?: Set<number> | Map<number, number>;
+  // Parâmetros opcionais ignorados pelo motor autónomo:
+  indicators?: IndicatorSnapshot;
+  priceAction?: PriceActionSnapshot;
+}
+
+/**
+ * Estratégia MHI — Método da Hora de Início (Motor Totalmente Independente).
+ *
+ * 1. Timeframe obrigatório: M1.
+ * 2. Quadrantes de 5 minutos alinhados ao relógio da corretora (12:00–12:04, 12:05–12:09, etc.).
+ * 3. Em cada quadrante concluído, analisa exclusivamente as 3 últimas velas fechadas (C3, C4, C5).
+ * 4. Classificação:
+ *    - VERDE: close > open
+ *    - VERMELHA: close < open
+ *    - NEUTRA: close === open
+ * 5. Regra da Minoria:
+ *    - 3 vermelhas / 0 verdes -> Minoria VERDE -> CALL
+ *    - 2 vermelhas / 1 verde  -> Minoria VERDE -> CALL
+ *    - 2 verdes / 1 vermelha  -> Minoria VERMELHA -> PUT
+ *    - 3 verdes / 0 vermelhas -> Minoria VERMELHA -> PUT
+ *    - Empate ou velas neutras -> HOLD
+ * 6. Entrada:
+ *    - Na primeira vela do quadrante seguinte (primeiros 48s), sem dados futuros.
+ * 7. Autonomia absoluta:
+ *    - Nenhuma outra estratégia (Price Action, SMC, Wyckoff, etc.) interfere.
+ */
+export function evaluateMhiStrategy(params: EvaluateMhiStrategyParams): MhiSnapshot {
   const {
     closedCandles,
     timeframeSeconds,
     durationMinutes,
     serverTimestampSec,
-    dataFresh,
-    indicators,
-    priceAction,
-    minConfidence,
-    sequenceBonus = 0,
+    dataFresh = true,
+    executedQuadrants,
   } = params;
 
   const refNowSec = serverTimestampSec ?? Math.floor(Date.now() / 1000);
   const tfLabel = formatTimeframeLabel(timeframeSeconds);
-  const candlesPerCycle = getMhiCandlesPerCycle(timeframeSeconds);
-  const cycleDurationSec = timeframeSeconds * candlesPerCycle;
-  const cycleStartSec = Math.floor(refNowSec / cycleDurationSec) * cycleDurationSec;
-  const cycleEndSec = cycleStartSec + cycleDurationSec;
-  const cycleLabel = `${formatUtcClock(cycleStartSec)}–${formatUtcClock(cycleEndSec)} (${tfLabel})`;
-  const windowSec = getMhiEntryWindowSeconds(timeframeSeconds);
 
-  const emptyResult = (
-    state: MhiSnapshot['state'],
-    stateLabel: string,
-    validationResult: string,
-    reason: string,
-    candlesInCycle: MhiCycleCandle[] = [],
-  ): MhiSnapshot => ({
-    state,
-    stateLabel,
-    timeframeSeconds,
-    timeframeLabel: tfLabel,
-    cycleStartSec,
-    cycleEndSec,
-    cycleLabel,
-    candlesPerCycle,
-    candlesInCycle,
-    sequenceTag: candlesInCycle.length === 3 ? candlesInCycle.map((c) => shortTypeChar(c.type)).join('') : null,
-    sequenceLabel: candlesInCycle.length > 0 ? candlesInCycle.map((c) => c.type).join(' · ') : 'A aguardar velas',
-    alternationType: 'INCOMPLETO',
-    alternationLabel: 'Ciclo em formação',
-    indecisionCount: candlesInCycle.filter((c) => c.type === 'INDECISAO').length,
-    direction: 'AGUARDAR',
-    entryWindowOpen: false,
-    entryWindowRemainingSec: 0,
-    validationResult,
-    confidenceScore: 0,
-    valid: false,
-    reason,
-  });
-
-  const maxMhiMinutes = Math.max(15, Math.round((timeframeSeconds / 60) * 3));
-  if (durationMinutes !== undefined && durationMinutes > maxMhiMinutes) {
-    return emptyResult(
-      'BLOQUEADO',
-      'Expiração incompatível com MHI',
-      `Ignorado: MHI não compatível com expiração fixa de ${durationMinutes}m em ${tfLabel}`,
-      `MHI ignorado para expiração fixa de ${durationMinutes}m em ${tfLabel} (sem alterar expiração).`,
-    );
-  }
-
-  if (!dataFresh || closedCandles.length < 15) {
-    return emptyResult(
-      'BLOQUEADO',
-      'Dados insuficientes',
-      'Rejeitado: dados de velas incompletos ou desatualizados',
-      'Dados de velas fechadas insuficientes ou desatualizados para validar o ciclo MHI.',
-    );
-  }
-
-  // Average body over recent closed candles to detect micro-doji indecision accurately
-  const recentLookback = closedCandles.slice(-20);
-  const avgBody =
-    recentLookback.reduce((acc, c) => acc + Math.abs(c.close - c.open), 0) /
-    Math.max(1, recentLookback.length);
-
-  // Collect strictly closed candles belonging to the current cycle [cycleStartSec, cycleStartSec + 3*tf)
-  // Tolerate up to +-3s timestamp drift from broker candle alignment
-  const firstThreeTargets = [
-    cycleStartSec,
-    cycleStartSec + timeframeSeconds,
-    cycleStartSec + timeframeSeconds * 2,
-  ];
-  const toleranceSec = Math.max(3, Math.floor(timeframeSeconds * 0.05));
-
-  const matchedCandles: Candle[] = [];
-  for (const targetFrom of firstThreeTargets) {
-    const match = closedCandles.find(
-      (c) =>
-        Math.abs(c.from - targetFrom) <= toleranceSec &&
-        c.to <= refNowSec + 1,
-    );
-    if (match) {
-      matchedCandles.push(match);
-    }
-  }
-
-  const classifiedPartial: MhiCycleCandle[] = matchedCandles.map((c, idx) => {
-    const cls = classifyMhiCandle(c, avgBody);
+  // Timeframe obrigatório: M1 (60 segundos)
+  if (timeframeSeconds !== 60) {
     return {
-      index: (idx + 1) as 1 | 2 | 3,
-      from: c.from,
-      to: c.to,
-      type: cls.type,
-      bodyPercent: cls.bodyPercent,
+      state: 'BLOQUEADO',
+      stateLabel: 'Timeframe incompatível',
+      timeframeSeconds,
+      timeframeLabel: tfLabel,
+      cycleStartSec: Math.floor(refNowSec / 300) * 300,
+      cycleEndSec: Math.floor(refNowSec / 300) * 300 + 300,
+      cycleLabel: formatQuadrantLabel(Math.floor(refNowSec / 300) * 300),
+      quadrantLabel: formatQuadrantLabel(Math.floor(refNowSec / 300) * 300),
+      candlesPerCycle: 5,
+      candlesInCycle: [],
+      referenceCandles: [],
+      greenCount: 0,
+      redCount: 0,
+      neutralCount: 0,
+      minorityColor: 'NENHUMA',
+      sequenceTag: null,
+      sequenceLabel: 'Timeframe incompatível',
+      alternationType: 'INCOMPLETO',
+      alternationLabel: 'Exige M1',
+      indecisionCount: 0,
+      direction: 'AGUARDAR',
+      entryWindowOpen: false,
+      entryWindowRemainingSec: 0,
+      validationResult: `Rejeitado: MHI exige timeframe M1 (atual: ${tfLabel})`,
+      confidenceScore: 30,
+      valid: false,
+      reason: `Timeframe obrigatório da MHI é M1 (1 minuto). Timeframe atual: ${tfLabel}.`,
     };
-  });
-
-  // Step 1/2 check: ensure all 3 first candles of current cycle exist and are closed
-  const entryStartSec = cycleStartSec + timeframeSeconds * 3;
-  if (refNowSec < entryStartSec) {
-    const completedCount = classifiedPartial.length;
-    return emptyResult(
-      'ANALISANDO',
-      `A analisar ciclo (${completedCount}/3 velas)`,
-      `A aguardar conclusão das 3 primeiras velas do ciclo (${completedCount}/3 fechadas)`,
-      `Ciclo ${cycleLabel} em formação: ${completedCount}/3 primeiras velas fechadas.`,
-      classifiedPartial,
-    );
   }
 
-  if (matchedCandles.length < 3) {
-    return emptyResult(
-      'BLOQUEADO',
-      'Ciclo incompleto',
-      'Rejeitado: faltam velas fechadas no início do ciclo',
-      `Dados incompletos no ciclo ${cycleLabel}: apenas ${matchedCandles.length}/3 velas iniciais disponíveis.`,
-      classifiedPartial,
-    );
+  // Alinhamento ao relógio da corretora em intervalos de 5 minutos (300 segundos)
+  const currentBlockStartSec = Math.floor(refNowSec / 300) * 300;
+  const currentBlockEndSec = currentBlockStartSec + 300;
+  const secondsIntoCurrentBlock = refNowSec - currentBlockStartSec;
+  const inFirstCandle = secondsIntoCurrentBlock < 60;
+
+  // O quadrante concluído cuja análise determina a entrada
+  const concludedQuadrantStartSec = inFirstCandle
+    ? currentBlockStartSec - 300
+    : currentBlockStartSec;
+  const concludedQuadrantEndSec = concludedQuadrantStartSec + 300;
+  const concludedQuadrantLabel = formatQuadrantLabel(concludedQuadrantStartSec);
+  const nextQuadrantStartSec = concludedQuadrantEndSec;
+  const nextQuadrantLabel = formatQuadrantLabel(nextQuadrantStartSec);
+
+  // Verificação de integridade dos dados das velas
+  if (!dataFresh || closedCandles.length < 5) {
+    return {
+      state: 'BLOQUEADO',
+      stateLabel: 'Dados insuficientes',
+      timeframeSeconds: 60,
+      timeframeLabel: 'M1',
+      cycleStartSec: concludedQuadrantStartSec,
+      cycleEndSec: concludedQuadrantEndSec,
+      cycleLabel: concludedQuadrantLabel,
+      quadrantLabel: concludedQuadrantLabel,
+      concludedQuadrantStartSec,
+      concludedQuadrantEndSec,
+      nextQuadrantStartSec,
+      candlesPerCycle: 5,
+      candlesInCycle: [],
+      referenceCandles: [],
+      greenCount: 0,
+      redCount: 0,
+      neutralCount: 0,
+      minorityColor: 'NENHUMA',
+      sequenceTag: null,
+      sequenceLabel: 'Sem dados suficientes',
+      alternationType: 'INCOMPLETO',
+      alternationLabel: 'Dados insuficientes',
+      indecisionCount: 0,
+      direction: 'AGUARDAR',
+      entryWindowOpen: false,
+      entryWindowRemainingSec: 0,
+      validationResult: 'Rejeitado: dados de velas fechadas insuficientes ou desatualizados',
+      confidenceScore: 30,
+      valid: false,
+      reason: 'Dados de velas fechadas insuficientes ou desatualizados para validar o quadrante MHI.',
+    };
   }
 
-  // Step 8: Validate entry window (only valid right after the 3rd candle closes, before candle 4 closes or window expires)
-  const elapsedInEntrySec = refNowSec - entryStartSec;
+  // Localizar as 3 últimas velas fechadas do quadrante concluído:
+  // No quadrante [startSec, startSec + 300):
+  // Vela 3: startSec + 120 (:02)
+  // Vela 4: startSec + 180 (:03)
+  // Vela 5: startSec + 240 (:04, fecho em startSec + 300)
+  const target3From = concludedQuadrantStartSec + 120;
+  const target4From = concludedQuadrantStartSec + 180;
+  const target5From = concludedQuadrantStartSec + 240;
+  const toleranceSec = 3;
+
+  const c3 = closedCandles.find(
+    (c) => Math.abs(c.from - target3From) <= toleranceSec && c.to <= refNowSec + 1,
+  );
+  const c4 = closedCandles.find(
+    (c) => Math.abs(c.from - target4From) <= toleranceSec && c.to <= refNowSec + 1,
+  );
+  const c5 = closedCandles.find(
+    (c) => Math.abs(c.from - target5From) <= toleranceSec && c.to <= refNowSec + 1,
+  );
+
+  // Se ainda estamos no meio do quadrante atual (minutos :01, :02, :03, :04):
+  if (!inFirstCandle) {
+    const closedCountInCurrent = Math.min(5, Math.floor(secondsIntoCurrentBlock / 60));
+    return {
+      state: 'ANALISANDO',
+      stateLabel: `A aguardar quadrante (${closedCountInCurrent}/5)`,
+      timeframeSeconds: 60,
+      timeframeLabel: 'M1',
+      cycleStartSec: currentBlockStartSec,
+      cycleEndSec: currentBlockEndSec,
+      cycleLabel: formatQuadrantLabel(currentBlockStartSec),
+      quadrantLabel: formatQuadrantLabel(currentBlockStartSec),
+      concludedQuadrantStartSec,
+      concludedQuadrantEndSec,
+      nextQuadrantStartSec: currentBlockEndSec,
+      candlesPerCycle: 5,
+      candlesInCycle: [],
+      referenceCandles: [],
+      greenCount: 0,
+      redCount: 0,
+      neutralCount: 0,
+      minorityColor: 'NENHUMA',
+      sequenceTag: null,
+      sequenceLabel: 'A aguardar conclusão do quadrante',
+      alternationType: 'INCOMPLETO',
+      alternationLabel: `Quadrante em formação (${closedCountInCurrent}/5 velas)`,
+      indecisionCount: 0,
+      direction: 'AGUARDAR',
+      entryWindowOpen: false,
+      entryWindowRemainingSec: 0,
+      validationResult: 'A aguardar encerramento do quadrante',
+      confidenceScore: 40,
+      valid: false,
+      reason: `Quadrante ${formatQuadrantLabel(currentBlockStartSec)} em formação. Entrada autorizada exclusivamente na 1ª vela do quadrante seguinte.`,
+    };
+  }
+
+  // Estamos na 1ª vela do novo quadrante (minuto :00, de 0 a 59 segundos):
+  // As 3 velas de referência do quadrante concluído devem estar disponíveis
+  if (!c3 || !c4 || !c5) {
+    return {
+      state: 'BLOQUEADO',
+      stateLabel: 'Quadrante incompleto',
+      timeframeSeconds: 60,
+      timeframeLabel: 'M1',
+      cycleStartSec: concludedQuadrantStartSec,
+      cycleEndSec: concludedQuadrantEndSec,
+      cycleLabel: concludedQuadrantLabel,
+      quadrantLabel: concludedQuadrantLabel,
+      concludedQuadrantStartSec,
+      concludedQuadrantEndSec,
+      nextQuadrantStartSec,
+      candlesPerCycle: 5,
+      candlesInCycle: [],
+      referenceCandles: [],
+      greenCount: 0,
+      redCount: 0,
+      neutralCount: 0,
+      minorityColor: 'NENHUMA',
+      sequenceTag: null,
+      sequenceLabel: 'Velas de referência em falta',
+      alternationType: 'INCOMPLETO',
+      alternationLabel: 'Velas em falta',
+      indecisionCount: 0,
+      direction: 'AGUARDAR',
+      entryWindowOpen: false,
+      entryWindowRemainingSec: 0,
+      validationResult: 'Rejeitado: velas de referência do quadrante anterior não localizadas',
+      confidenceScore: 35,
+      valid: false,
+      reason: `Quadrante ${concludedQuadrantLabel} incompleto: não foram encontradas as 3 últimas velas fechadas.`,
+    };
+  }
+
+  // Classificar cada uma das 3 últimas velas do quadrante concluído
+  const ref1 = classifyCandleColor(c3);
+  const ref2 = classifyCandleColor(c4);
+  const ref3 = classifyCandleColor(c5);
+
+  const referenceCandles: MhiCycleCandle[] = [
+    {
+      index: 1,
+      from: c3.from,
+      to: c3.to,
+      open: c3.open,
+      close: c3.close,
+      max: c3.max,
+      min: c3.min,
+      color: ref1.color,
+      type: ref1.type,
+      bodyPercent: ref1.bodyPercent,
+    },
+    {
+      index: 2,
+      from: c4.from,
+      to: c4.to,
+      open: c4.open,
+      close: c4.close,
+      max: c4.max,
+      min: c4.min,
+      color: ref2.color,
+      type: ref2.type,
+      bodyPercent: ref2.bodyPercent,
+    },
+    {
+      index: 3,
+      from: c5.from,
+      to: c5.to,
+      open: c5.open,
+      close: c5.close,
+      max: c5.max,
+      min: c5.min,
+      color: ref3.color,
+      type: ref3.type,
+      bodyPercent: ref3.bodyPercent,
+    },
+  ];
+
+  const greenCount =
+    (ref1.color === 'VERDE' ? 1 : 0) +
+    (ref2.color === 'VERDE' ? 1 : 0) +
+    (ref3.color === 'VERDE' ? 1 : 0);
+  const redCount =
+    (ref1.color === 'VERMELHA' ? 1 : 0) +
+    (ref2.color === 'VERMELHA' ? 1 : 0) +
+    (ref3.color === 'VERMELHA' ? 1 : 0);
+  const neutralCount =
+    (ref1.color === 'NEUTRA' ? 1 : 0) +
+    (ref2.color === 'NEUTRA' ? 1 : 0) +
+    (ref3.color === 'NEUTRA' ? 1 : 0);
+
+  const sequenceTag = `${shortColorChar(ref1.color)}${shortColorChar(ref2.color)}${shortColorChar(ref3.color)}`;
+  const sequenceLabel = `${ref1.color} · ${ref2.color} · ${ref3.color}`;
+
+  // Janela de entrada na 1ª vela do novo quadrante (primeiros 48s)
+  const windowSec = getMhiEntryWindowSeconds(60);
+  const elapsedInEntrySec = secondsIntoCurrentBlock;
   const entryWindowOpen = elapsedInEntrySec >= 0 && elapsedInEntrySec <= windowSec;
-  const entryWindowRemainingSec = entryWindowOpen
-    ? Math.max(0, Math.round(windowSec - elapsedInEntrySec))
-    : 0;
+  const entryWindowRemainingSec = entryWindowOpen ? Math.max(0, windowSec - elapsedInEntrySec) : 0;
 
-  const candlesInCycle = classifiedPartial;
-  const sequenceTag = candlesInCycle.map((c) => shortTypeChar(c.type)).join('');
-  const sequenceLabel = candlesInCycle.map((c) => c.type).join(' · ');
-  const bullCount = candlesInCycle.filter((c) => c.type === 'ALTA').length;
-  const bearCount = candlesInCycle.filter((c) => c.type === 'BAIXA').length;
-  const indecisionCount = candlesInCycle.filter((c) => c.type === 'INDECISAO').length;
+  // Verificação de duplicação para o mesmo quadrante
+  const alreadyExecuted =
+    executedQuadrants instanceof Set
+      ? executedQuadrants.has(currentBlockStartSec)
+      : executedQuadrants instanceof Map
+        ? executedQuadrants.has(currentBlockStartSec)
+        : false;
 
-  // Step 5: Analyze alternation vs predominance
+  // 5. REGRA DA MINORIA MHI (Critérios objetivos sem qualquer confluência externa)
+  let direction: TradeDirection | 'AGUARDAR' = 'AGUARDAR';
+  let minorityColor: 'VERDE' | 'VERMELHA' | 'NEUTRA' | 'NENHUMA' = 'NENHUMA';
+  let score = 40;
+  let valid = false;
+  let validationResult = '';
+  let reason = '';
   let alternationType: MhiSnapshot['alternationType'] = 'PREDOMINANCIA';
-  let alternationLabel = 'Predominância 2x1';
-  if (indecisionCount > 0) {
+  let alternationLabel = '';
+
+  if (neutralCount > 0) {
+    // Presença de vela neutra impede determinar uma minoria única
+    direction = 'AGUARDAR';
+    minorityColor = 'NEUTRA';
+    score = 40;
+    valid = false;
     alternationType = 'INDECISAO';
-    alternationLabel = `Indecisão (${indecisionCount} vela${indecisionCount > 1 ? 's' : ''} Doji)`;
-  } else if (bullCount === 3 || bearCount === 3) {
-    alternationType = 'UNANIMIDADE';
-    alternationLabel = bullCount === 3 ? '3 velas de ALTA (sem contraste)' : '3 velas de BAIXA (sem contraste)';
-  } else if (sequenceTag === 'ABA' || sequenceTag === 'BAB') {
+    alternationLabel = `Indecisão (${neutralCount} vela neutra/Doji)`;
+    validationResult = `Rejeitado: presença de ${neutralCount} vela(s) neutra(s) (Doji)`;
+    reason = `Quadrante ${concludedQuadrantLabel} contém ${neutralCount} vela(s) neutra(s) (Doji) — minoria indefinida. Operação retida.`;
+  } else if (greenCount === redCount) {
+    // Empate na contagem de cores
+    direction = 'AGUARDAR';
+    minorityColor = 'NENHUMA';
+    score = 40;
+    valid = false;
     alternationType = 'ALTERNANCIA';
-    alternationLabel = 'Alternância simétrica (padrão sanduíche)';
+    alternationLabel = 'Empate de cores';
+    validationResult = 'Rejeitado: empate na contagem de cores';
+    reason = `Quadrante ${concludedQuadrantLabel} com empate entre verdes e vermelhas — sem minoria identificada.`;
+  } else if (greenCount < redCount) {
+    // Minoria VERDE -> CALL
+    minorityColor = 'VERDE';
+    direction = 'CALL';
+    // 3 vermelhas e 0 verdes = unanimidade forte (score 95)
+    // 2 vermelhas e 1 verde  = predominância 2x1 (score 90)
+    score = redCount === 3 ? 95 : 90;
+    valid = true;
+    alternationType = redCount === 3 ? 'UNANIMIDADE' : 'PREDOMINANCIA';
+    alternationLabel =
+      redCount === 3
+        ? '3 vermelhas e 0 verdes (Minoria VERDE)'
+        : '2 vermelhas e 1 verde (Minoria VERDE)';
+    validationResult = `Aprovado: Minoria VERDE -> CALL (${score}/100)`;
+    reason = `MHI Quadrante ${concludedQuadrantLabel} (${sequenceLabel}): minoria VERDE identificada. Ordem CALL autorizada para a 1ª vela de ${nextQuadrantLabel}.`;
   } else {
-    alternationType = 'PREDOMINANCIA';
-    alternationLabel = bullCount === 2 ? 'Predominância 2 ALTA vs 1 BAIXA' : 'Predominância 2 BAIXA vs 1 ALTA';
+    // Minoria VERMELHA -> PUT
+    minorityColor = 'VERMELHA';
+    direction = 'PUT';
+    // 3 verdes e 0 vermelhas = unanimidade forte (score 95)
+    // 2 verdes e 1 vermelha  = predominância 2x1 (score 90)
+    score = greenCount === 3 ? 95 : 90;
+    valid = true;
+    alternationType = greenCount === 3 ? 'UNANIMIDADE' : 'PREDOMINANCIA';
+    alternationLabel =
+      greenCount === 3
+        ? '3 verdes e 0 vermelhas (Minoria VERMELHA)'
+        : '2 verdes e 1 vermelha (Minoria VERMELHA)';
+    validationResult = `Aprovado: Minoria VERMELHA -> PUT (${score}/100)`;
+    reason = `MHI Quadrante ${concludedQuadrantLabel} (${sequenceLabel}): minoria VERMELHA identificada. Ordem PUT autorizada para a 1ª vela de ${nextQuadrantLabel}.`;
   }
 
-  const baseResult = (overrides: Partial<MhiSnapshot>): MhiSnapshot => ({
-    state: 'AGUARDAR',
-    stateLabel: 'A aguardar',
-    timeframeSeconds,
-    timeframeLabel: tfLabel,
-    cycleStartSec,
-    cycleEndSec,
-    cycleLabel,
-    candlesPerCycle,
-    candlesInCycle,
+  // Verificação de duplicação: se já enviou ordem neste quadrante, bloqueia
+  if (alreadyExecuted) {
+    return {
+      state: 'BLOQUEADO',
+      stateLabel: 'Ordem já enviada neste quadrante',
+      timeframeSeconds: 60,
+      timeframeLabel: 'M1',
+      cycleStartSec: concludedQuadrantStartSec,
+      cycleEndSec: concludedQuadrantEndSec,
+      cycleLabel: concludedQuadrantLabel,
+      quadrantLabel: concludedQuadrantLabel,
+      concludedQuadrantStartSec,
+      concludedQuadrantEndSec,
+      nextQuadrantStartSec,
+      candlesPerCycle: 5,
+      candlesInCycle: referenceCandles,
+      referenceCandles,
+      greenCount,
+      redCount,
+      neutralCount,
+      minorityColor,
+      sequenceTag,
+      sequenceLabel,
+      alternationType,
+      alternationLabel,
+      indecisionCount: neutralCount,
+      direction: 'AGUARDAR',
+      entryWindowOpen,
+      entryWindowRemainingSec,
+      validationResult: `Ordem já executada para o quadrante ${nextQuadrantLabel}`,
+      confidenceScore: 30,
+      valid: false,
+      reason: `Entrada MHI já realizada no quadrante ${nextQuadrantLabel}. Proteção contra entradas duplicadas ativa.`,
+      executedQuadrant: true,
+    };
+  }
+
+  // Verificação de expiração da janela de entrada da 1ª vela
+  if (!entryWindowOpen && valid) {
+    return {
+      state: 'BLOQUEADO',
+      stateLabel: 'Janela de entrada expirada',
+      timeframeSeconds: 60,
+      timeframeLabel: 'M1',
+      cycleStartSec: concludedQuadrantStartSec,
+      cycleEndSec: concludedQuadrantEndSec,
+      cycleLabel: concludedQuadrantLabel,
+      quadrantLabel: concludedQuadrantLabel,
+      concludedQuadrantStartSec,
+      concludedQuadrantEndSec,
+      nextQuadrantStartSec,
+      candlesPerCycle: 5,
+      candlesInCycle: referenceCandles,
+      referenceCandles,
+      greenCount,
+      redCount,
+      neutralCount,
+      minorityColor,
+      sequenceTag,
+      sequenceLabel,
+      alternationType,
+      alternationLabel,
+      indecisionCount: neutralCount,
+      direction: 'AGUARDAR',
+      entryWindowOpen: false,
+      entryWindowRemainingSec: 0,
+      validationResult: `Janela expirada (${elapsedInEntrySec}s > ${windowSec}s)`,
+      confidenceScore: 35,
+      valid: false,
+      reason: `Janela de entrada da 1ª vela de ${nextQuadrantLabel} expirada (${elapsedInEntrySec}s > ${windowSec}s). A aguardar próximo quadrante.`,
+    };
+  }
+
+  return {
+    state: valid ? 'OPORTUNIDADE' : 'AGUARDAR',
+    stateLabel: valid ? `Oportunidade MHI (${direction})` : 'A aguardar oportunidade',
+    timeframeSeconds: 60,
+    timeframeLabel: 'M1',
+    cycleStartSec: concludedQuadrantStartSec,
+    cycleEndSec: concludedQuadrantEndSec,
+    cycleLabel: concludedQuadrantLabel,
+    quadrantLabel: concludedQuadrantLabel,
+    concludedQuadrantStartSec,
+    concludedQuadrantEndSec,
+    nextQuadrantStartSec,
+    candlesPerCycle: 5,
+    candlesInCycle: referenceCandles,
+    referenceCandles,
+    greenCount,
+    redCount,
+    neutralCount,
+    minorityColor,
     sequenceTag,
     sequenceLabel,
     alternationType,
     alternationLabel,
-    indecisionCount,
-    direction: 'AGUARDAR',
+    indecisionCount: neutralCount,
+    direction,
     entryWindowOpen,
     entryWindowRemainingSec,
-    validationResult: 'Aguardando validação',
-    confidenceScore: 30,
-    valid: false,
-    reason: 'Sem padrão MHI válido.',
-    ...overrides,
-  });
-
-  if (!entryWindowOpen) {
-    const expiredBy = Math.max(0, Math.round(elapsedInEntrySec - windowSec));
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Janela expirada',
-      confidenceScore: 25,
-      validationResult: `Rejeitado: janela de entrada MHI expirada (${expiredBy}s após o limite)`,
-      reason: `Janela de entrada do ciclo ${cycleLabel} expirada (${elapsedInEntrySec}s > ${windowSec}s). Aguardar próximo ciclo.`,
-    });
-  }
-
-  // Reject incompatible indecision candles
-  if (indecisionCount > 0) {
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Indecisão incompatível',
-      confidenceScore: 28,
-      validationResult: `Rejeitado: ${indecisionCount} vela(s) de indecisão/Doji na sequência ${sequenceTag}`,
-      reason: `Sequência ${sequenceLabel} contém vela(s) de indecisão incompatível(eis) com MHI.`,
-    });
-  }
-
-  // Reject 3 identical candles (no minority pattern)
-  if (alternationType === 'UNANIMIDADE') {
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Sem padrão de minoria',
-      confidenceScore: 35,
-      validationResult: `Rejeitado: ausência de contraste (${sequenceLabel})`,
-      reason: `Três velas idênticas (${sequenceLabel}) no ciclo ${cycleLabel}: sem contraste de minoria MHI.`,
-    });
-  }
-
-  // Determine probable next direction by MHI Minority rule:
-  // 2 ALTA + 1 BAIXA -> PUT (minoria)
-  // 2 BAIXA + 1 ALTA -> CALL (minoria)
-  const predictedDir: TradeDirection = bullCount === 2 ? 'PUT' : 'CALL';
-
-  // Reject dead-flat / extreme volatility or unconfirmed sideways consolidation
-  if (indicators.volatilityState !== 'IDEAL') {
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Volatilidade incompatível',
-      direction: predictedDir,
-      confidenceScore: 42,
-      validationResult: `Rejeitado: volatilidade ${indicators.volatilityState} (lateralização morta ou pico extremo)`,
-      reason: `MHI ${sequenceTag} (${predictedDir}) bloqueado por volatilidade ${indicators.volatilityState}.`,
-    });
-  }
-
-  const nearSupport =
-    priceAction.nearestSSL !== null &&
-    indicators.atr14 > 0 &&
-    Math.abs(closedCandles[closedCandles.length - 1].close - priceAction.nearestSSL) <= indicators.atr14 * 1.1;
-  const nearResistance =
-    priceAction.nearestBSL !== null &&
-    indicators.atr14 > 0 &&
-    Math.abs(priceAction.nearestBSL - closedCandles[closedCandles.length - 1].close) <= indicators.atr14 * 1.1;
-
-  const hasZoneOrOscillatorConfirmation =
-    (predictedDir === 'CALL' &&
-      (nearSupport ||
-        priceAction.premiumDiscountZone === 'DISCOUNT' ||
-        indicators.rsi14 <= 48 ||
-        priceAction.retestDetected)) ||
-    (predictedDir === 'PUT' &&
-      (nearResistance ||
-        priceAction.premiumDiscountZone === 'PREMIUM' ||
-        indicators.rsi14 >= 52 ||
-        priceAction.retestDetected));
-
-  // Sideways consolidation without structural/oscillator/alternation confirmation
-  if (
-    priceAction.marketState === 'CONSOLIDAÇÃO' &&
-    alternationType !== 'ALTERNANCIA' &&
-    !hasZoneOrOscillatorConfirmation &&
-    priceAction.rangePositionPercent >= 38 &&
-    priceAction.rangePositionPercent <= 62
-  ) {
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Lateralização sem confirmação',
-      direction: predictedDir,
-      confidenceScore: 48,
-      validationResult: `Rejeitado: lateralização no centro do range (${priceAction.rangePositionPercent}%) sem confirmação`,
-      reason: `MHI ${sequenceTag} descartado: mercado lateralizado no meio do range sem confirmação estrutural.`,
-    });
-  }
-
-  // Counter-trend impulse check (prevent fighting a strong breakout trend without rejection)
-  const strongCounterTrend =
-    (predictedDir === 'PUT' &&
-      indicators.trend === 'ALTA' &&
-      indicators.ema9 > indicators.ema21 &&
-      priceAction.bosDirection === 'ALTA' &&
-      candlesInCycle[2].type === 'ALTA' &&
-      !nearResistance &&
-      indicators.rsi14 < 66) ||
-    (predictedDir === 'CALL' &&
-      indicators.trend === 'BAIXA' &&
-      indicators.ema9 < indicators.ema21 &&
-      priceAction.bosDirection === 'BAIXA' &&
-      candlesInCycle[2].type === 'BAIXA' &&
-      !nearSupport &&
-      indicators.rsi14 > 34);
-
-  if (strongCounterTrend) {
-    return baseResult({
-      state: 'BLOQUEADO',
-      stateLabel: 'Contra tendência forte',
-      direction: predictedDir,
-      confidenceScore: 54,
-      validationResult: `Rejeitado: entrada ${predictedDir} contra tendência forte (${indicators.trend}) e BOS ativo`,
-      reason: `MHI ${sequenceTag} (${predictedDir}) bloqueado por forte tendência contrária (${indicators.trend} / BOS ${priceAction.bosDirection}).`,
-    });
-  }
-
-  // Score calculation
-  let score = 70;
-  if (alternationType === 'ALTERNANCIA') score += 6;
-  if (
-    (predictedDir === 'CALL' && candlesInCycle[2].type === 'ALTA') ||
-    (predictedDir === 'PUT' && candlesInCycle[2].type === 'BAIXA')
-  ) {
-    // 3rd candle already initiated shift toward minority direction
-    score += 4;
-  }
-  if (hasZoneOrOscillatorConfirmation) score += 8;
-  if (
-    (predictedDir === 'CALL' && indicators.trend === 'ALTA') ||
-    (predictedDir === 'PUT' && indicators.trend === 'BAIXA')
-  ) {
-    score += 6;
-  }
-  if (indicators.bbBandwidthPercent >= 0.025 && indicators.bbBandwidthPercent <= 0.45) {
-    score += 3;
-  }
-
-  const boundedHistBonus = Math.max(-5, Math.min(6, Math.round(sequenceBonus)));
-  score = Math.max(0, Math.min(96, score + boundedHistBonus));
-
-  if (score < minConfidence) {
-    return baseResult({
-      state: 'AGUARDAR',
-      stateLabel: 'Confluência insuficiente',
-      direction: predictedDir,
-      confidenceScore: score,
-      validationResult: `Aguardar: confiança ${score}/100 abaixo do mínimo (${minConfidence}/100)`,
-      reason: `MHI ${sequenceTag} (${predictedDir}) com ${score}/100 (abaixo do mínimo ${minConfidence}/100).`,
-    });
-  }
-
-  return baseResult({
-    state: 'OPORTUNIDADE',
-    stateLabel: `Oportunidade MHI (${predictedDir})`,
-    direction: predictedDir,
+    validationResult,
     confidenceScore: score,
-    valid: true,
-    validationResult: `Aprovado (${score}/100 · janela ${entryWindowRemainingSec}s restantes)`,
-    reason: `MHI ${cycleLabel} · Sequência ${sequenceLabel} (${sequenceTag}) · ${alternationLabel} · Direção prevista ${predictedDir} (${score}/100).`,
-  });
+    valid,
+    reason,
+  };
 }

@@ -188,23 +188,22 @@ export function evaluateCommandCandleModule(params: {
       z.high >= price - zoneBuffer,
   );
 
-  // Measure free room only against genuine liquidity pools (BSL/EQH/SSL/EQL) or higher/lower multi-reaction zones,
-  // avoiding false low room when a breakout candle itself just set rangeHigh/rangeLow.
-  const bslPoolsAbove = priceAction.liquidityPools
-    .filter((p) => (p.type === 'BSL' || p.type === 'EQH') && p.price > price)
-    .map((p) => p.price);
-  const sslPoolsBelow = priceAction.liquidityPools
-    .filter((p) => (p.type === 'SSL' || p.type === 'EQL') && p.price < price)
-    .map((p) => p.price);
+  // Measure free room solely against multi-reaction S&R zones and nearest S&R extremes (pure Binary Price Action)
   const resZonesAbove = priceAction.keyZones
-    .filter((z) => (z.kind === 'RESISTANCE' || z.kind === 'SUPPLY') && z.touches >= 2 && z.low > price)
+    .filter((z) => (z.kind === 'RESISTANCE' || z.kind === 'SUPPLY') && z.touches >= 1 && z.low > price)
     .map((z) => z.low);
   const supZonesBelow = priceAction.keyZones
-    .filter((z) => (z.kind === 'SUPPORT' || z.kind === 'DEMAND') && z.touches >= 2 && z.high < price)
+    .filter((z) => (z.kind === 'SUPPORT' || z.kind === 'DEMAND') && z.touches >= 1 && z.high < price)
     .map((z) => z.high);
 
-  const upBarriers = [...bslPoolsAbove, ...resZonesAbove];
-  const downBarriers = [...sslPoolsBelow, ...supZonesBelow];
+  const upBarriers = [
+    ...resZonesAbove,
+    ...(priceAction.nearestBSL && priceAction.nearestBSL > price ? [priceAction.nearestBSL] : []),
+  ];
+  const downBarriers = [
+    ...supZonesBelow,
+    ...(priceAction.nearestSSL && priceAction.nearestSSL < price ? [priceAction.nearestSSL] : []),
+  ];
   const nearestUpBarrier = upBarriers.length > 0 ? Math.min(...upBarriers) : null;
   const nearestDownBarrier = downBarriers.length > 0 ? Math.max(...downBarriers) : null;
 
@@ -230,15 +229,15 @@ export function evaluateCommandCandleModule(params: {
     const trendAligned =
       (dir === 'CALL' && priceAction.marketState === 'TENDÊNCIA DE ALTA') ||
       (dir === 'PUT' && priceAction.marketState === 'TENDÊNCIA DE BAIXA');
-    const bosAligned =
-      (dir === 'CALL' && priceAction.bosDirection === 'ALTA') ||
-      (dir === 'PUT' && priceAction.bosDirection === 'BAIXA');
+    const impulseBreakAligned =
+      (dir === 'CALL' && lastCandle.close > prevCandle.max && priceAction.structureTag !== 'LH/LL') ||
+      (dir === 'PUT' && lastCandle.close < prevCandle.min && priceAction.structureTag !== 'HH/HL');
 
     if (trendAligned) present.push(`Tendência alinhada (${priceAction.marketState})`);
     else missing.push('Tendência principal não acompanha a vela de comando');
 
-    if (bosAligned) present.push(`BOS confirmado em ${priceAction.bosDirection}`);
-    else missing.push('Sem Break of Structure (BOS) na direção da vela de comando');
+    if (impulseBreakAligned) present.push('Continuidade de máximo/mínimo confirmada na direção do comando');
+    else missing.push('Sem rompimento da vela anterior na direção da vela de comando');
 
     const noBlockingBarrier = dir === 'CALL' ? !blockingResistance : !blockingSupport;
     if (noBlockingBarrier) present.push('Sem resistência/suporte imediato a bloquear');
@@ -272,8 +271,8 @@ export function evaluateCommandCandleModule(params: {
       }
     }
 
-    const matched = trendAligned && bosAligned && noBlockingBarrier && reactionConfirmed;
-    const score = (trendAligned ? 25 : 0) + (bosAligned ? 25 : 0) + (noBlockingBarrier ? 20 : 0) + (reactionConfirmed ? 25 : 0);
+    const matched = trendAligned && impulseBreakAligned && noBlockingBarrier && reactionConfirmed;
+    const score = (trendAligned ? 25 : 0) + (impulseBreakAligned ? 25 : 0) + (noBlockingBarrier ? 20 : 0) + (reactionConfirmed ? 25 : 0);
     return { matched, dir, present, missing, score };
   };
 
@@ -358,14 +357,26 @@ export function evaluateCommandCandleModule(params: {
     const present: string[] = [];
     const missing: string[] = [];
 
-    const hasSweep = priceAction.liquiditySweepDetected !== 'NENHUM';
-    if (!hasSweep) {
-      missing.push('Sem varrimento de liquidez (BSL/SSL Sweep) para reversão');
+    const nearSup = priceAction.keyZones.find(
+      (z) => (z.kind === 'SUPPORT' || z.kind === 'DEMAND') && lastCandle.min <= z.high + zoneBuffer * 0.6 && lastCandle.close >= z.low,
+    );
+    const nearRes = priceAction.keyZones.find(
+      (z) => (z.kind === 'RESISTANCE' || z.kind === 'SUPPLY') && lastCandle.max >= z.low - zoneBuffer * 0.6 && lastCandle.close <= z.high,
+    );
+
+    const hasSrRejection = priceAction.fakeoutDetected || Boolean(nearSup) || Boolean(nearRes);
+    if (!hasSrRejection) {
+      missing.push('Sem falso rompimento nem toque em zona S&R para reversão');
       return { matched: false, dir: null, present, missing, score: 0 };
     }
 
-    const expectedDir: TradeDirection = priceAction.liquiditySweepDetected === 'SSL_SWEEP' ? 'CALL' : 'PUT';
-    present.push(`Varrimento detetado (${priceAction.liquiditySweepDetected})`);
+    const expectedDir: TradeDirection =
+      nearSup || (priceAction.fakeoutDetected && lastCandle.close > lastCandle.open) ? 'CALL' : 'PUT';
+    present.push(
+      priceAction.fakeoutDetected
+        ? 'Falso rompimento com rejeição de S&R detetado'
+        : `Reação em zona ${expectedDir === 'CALL' ? 'de Suporte' : 'de Resistência'}`,
+    );
 
     const hasCommandInReversal =
       commandCandleDetected &&
@@ -374,14 +385,15 @@ export function evaluateCommandCandleModule(params: {
         (expectedDir === 'PUT' && commandMetrics.direction === 'BAIXA'));
 
     if (hasCommandInReversal) present.push('Vela de comando forte na direção da reversão');
-    else missing.push('Falta vela de comando contrária após o varrimento');
+    else missing.push('Falta vela de comando contrária após rejeição na zona S&R');
 
-    const hasChoch =
-      (expectedDir === 'CALL' && priceAction.chochDirection === 'ALTA') ||
-      (expectedDir === 'PUT' && priceAction.chochDirection === 'BAIXA');
+    const hasWickRejection =
+      expectedDir === 'CALL'
+        ? currentMetrics.lowerWickPercent >= 25 || lastCandle.close > prevCandle.max
+        : currentMetrics.upperWickPercent >= 25 || lastCandle.close < prevCandle.min;
 
-    if (hasChoch) present.push(`CHOCH de reversão confirmado (${priceAction.chochDirection})`);
-    else missing.push('Falta confirmação de mudança de estrutura (CHOCH)');
+    if (hasWickRejection) present.push('Rejeição de pavio / viragem confirmada no fecho');
+    else missing.push('Falta rejeição de pavio clara na extremidade da zona');
 
     const nextConfirm =
       expectedDir === 'CALL'
@@ -391,8 +403,8 @@ export function evaluateCommandCandleModule(params: {
     if (nextConfirm) present.push('Reação atual sustenta a reversão sem barreira imediata');
     else missing.push('Aguardar confirmação limpa sem barreira oposta');
 
-    const matched = hasSweep && hasCommandInReversal && hasChoch && nextConfirm;
-    const score = (hasSweep ? 25 : 0) + (hasCommandInReversal ? 25 : 0) + (hasChoch ? 30 : 0) + (nextConfirm ? 15 : 0);
+    const matched = hasSrRejection && hasCommandInReversal && hasWickRejection && nextConfirm;
+    const score = (hasSrRejection ? 25 : 0) + (hasCommandInReversal ? 25 : 0) + (hasWickRejection ? 30 : 0) + (nextConfirm ? 15 : 0);
     return { matched, dir: expectedDir, present, missing, score };
   };
 
@@ -474,7 +486,7 @@ export function evaluateCommandCandleModule(params: {
 
   const decision: CommandCandleAnalysis['decision'] = validEntry ? activeResult.dir! : 'AGUARDAR';
 
-  const marketContextSummary = `${priceAction.marketState} (${priceAction.structureTag}) · Zona ${priceAction.premiumDiscountZone} · BOS ${priceAction.bosDirection} · CHOCH ${priceAction.chochDirection} · Liquidez ${priceAction.liquiditySweepDetected}`;
+  const marketContextSummary = `${priceAction.marketState} (${priceAction.structureTag}) · Faixa ${priceAction.rangePositionPercent}%${priceAction.fakeoutDetected ? ' · Falso rompimento' : ''}`;
 
   const explanation = validEntry
     ? `${MODEL_LABELS[operationModel]} confirmado em ${decision}: ${commandMetrics.strengthLabel} com ${commandMetrics.bodyPercent}% de corpo (${commandMetrics.bodyVsLookbackRatio}x média das últimas ${thresholds.lookbackCandles} velas) e contexto favorável sem barreira imediata.`

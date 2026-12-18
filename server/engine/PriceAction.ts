@@ -532,198 +532,6 @@ function buildClusteredSrZones(
     .slice(0, 10);
 }
 
-function detectLiquidityPools(
-  candles: Candle[],
-  swings: SwingPoint[],
-  atr: number,
-  tickSize: number,
-): {
-  pools: LiquidityPool[];
-  sweepDetected: PriceActionSnapshot['liquiditySweepDetected'];
-  fakeoutDetected: boolean;
-} {
-  const eqTol = Math.max(atr * 0.28, tickSize * 4);
-  const pools: LiquidityPool[] = [];
-  const highs = swings.filter((s) => s.kind === 'HIGH').slice(-8);
-  const lows = swings.filter((s) => s.kind === 'LOW').slice(-8);
-
-  for (const h of highs) {
-    const existing = pools.find(
-      (p) => (p.type === 'BSL' || p.type === 'EQH') && Math.abs(p.price - h.price) <= eqTol,
-    );
-    if (existing) {
-      existing.touches += 1;
-      existing.type = 'EQH';
-      existing.price = (existing.price + h.price) / 2;
-    } else {
-      pools.push({ type: 'BSL', price: h.price, touches: 1, swept: false, rejectedAfterSweep: false });
-    }
-  }
-
-  for (const l of lows) {
-    const existing = pools.find(
-      (p) => (p.type === 'SSL' || p.type === 'EQL') && Math.abs(p.price - l.price) <= eqTol,
-    );
-    if (existing) {
-      existing.touches += 1;
-      existing.type = 'EQL';
-      existing.price = (existing.price + l.price) / 2;
-    } else {
-      pools.push({ type: 'SSL', price: l.price, touches: 1, swept: false, rejectedAfterSweep: false });
-    }
-  }
-
-  const checkWindow = candles.slice(-3);
-  const last = candles[candles.length - 1];
-  let sweepDetected: PriceActionSnapshot['liquiditySweepDetected'] = 'NENHUM';
-  let fakeoutDetected = false;
-
-  for (const pool of pools) {
-    for (const c of checkWindow) {
-      if (pool.type === 'BSL' || pool.type === 'EQH') {
-        if (c.max > pool.price + tickSize && c.close < pool.price) {
-          pool.swept = true;
-          const rejection = last.close <= pool.price && last.close <= last.open;
-          pool.rejectedAfterSweep = rejection;
-          sweepDetected = 'BSL_SWEEP';
-          fakeoutDetected = true;
-        }
-      } else {
-        if (c.min < pool.price - tickSize && c.close > pool.price) {
-          pool.swept = true;
-          const rejection = last.close >= pool.price && last.close >= last.open;
-          pool.rejectedAfterSweep = rejection;
-          sweepDetected = 'SSL_SWEEP';
-          fakeoutDetected = true;
-        }
-      }
-    }
-  }
-
-  return { pools, sweepDetected, fakeoutDetected };
-}
-
-function detectOrderBlocks(candles: Candle[], atr: number, tickSize: number): OrderBlockZone[] {
-  const obs: OrderBlockZone[] = [];
-  const minDisplacement = Math.max(atr * 1.4, tickSize * 6);
-  const start = Math.max(1, candles.length - 60);
-
-  for (let i = start; i < candles.length - 3; i++) {
-    const base = candles[i];
-    const c1 = candles[i + 1];
-    const c2 = candles[i + 2];
-
-    if (base.close < base.open) {
-      const impulseUp = Math.max(c1.close, c2.close) - base.open;
-      const bodyRatio1 = Math.abs(c1.close - c1.open) / Math.max(tickSize, c1.max - c1.min);
-      if (c1.close > c1.open && impulseUp >= minDisplacement && bodyRatio1 >= 0.5) {
-        let mitigated = false;
-        let invalidated = false;
-        for (let j = i + 3; j < candles.length; j++) {
-          if (candles[j].close < base.min) {
-            invalidated = true;
-            break;
-          }
-          if (candles[j].min <= base.max && candles[j].close >= base.min) {
-            mitigated = true;
-          }
-        }
-        if (!invalidated) {
-          obs.push({
-            type: 'BULLISH_OB',
-            high: Math.max(base.open, base.close),
-            low: base.min,
-            candleTime: base.from,
-            mitigated,
-            displacementAtr: Number((impulseUp / Math.max(atr, tickSize)).toFixed(2)),
-          });
-        }
-      }
-    }
-
-    if (base.close > base.open) {
-      const impulseDown = base.open - Math.min(c1.close, c2.close);
-      const bodyRatio1 = Math.abs(c1.close - c1.open) / Math.max(tickSize, c1.max - c1.min);
-      if (c1.close < c1.open && impulseDown >= minDisplacement && bodyRatio1 >= 0.5) {
-        let mitigated = false;
-        let invalidated = false;
-        for (let j = i + 3; j < candles.length; j++) {
-          if (candles[j].close > base.max) {
-            invalidated = true;
-            break;
-          }
-          if (candles[j].max >= base.min && candles[j].close <= base.max) {
-            mitigated = true;
-          }
-        }
-        if (!invalidated) {
-          obs.push({
-            type: 'BEARISH_OB',
-            high: base.max,
-            low: Math.min(base.open, base.close),
-            candleTime: base.from,
-            mitigated,
-            displacementAtr: Number((impulseDown / Math.max(atr, tickSize)).toFixed(2)),
-          });
-        }
-      }
-    }
-  }
-
-  return obs.slice(-6);
-}
-
-function detectFairValueGaps(candles: Candle[], atr: number, tickSize: number): FairValueGapZone[] {
-  const fvgs: FairValueGapZone[] = [];
-  const minGap = Math.max(atr * 0.14, tickSize * 2);
-  const start = Math.max(2, candles.length - 50);
-
-  for (let i = start; i < candles.length; i++) {
-    const c0 = candles[i - 2];
-    const c2 = candles[i];
-
-    if (c2.min - c0.max >= minGap) {
-      let mitigated = false;
-      for (let j = i + 1; j < candles.length; j++) {
-        if (candles[j].min <= c0.max) {
-          mitigated = true;
-          break;
-        }
-      }
-      if (!mitigated) {
-        fvgs.push({
-          type: 'BULLISH_FVG',
-          top: c2.min,
-          bottom: c0.max,
-          candleTime: candles[i - 1].from,
-          mitigated: false,
-        });
-      }
-    }
-
-    if (c0.min - c2.max >= minGap) {
-      let mitigated = false;
-      for (let j = i + 1; j < candles.length; j++) {
-        if (candles[j].max >= c0.min) {
-          mitigated = true;
-          break;
-        }
-      }
-      if (!mitigated) {
-        fvgs.push({
-          type: 'BEARISH_FVG',
-          top: c0.min,
-          bottom: c2.max,
-          candleTime: candles[i - 1].from,
-          mitigated: false,
-        });
-      }
-    }
-  }
-
-  return fvgs.slice(-6);
-}
-
 export function analyzePriceAction(params: {
   asset?: string;
   candles: Candle[];
@@ -942,34 +750,15 @@ export function analyzePriceAction(params: {
     }
   }
 
-  // Sudden structural break / whipsaw detection (expanding broadening chaos in last 5 bars)
-  const recentCloses = closedCandles.slice(-3).map((c) => c.close);
+  // Sudden structural break / whipsaw detection (expanding broadening chaos in last 4 bars)
   const last4Bars = closedCandles.slice(-4);
   const brokeHighRecently = h2 !== undefined && last4Bars.some((c) => c.close > h2 + zoneTolerance * 0.15);
   const brokeLowRecently = l2 !== undefined && last4Bars.some((c) => c.close < l2 - zoneTolerance * 0.15);
   const whipsawStructure = brokeHighRecently && brokeLowRecently;
 
-  let bosDirection: PriceActionSnapshot['bosDirection'] = 'NENHUM';
-  let chochDirection: PriceActionSnapshot['chochDirection'] = 'NENHUM';
-
-  if (!whipsawStructure) {
-    if (h2 !== undefined && recentCloses.some((c) => c > h2 + tickSize)) {
-      if (structureTag === 'LH/LL') {
-        chochDirection = 'ALTA';
-        marketState = 'REVERSÃO PROVÁVEL';
-      } else {
-        bosDirection = 'ALTA';
-      }
-    }
-    if (l2 !== undefined && recentCloses.some((c) => c < l2 - tickSize)) {
-      if (structureTag === 'HH/HL') {
-        chochDirection = 'BAIXA';
-        marketState = 'REVERSÃO PROVÁVEL';
-      } else {
-        bosDirection = 'BAIXA';
-      }
-    }
-  }
+  // Binary Price Action does not emit SMC BOS/CHoCH
+  const bosDirection: PriceActionSnapshot['bosDirection'] = 'NENHUM';
+  const chochDirection: PriceActionSnapshot['chochDirection'] = 'NENHUM';
 
   // Leg nature & buyer/seller balance
   const last5 = closedCandles.slice(-5);
@@ -1027,11 +816,9 @@ export function analyzePriceAction(params: {
     if (dirA !== 0 && dirB !== 0 && dirA !== dirB) colorFlips += 1;
   }
   const tightLateralCompression =
-    (chopSpan <= effectiveAtr * 2.15 || (colorFlips >= 8 && structureTag === 'LATERAL')) &&
-    bosDirection === 'NENHUM' &&
-    chochDirection === 'NENHUM';
+    chopSpan <= effectiveAtr * 2.15 || (colorFlips >= 8 && structureTag === 'LATERAL');
 
-  // Component 2: Clustered S&R zones + Liquidity/OB/FVG
+  // Component 2: Pure Clustered S&R zones (no SMC Order Blocks, FVGs, or liquidity pools)
   const keyZones = buildClusteredSrZones(
     closedCandles,
     swings,
@@ -1039,14 +826,11 @@ export function analyzePriceAction(params: {
     tfProfile.minBarsBetweenTests,
     decimalPrecision,
   );
-  const { pools: liquidityPools, sweepDetected, fakeoutDetected } = detectLiquidityPools(
-    closedCandles,
-    swings,
-    effectiveAtr,
-    tickSize,
-  );
-  const orderBlocks = detectOrderBlocks(closedCandles, effectiveAtr, tickSize);
-  const fairValueGaps = detectFairValueGaps(closedCandles, effectiveAtr, tickSize);
+  const liquidityPools: LiquidityPool[] = [];
+  const orderBlocks: OrderBlockZone[] = [];
+  const fairValueGaps: FairValueGapZone[] = [];
+  const sweepDetected: PriceActionSnapshot['liquiditySweepDetected'] = 'NENHUM';
+
   const candleAnalysisResult = analyzeCandleDetail(
     closedCandles,
     effectiveAtr,
@@ -1058,16 +842,15 @@ export function analyzePriceAction(params: {
   const candleReading = candleAnalysisResult.reading;
   const candleDetail = candleAnalysisResult.detail;
 
-  // Liquidity distances
-  const bslCandidates = liquidityPools.filter((p) => (p.type === 'BSL' || p.type === 'EQH') && p.price > price);
-  const sslCandidates = liquidityPools.filter((p) => (p.type === 'SSL' || p.type === 'EQL') && p.price < price);
-  const nearestBSL = bslCandidates.length > 0 ? Math.min(...bslCandidates.map((p) => p.price)) : rangeHigh;
-  const nearestSSL = sslCandidates.length > 0 ? Math.max(...sslCandidates.map((p) => p.price)) : rangeLow;
-
   // Identify closest relevant Support/Demand and Resistance/Supply zones
   const zoneProximity = Math.max(zoneTolerance * 1.15, effectiveAtr * 0.55);
   const supportZones = keyZones.filter((z) => z.kind === 'SUPPORT' || z.kind === 'DEMAND');
   const resistanceZones = keyZones.filter((z) => z.kind === 'RESISTANCE' || z.kind === 'SUPPLY');
+
+  const resistanceAbovePrices = resistanceZones.filter((z) => z.low > price).map((z) => z.low);
+  const supportBelowPrices = supportZones.filter((z) => z.high < price).map((z) => z.high);
+  const nearestBSL = resistanceAbovePrices.length > 0 ? Math.min(...resistanceAbovePrices) : rangeHigh;
+  const nearestSSL = supportBelowPrices.length > 0 ? Math.max(...supportBelowPrices) : rangeLow;
 
   const nearSupportZone =
     supportZones
@@ -1080,19 +863,6 @@ export function analyzePriceAction(params: {
       .filter((z) => price >= z.low - zoneProximity && price <= z.high + zoneProximity * 0.55 && (last.max >= z.low - zoneTolerance * 0.5 || prev.max >= z.low - zoneTolerance * 0.5))
       .sort((a, b) => (b.strengthScore ?? 0) - (a.strengthScore ?? 0) || Math.abs(price - a.midpoint) - Math.abs(price - b.midpoint))[0] ??
     undefined;
-
-  const nearBullOB = orderBlocks.find(
-    (ob) => ob.type === 'BULLISH_OB' && price <= ob.high + zoneProximity && price >= ob.low - zoneProximity * 0.5,
-  );
-  const nearBearOB = orderBlocks.find(
-    (ob) => ob.type === 'BEARISH_OB' && price >= ob.low - zoneProximity && price <= ob.high + zoneProximity * 0.5,
-  );
-  const nearBullFVG = fairValueGaps.find(
-    (f) => f.type === 'BULLISH_FVG' && price <= f.top + zoneProximity && price >= f.bottom - zoneProximity * 0.4,
-  );
-  const nearBearFVG = fairValueGaps.find(
-    (f) => f.type === 'BEARISH_FVG' && price >= f.bottom - zoneProximity && price <= f.top + zoneProximity * 0.4,
-  );
 
   // Explicit Breakout vs False Breakout vs Rejection distinction on identified zones
   const brokenResistanceZone = resistanceZones.find(
@@ -1110,13 +880,14 @@ export function analyzePriceAction(params: {
       candleDetail.bodyToRangeRatio >= 0.48,
   );
 
-  // False breakout: candle wicked beyond S/R zone (or pool) and closed back inside / rejecting the breakout
-  const falseBullBreakout =
-    resistanceZones.some((z) => last.max > z.high + zoneTolerance * 0.15 && last.close <= z.high) ||
-    sweepDetected === 'BSL_SWEEP';
-  const falseBearBreakout =
-    supportZones.some((z) => last.min < z.low - zoneTolerance * 0.15 && last.close >= z.low) ||
-    sweepDetected === 'SSL_SWEEP';
+  // False breakout: candle wicked beyond S/R zone and closed back inside / rejecting the breakout
+  const falseBullBreakout = resistanceZones.some(
+    (z) => last.max > z.high + zoneTolerance * 0.15 && last.close <= z.high,
+  );
+  const falseBearBreakout = supportZones.some(
+    (z) => last.min < z.low - zoneTolerance * 0.15 && last.close >= z.low,
+  );
+  const fakeoutDetected = falseBullBreakout || falseBearBreakout;
 
   // Prior bar broke out, current bar retests and confirms continuity
   const prevBrokeResistance = resistanceZones.find(
@@ -1137,7 +908,7 @@ export function analyzePriceAction(params: {
   );
   const retestDetected = Boolean(prevBrokeResistance || prevBrokeSupport);
 
-  // Opposite zone room calculation
+  // Opposite zone room calculation (pure S&R barriers)
   const opposingResistanceAbove = resistanceZones
     .filter((z) => z.low > price)
     .sort((a, b) => a.low - b.low)[0];
@@ -1145,18 +916,10 @@ export function analyzePriceAction(params: {
     .filter((z) => z.high < price)
     .sort((a, b) => b.high - a.high)[0];
 
-  const nearestBslObstacle = bslCandidates.length > 0 ? Math.min(...bslCandidates.map((p) => p.price)) : null;
-  const roomUpPrice = Math.min(
-    nearestBslObstacle !== null && nearestBslObstacle > price ? nearestBslObstacle - price : Infinity,
-    opposingResistanceAbove ? opposingResistanceAbove.low - price : Infinity,
-  );
+  const roomUpPrice = opposingResistanceAbove ? opposingResistanceAbove.low - price : Infinity;
   const effectiveRoomUp = Number.isFinite(roomUpPrice) ? Math.max(0, roomUpPrice) : effectiveAtr * 2.2;
 
-  const nearestSslObstacle = sslCandidates.length > 0 ? Math.max(...sslCandidates.map((p) => p.price)) : null;
-  const roomDownPrice = Math.min(
-    nearestSslObstacle !== null && nearestSslObstacle < price ? price - nearestSslObstacle : Infinity,
-    opposingSupportBelow ? price - opposingSupportBelow.high : Infinity,
-  );
+  const roomDownPrice = opposingSupportBelow ? price - opposingSupportBelow.high : Infinity;
   const effectiveRoomDown = Number.isFinite(roomDownPrice) ? Math.max(0, roomDownPrice) : effectiveAtr * 2.2;
 
   // Component 1: Comprehensive Market Condition Filters -> block cleanly with HOLD
@@ -1227,24 +990,32 @@ export function analyzePriceAction(params: {
           targetZone !== undefined &&
           last.max >= targetZone.low - zoneTolerance * 0.25 &&
           last.close <= targetZone.midpoint);
-    const sweepRejectionAligned = isCall ? sweepDetected === 'SSL_SWEEP' : sweepDetected === 'BSL_SWEEP';
+    const falseBreakoutReversal = isCall ? falseBearBreakout : falseBullBreakout;
 
     const triggerRejectionValid = Boolean(
       targetZone &&
         targetZone.touches >= 1 &&
         zoneHasNoConfirmedBreakout &&
-        (rejectionCandleAligned || sweepRejectionAligned) &&
+        (rejectionCandleAligned || falseBreakoutReversal) &&
         candleReading.bias === (isCall ? 'ALTA' : 'BAIXA'),
     );
 
     // Trigger Group B: VELA DE COMANDO (corpo dominante, direção confirmada, estrutura compatível, espaço livre, sem exaustão)
     const structureCompatible = isCall
-      ? marketState === 'TENDÊNCIA DE ALTA' || bosDirection === 'ALTA' || chochDirection === 'ALTA'
-      : marketState === 'TENDÊNCIA DE BAIXA' || bosDirection === 'BAIXA' || chochDirection === 'BAIXA';
+      ? marketState === 'TENDÊNCIA DE ALTA' ||
+        (marketState !== 'REVERSÃO PROVÁVEL' && h2 !== undefined && last.close > h2 + tickSize) ||
+        (marketState === 'REVERSÃO PROVÁVEL' && Boolean(brokenResistanceZone))
+      : marketState === 'TENDÊNCIA DE BAIXA' ||
+        (marketState !== 'REVERSÃO PROVÁVEL' && l2 !== undefined && last.close < l2 - tickSize) ||
+        (marketState === 'REVERSÃO PROVÁVEL' && Boolean(brokenSupportZone));
 
     const roomAtr = (isCall ? effectiveRoomUp : effectiveRoomDown) / effectiveAtr;
     const roomClearForCommand =
-      (isCall ? !nearResistanceZone || Boolean(brokenResistanceZone) : !nearSupportZone || Boolean(brokenSupportZone)) &&
+      (isCall
+        ? (!nearResistanceZone || Boolean(brokenResistanceZone)) &&
+          !(rangePositionPercent >= 84 && !brokenResistanceZone)
+        : (!nearSupportZone || Boolean(brokenSupportZone)) &&
+          !(rangePositionPercent <= 16 && !brokenSupportZone)) &&
       roomAtr >= tfProfile.minRoomAtr;
 
     const triggerCommandValid = Boolean(
@@ -1267,8 +1038,8 @@ export function analyzePriceAction(params: {
         candleDetail.direction === (isCall ? 'ALTA' : 'BAIXA') &&
         !candleDetail.isExhaustionCandle &&
         !candleDetail.isGiantCandle &&
-        (isCall ? marketState !== 'TENDÊNCIA DE BAIXA' || chochDirection === 'ALTA' : marketState !== 'TENDÊNCIA DE ALTA' || chochDirection === 'BAIXA') &&
-        roomAtr >= tfProfile.minRoomAtr * 0.75,
+        (isCall ? marketState !== 'TENDÊNCIA DE BAIXA' || Boolean(prevBrokeResistance) : marketState !== 'TENDÊNCIA DE ALTA' || Boolean(prevBrokeSupport)) &&
+        roomAtr >= tfProfile.minRoomAtr * 0.9,
     );
 
     // Strictly choose distinct trigger group (never mix rejection with breakout)
@@ -1285,31 +1056,34 @@ export function analyzePriceAction(params: {
     } else if (triggerRejectionValid) {
       triggerGroup = 'REJEICAO';
       activeZone = targetZone;
-      patternIdentified = sweepRejectionAligned
-        ? `Rejeição após Sweep em ${targetZone?.kind ?? 'Zona'} (${candleReading.name})`
+      patternIdentified = falseBreakoutReversal
+        ? `Falso Rompimento e Rejeição em ${targetZone?.kind ?? 'Zona'} (${candleReading.name})`
         : `Rejeição em ${targetZone?.kind ?? 'Zona'} (${candleReading.name})`;
     } else if (triggerCommandValid) {
       triggerGroup = 'VELA_DE_COMANDO';
       patternIdentified = `${candleReading.name} (${candleReading.bodyPercent}% corpo)`;
     }
 
-    // Check contradictory signals: e.g. trying to CALL right under strong resistance without breakout, or PUT right above strong support without breakout
-    const blockedByOpposingZone =
-      triggerGroup === 'NENHUM'
-        ? false
-        : isCall
-          ? Boolean(nearResistanceZone && !brokenResistanceZone && triggerGroup !== 'ROMPIMENTO_CONTINUIDADE')
-          : Boolean(nearSupportZone && !brokenSupportZone && triggerGroup !== 'ROMPIMENTO_CONTINUIDADE');
+    // Check contradictory signals: e.g. trying to CALL right under/inside strong SUPPLY/RESISTANCE or PREMIUM extreme without room, or PUT inside DEMAND/SUPPORT/DISCOUNT extreme
+    const opposingCeilingTooClose = isCall
+      ? Boolean(opposingResistanceAbove && roomAtr < tfProfile.minRoomAtr) ||
+        Boolean(nearResistanceZone && !brokenResistanceZone) ||
+        (rangePositionPercent >= 84 && !brokenResistanceZone)
+      : Boolean(opposingSupportBelow && roomAtr < tfProfile.minRoomAtr) ||
+        Boolean(nearSupportZone && !brokenSupportZone) ||
+        (rangePositionPercent <= 16 && !brokenSupportZone);
+
+    const blockedByOpposingZone = triggerGroup !== 'NENHUM' && opposingCeilingTooClose;
 
     // Verifiable Technical Quality Score Breakdown (0..90 here + 0..10 internalModulesConfluence in StrategyOrchestrator)
     // 1. Zone quality (0..20)
-    const refZoneStrength = activeZone?.strengthScore ?? (nearBullOB || nearBearOB ? 72 : 0);
-    const poiBonus = isCall
-      ? (nearBullOB ? 4 : 0) + (nearBullFVG ? 3 : 0) + (premiumDiscountZone === 'DISCOUNT' ? 3 : 0)
-      : (nearBearOB ? 4 : 0) + (nearBearFVG ? 3 : 0) + (premiumDiscountZone === 'PREMIUM' ? 3 : 0);
+    const refZoneStrength = activeZone?.strengthScore ?? 0;
+    const zoneConfluenceBonus =
+      ((activeZone?.rejectionsCount ?? 0) >= 2 ? 2 : 0) +
+      (isCall && premiumDiscountZone === 'DISCOUNT' ? 2 : !isCall && premiumDiscountZone === 'PREMIUM' ? 2 : 0);
     const zoneQuality = activeZone
-      ? Math.min(20, Math.round((refZoneStrength / 100) * 16) + Math.min(4, poiBonus))
-      : Math.min(14, poiBonus + (structureCompatible ? 4 : 0));
+      ? Math.min(20, Math.round((refZoneStrength / 100) * 16) + zoneConfluenceBonus)
+      : Math.min(12, zoneConfluenceBonus + (structureCompatible ? 4 : 0));
 
     // 2. Candle confirmation (0..20)
     let candleConfirmation = 0;
@@ -1329,7 +1103,7 @@ export function analyzePriceAction(params: {
     else if (marketState === 'CONSOLIDAÇÃO' && triggerGroup === 'REJEICAO' && (activeZone?.touches ?? 0) >= 2) {
       marketStructureScore += 10;
     }
-    if ((isCall && (bosDirection === 'ALTA' || chochDirection === 'ALTA')) || (!isCall && (bosDirection === 'BAIXA' || chochDirection === 'BAIXA'))) {
+    if (legNature === 'IMPULSIVO' && ((isCall && structureTag === 'HH/HL') || (!isCall && structureTag === 'LH/LL'))) {
       marketStructureScore += 8;
     } else if (!whipsawStructure) {
       marketStructureScore += 4;
@@ -1371,35 +1145,33 @@ export function analyzePriceAction(params: {
       sampleSize: validatedSampleSize,
     };
 
-    // Build 10-step structural checklist for Diagnostics UI compatibility
+    // Build 10-step structural checklist (pure Binary Price Action & S/R)
     const checks: DecisionCheckItem[] = [
       {
         step: 1,
-        question: 'Direção da estrutura do mercado?',
+        question: 'Direção da tendência e topos/fundos?',
         answer: `${marketState} (${structureTag})`,
         passed: structureCompatible || (marketState === 'CONSOLIDAÇÃO' && triggerGroup === 'REJEICAO'),
       },
       {
         step: 2,
-        question: 'Onde está a liquidez mais próxima?',
-        answer: `BSL ${formatAdaptivePrice(nearestBSL, decimalPrecision)} · SSL ${formatAdaptivePrice(nearestSSL, decimalPrecision)}`,
+        question: 'Onde estão o suporte e a resistência mais próximos?',
+        answer: `Resistência ${formatAdaptivePrice(nearestBSL, decimalPrecision)} · Suporte ${formatAdaptivePrice(nearestSSL, decimalPrecision)}`,
         passed: roomAtr >= tfProfile.minRoomAtr * 0.75,
       },
       {
         step: 3,
-        question: 'O preço está numa zona importante (S&R/POI)?',
+        question: 'O preço está numa zona de Suporte/Resistência forte?',
         answer: activeZone
           ? `${activeZone.kind} (${formatAdaptivePrice(activeZone.low, decimalPrecision)}–${formatAdaptivePrice(activeZone.high, decimalPrecision)} · ${activeZone.touches}x · Força ${activeZone.strengthScore ?? 0}/100)`
-          : nearBullOB || nearBearOB
-            ? `Order Block institucional próximo`
-            : 'Sem zona de S&R/POI relevante próxima',
-        passed: Boolean(activeZone || (isCall ? nearBullOB || nearBullFVG : nearBearOB || nearBearFVG)),
+          : 'Sem zona de S&R relevante próxima',
+        passed: Boolean(activeZone),
       },
       {
         step: 4,
-        question: 'Houve varrimento ou falso rompimento bloqueado?',
-        answer: sweepRejectionAligned
-          ? `Sweep ${sweepDetected} com rejeição confirmada`
+        question: 'Houve falso rompimento ou rejeição em zona S&R?',
+        answer: falseBreakoutReversal
+          ? 'Falso rompimento com rejeição confirmada na zona S&R'
           : falseBreakoutConflict
             ? 'Falso rompimento detetado contra a entrada (BLOQUEADO)'
             : 'Sem armadilha de falso rompimento contrária',
@@ -1407,17 +1179,17 @@ export function analyzePriceAction(params: {
       },
       {
         step: 5,
-        question: 'Existe BOS, CHOCH ou rompimento confirmado?',
+        question: 'Existe rompimento confirmado ou rejeição de S&R?',
         answer:
-          triggerGroup === 'ROMPIMENTO_CONTINUIDADE'
+          triggerGroup === 'ROMPIMENTO_CONTINUIDADE' || triggerGroup === 'REJEICAO'
             ? patternIdentified
-            : (isCall ? bosDirection === 'ALTA' || chochDirection === 'ALTA' : bosDirection === 'BAIXA' || chochDirection === 'BAIXA')
-              ? `${bosDirection !== 'NENHUM' ? `BOS ${bosDirection}` : `CHOCH ${chochDirection}`}`
-              : 'Sem quebra estrutural direcional recente',
+            : structureCompatible
+              ? `Tendência ${marketState} alinhada`
+              : 'Sem rompimento ou rejeição direcional recente',
         passed:
           triggerGroup === 'ROMPIMENTO_CONTINUIDADE' ||
           triggerGroup === 'REJEICAO' ||
-          (isCall ? bosDirection === 'ALTA' || chochDirection === 'ALTA' : bosDirection === 'BAIXA' || chochDirection === 'BAIXA'),
+          structureCompatible,
       },
       {
         step: 6,
@@ -1598,8 +1370,8 @@ export function analyzePriceAction(params: {
 
   const explanation: PriceActionSnapshot['explanation'] = {
     whatPriceIsDoing: `Preço em ${formatAdaptivePrice(price, decimalPrecision)} num movimento ${legNature.toLowerCase()} (${buyerSellerBalance}).`,
-    currentStructure: `${marketState} (${structureTag}) · BOS: ${bosDirection} · CHOCH: ${chochDirection} · ${trendlineState}.`,
-    liquidityLocation: `BSL ${formatAdaptivePrice(nearestBSL, decimalPrecision)} · SSL ${formatAdaptivePrice(nearestSSL, decimalPrecision)}${sweepDetected !== 'NENHUM' ? ` · Sweep (${sweepDetected})` : ''}.`,
+    currentStructure: `${marketState} (${structureTag}) · ${trendlineState}.`,
+    liquidityLocation: `Resistência ${formatAdaptivePrice(nearestBSL, decimalPrecision)} · Suporte ${formatAdaptivePrice(nearestSSL, decimalPrecision)}${fakeoutDetected ? ' · Falso rompimento recente' : ''}.`,
     testedZone: zoneAnalyzedText,
     identifiedConfirmation: `${best.patternIdentified} — ${candleReading.momentumNote}.`,
     decisionSummary: technicalReason,

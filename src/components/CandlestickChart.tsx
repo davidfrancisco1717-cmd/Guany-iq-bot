@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { getBrokerLabel } from '../../shared/market.ts';
 import type {
   BrokerId,
   Candle,
@@ -7,6 +8,7 @@ import type {
   LogicaDoPrecoSnapshot,
   PriceActionSnapshot,
 } from '../../shared/types.ts';
+import { useBrokerTheme } from '../context/ThemeContext.tsx';
 import { DEFAULT_VISUAL_PREFS, type TerminalVisualPrefs } from '../types/navigation.ts';
 
 interface CandlestickChartProps {
@@ -56,6 +58,7 @@ export function CandlestickChart({
   logicaDoPreco,
   visualPrefs = DEFAULT_VISUAL_PREFS,
 }: CandlestickChartProps) {
+  const { theme } = useBrokerTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -118,15 +121,15 @@ export function CandlestickChart({
     const plotW = Math.max(40, w - padLeft - padRight);
     const plotH = Math.max(40, h - padTop - padBottom);
 
-    // Terminal Deep Black background
-    ctx.fillStyle = '#050807';
+    // Broker-themed deep canvas background
+    ctx.fillStyle = theme.bgCanvas;
     ctx.fillRect(0, 0, w, h);
 
     if (visibleCandles.length === 0) {
-      ctx.fillStyle = '#82958B';
+      ctx.fillStyle = theme.textSecondary;
       ctx.font = '13px "DM Sans", sans-serif';
       ctx.textAlign = 'center';
-      const brokerName = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
+      const brokerName = getBrokerLabel(broker);
       ctx.fillText(`A aguardar velas reais de ${asset} (${brokerName})...`, w / 2, h / 2);
       return;
     }
@@ -164,10 +167,10 @@ export function CandlestickChart({
     const decimals = maxPrice < 5 ? 5 : maxPrice < 200 ? 3 : 2;
 
     // Grid lines
-    ctx.strokeStyle = 'rgba(85, 125, 105, 0.22)';
+    ctx.strokeStyle = theme.borderMuted;
     ctx.lineWidth = 1;
     ctx.font = '10.5px "JetBrains Mono", monospace';
-    ctx.fillStyle = '#82958B';
+    ctx.fillStyle = theme.textMuted;
     ctx.textAlign = 'left';
 
     const gridRows = 5;
@@ -543,7 +546,7 @@ export function CandlestickChart({
     const liveLast = candles[candles.length - 1];
     const lastY = yFor(liveLast.close);
     if (lastY >= padTop && lastY <= h - padBottom) {
-      ctx.strokeStyle = '#00FF88';
+      ctx.strokeStyle = theme.accentNeon;
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 2]);
       ctx.beginPath();
@@ -552,16 +555,16 @@ export function CandlestickChart({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.fillStyle = '#00FF88';
+      ctx.fillStyle = theme.buttonStartBg;
       ctx.fillRect(w - padRight + 2, lastY - 9, padRight - 6, 18);
-      ctx.fillStyle = '#050807';
+      ctx.fillStyle = theme.buttonStartText;
       ctx.font = '700 10.5px "JetBrains Mono", monospace';
       ctx.textAlign = 'left';
       ctx.fillText(liveLast.close.toFixed(decimals), w - padRight + 6, lastY + 4);
     }
 
     // X-axis timestamps
-    ctx.fillStyle = '#8C9B92';
+    ctx.fillStyle = theme.textMuted;
     ctx.font = '10px "JetBrains Mono", monospace';
     ctx.textAlign = 'center';
     const labelStep = Math.max(1, Math.floor(visibleCandles.length / 5));
@@ -601,6 +604,7 @@ export function CandlestickChart({
     indicators,
     logicaDoPreco,
     priceAction,
+    theme,
     visibleCandles,
     visibleSlice.startIdx,
     visualPrefs,
@@ -612,16 +616,16 @@ export function CandlestickChart({
   return (
     <div ref={containerRef} className="w-full relative select-none">
       {/* Chart Toolbar: Zoom, History Pan, Legend Toggle, OHLC */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-[rgba(85,125,105,0.2)] bg-[#0A100E] text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-[var(--theme-border-muted)] bg-[var(--theme-bg-panel)] text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono font-semibold text-[#EAF7F0] mr-1">{asset}</span>
+          <span className="font-mono font-semibold text-[var(--theme-text-primary)] mr-1">{asset}</span>
 
           <button
             type="button"
             onClick={() => setVisibleCount((c) => Math.max(24, c - 12))}
             aria-label="Aumentar zoom do gráfico"
             title="Zoom +"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] hover:border-[#00F5A0]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] hover:border-[var(--theme-accent-border)] flex items-center justify-center"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -630,7 +634,7 @@ export function CandlestickChart({
             onClick={() => setVisibleCount((c) => Math.min(120, c + 12))}
             aria-label="Reduzir zoom do gráfico"
             title="Zoom -"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] hover:border-[#00F5A0]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] hover:border-[var(--theme-accent-border)] flex items-center justify-center"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -640,7 +644,7 @@ export function CandlestickChart({
             onClick={() => setPanOffset((p) => Math.min(maxOffset, p + 12))}
             aria-label="Recuar no histórico"
             title="Recuar histórico"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] disabled:opacity-35 hover:border-[#00F5A0]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] disabled:opacity-35 hover:border-[var(--theme-accent-border)] flex items-center justify-center"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
           </button>
@@ -650,7 +654,7 @@ export function CandlestickChart({
             onClick={() => setPanOffset((p) => Math.max(0, p - 12))}
             aria-label="Avançar no histórico"
             title="Avançar histórico"
-            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#EAF7F0] disabled:opacity-35 hover:border-[#00F5A0]/60 flex items-center justify-center"
+            className="min-w-[32px] min-h-[32px] px-2 rounded border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-primary)] disabled:opacity-35 hover:border-[var(--theme-accent-border)] flex items-center justify-center"
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
@@ -658,7 +662,12 @@ export function CandlestickChart({
             <button
               type="button"
               onClick={() => setPanOffset(0)}
-              className="min-h-[32px] px-2.5 rounded border border-[#00F5A0]/50 bg-[#00F5A0]/10 text-[#00F5A0] font-mono text-[11px] flex items-center gap-1"
+              style={{
+                borderColor: theme.borderAccent,
+                backgroundColor: theme.accentSoft,
+                color: theme.textAccent,
+              }}
+              className="min-h-[32px] px-2.5 rounded border font-mono text-[11px] flex items-center gap-1"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Tempo Real</span>
@@ -668,15 +677,15 @@ export function CandlestickChart({
           <button
             type="button"
             onClick={() => setShowLegend((s) => !s)}
-            className="min-h-[32px] px-2.5 rounded border border-[rgba(85,125,105,0.22)] bg-[#0B1510] text-[#82958B] hover:text-[#EAF7F0] text-[11px] font-medium"
+            className="min-h-[32px] px-2.5 rounded border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] text-[11px] font-medium"
           >
             {showLegend ? 'Ocultar Legendas' : 'Legendas'}
           </button>
         </div>
 
         {hoveredCandle ? (
-          <div className="font-mono text-[11px] text-[#EAF7F0] flex flex-wrap items-center gap-2.5 tabular-nums">
-            <span className="text-[#82958B]">
+          <div className="font-mono text-[11px] text-[var(--theme-text-primary)] flex flex-wrap items-center gap-2.5 tabular-nums">
+            <span className="text-[var(--theme-text-secondary)]">
               {new Date(hoveredCandle.from * 1000).toLocaleTimeString('pt-PT', {
                 hour: '2-digit',
                 minute: '2-digit',
@@ -688,14 +697,14 @@ export function CandlestickChart({
             <span>F: {hoveredCandle.close.toFixed(decimals)}</span>
           </div>
         ) : (
-          <span className="font-mono text-[11px] text-[#82958B] tabular-nums">
+          <span className="font-mono text-[11px] text-[var(--theme-text-secondary)] tabular-nums">
             {visibleCandles.length} velas · {clampedOffset === 0 ? 'Ao vivo' : `-${clampedOffset} velas`}
           </span>
         )}
       </div>
 
       {showLegend && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3 sm:px-4 py-2 border-b border-[rgba(85,125,105,0.2)] bg-[#050807] text-[11px] text-[#82958B]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-3 sm:px-4 py-2 border-b border-[var(--theme-border-muted)] bg-[var(--theme-bg-canvas)] text-[11px] text-[var(--theme-text-secondary)]">
           <span className="flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-xs bg-[#00FF88] inline-block" />
             Defesa Compra / 1º Registo (1R) / Dupla Posição (DP)

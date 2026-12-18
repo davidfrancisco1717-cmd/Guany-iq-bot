@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { getMotorForMarket, normalizeMarketType } from '../../shared/market.ts';
 import type {
   AccountMode,
   AssetAvailabilityStatus,
   AssetMarketInfo,
   AssetSelectionMode,
+  AuthorizedSignalToken,
   BacktestReport,
   BlockedOperationRecord,
   BlockedOperationStage,
@@ -12,8 +14,12 @@ import type {
   BotDiagnostics,
   BotStatus,
   Candle,
+  CatalogCategory,
+  CatalogEntry,
+  CatalogStrategySummary,
   ConcreteStrategyId,
   EventLogItem,
+  ExecutionControlNotice,
   ExecutionLifecycleRecord,
   ExecutionStage,
   ForexCfdConfig,
@@ -21,7 +27,10 @@ import type {
   ForexIntelligenceAnalysis,
   ForexPositionRecord,
   ForexRiskStats,
+  InternalEngineStatus,
+  MarketCategory,
   MarketModality,
+  MarketType,
   MhiSnapshot,
   PairDiagnosticEntry,
   PendingEntryOpportunity,
@@ -29,6 +38,7 @@ import type {
   RiskStats,
   SessionSnapshot,
   StrategyId,
+  StrengthWeaknessReversalSnapshot,
   SyncStatus,
   TradeDirection,
   TradeExecutionState,
@@ -40,11 +50,14 @@ import {
   DEFAULT_FOREX_CONFIG,
   getAssetPerformanceMetrics,
   getBotConfig,
+  getCatalogSummary,
+  getLatestBacktestReport,
   getMhiStats,
   getPatternPerformanceStats,
   getPriceActionLearningStats,
   getStrategyDisplayName,
   getStrategyPerformanceMetrics,
+  getVerifiedEmpiricalStats,
   insertAnalysisHistory,
   insertBlockedOperation,
   insertEventLog,
@@ -53,17 +66,22 @@ import {
   insertTrade,
   listAnalysisHistory,
   listBlockedOperations,
+  listCatalogEntries,
   listEventLogs,
   listForexPositions,
   listOperationalMemory,
   listTrades,
   markMhiTradeExecution,
+  normalizeAllowedMarketFilter,
+  normalizeStoredGaleConfig,
   recordMhiOpportunity,
+  saveBacktestReport,
   saveBotConfig,
   updateAnalysisOutcomeByTradeId,
   updateForexPosition,
   updateMhiOutcomeByTradeId,
   updateOperationalMemoryByTradeId,
+  upsertCatalogEntries,
   updateSessionFlags,
   updateTradeExecution,
   updateTradeResult,
@@ -79,15 +97,35 @@ import {
   formatRejectionCategory,
   isUnavailableRejectionCategory,
 } from '../broker/rejectionClassifier.ts';
+import {
+  AntiLossFlowWindowStore,
+  buildInternalEngineStatusFromAnalysis,
+  getInitialInternalEngineStatus,
+} from './AntiLossFlowEngine.ts';
 import { runCandleBacktest } from './BacktestEngine.ts';
+import { ExecutionManager, type ActiveRunContext, type StopOrPauseHooks } from './ExecutionManager.ts';
 import { analyzeForexCfdMarket, calculateForexPositionVolume } from './ForexCfdEngine.ts';
-import { validateSignalWithGroq } from './GroqValidator.ts';
 import { formatTimeframeLabel } from './MhiStrategy.ts';
 import {
   ReconciliationService,
   type BrokerOrderLookupResult,
 } from './ReconciliationService.ts';
-import { analyzeMarketCandles } from './TechnicalAnalysis.ts';
+import { StrengthWeaknessWindowStore } from './StrengthWeaknessReversalEngine.ts';
+import { analyzeMarketCandles, validateCandleSeriesHealth } from './TechnicalAnalysis.ts';
+import { globalCentralMultiStrategyManager } from './CentralMultiStrategyManager.ts';
+import {
+  calculateGaleSchedule,
+  evaluateCapitalEntryGuard,
+  normalizeGaleConfig,
+  resolveCurrentGaleLevelFromTrades,
+  resolveNextGaleLevel,
+  type CapitalGuardEvaluation,
+} from './CapitalGaleManager.ts';
+import {
+  buildCatalogEntriesFromAnalysis,
+  classifyMarketCategory,
+  isAssetAllowedByMarketFilter,
+} from './CatalogManager.ts';
 
 function isUnavailableRejectionMessage(reason: string): boolean {
   const lower = reason.toLowerCase();
@@ -111,9 +149,8 @@ export class UserBotRuntime extends EventEmitter {
   readonly userName: string;
   readonly client: BrokerClient;
 
-  private botStatus: BotStatus = 'STOPPED';
+  readonly executionManager: ExecutionManager;
   private botStopReason: string | null = null;
-  private forexBotStatus: BotStatus = 'STOPPED';
   private forexStopReason: string | null = null;
   private realAccountConfirmed = false;
   private demoValidated = false;
@@ -124,6 +161,7 @@ export class UserBotRuntime extends EventEmitter {
   private latestForexAnalysis: Record<string, ForexIntelligenceAnalysis> = {};
   private chartCandles: Record<string, Candle[]> = {};
   private forexCandles: Record<string, Candle[]> = {};
+  private binaryCandleHistoryCache = new Map<string, Candle[]>();
   private loopTimer: NodeJS.Timeout | null = null;
   private forexLoopTimer: NodeJS.Timeout | null = null;
   private settlementTimer: NodeJS.Timeout | null = null;
@@ -131,9 +169,7 @@ export class UserBotRuntime extends EventEmitter {
   private assetRefreshTimer: NodeJS.Timeout | null = null;
   private cycleBusy = false;
   private forexCycleBusy = false;
-  private startLock = false;
-  private forexStartLock = false;
-  private assetCooldownUntil = new Map<string, number>();
+  private assetCooldownUntil = new Map<string, { wallUntilMs: number; serverUntilSec: number }>();
   private forexCooldownUntil = new Map<string, number>();
   private lastAvailabilitySignature = new Map<string, string>();
   private lastBlockedRecordAt = new Map<string, number>();
@@ -141,10 +177,14 @@ export class UserBotRuntime extends EventEmitter {
   private pairDiagnosticsMap = new Map<string, PairDiagnosticEntry>();
   private recentLifecycle: ExecutionLifecycleRecord[] = [];
   private lastBacktestReport: BacktestReport | null = null;
-  private isDuplicateEngineActive?: (engine: TradingEngineMode) => boolean;
-  private groqValidator: typeof validateSignalWithGroq;
+  private isDuplicateEngineActive?: (engine: MarketType) => boolean;
+  private readonly antiLossWindowStore = new AntiLossFlowWindowStore();
+  private readonly strengthWindowStore = new StrengthWeaknessWindowStore();
   private sessionStartedAt: number | null = null;
   private sessionGoalReached = false;
+  private goalReachedReason: string | null = null;
+  private currentGaleLevel = 0;
+  private sessionApplicableCosts = 0;
   private consecutiveExecutionFailures = 0;
   private opportunitiesAnalyzedCount = 0;
   private autoSelectedAsset: string | null = null;
@@ -154,14 +194,21 @@ export class UserBotRuntime extends EventEmitter {
   private autoSelectedDirection: TradeDirection | 'AGUARDAR' | null = null;
   private autoSelectedModality: MarketModality | 'unknown' | null = null;
   private autoSelectedDurationMinutes: number | null = null;
-  private groqValidationStatus: string | null = null;
+  private internalValidationStatus: string | null = null;
+  private internalEngineStatus: InternalEngineStatus = getInitialInternalEngineStatus();
   private lastExecutionStatusLabel: string | null = null;
   private latestMhiStatus: MhiSnapshot | null = null;
   private orderExecutionInFlight = false;
+  private authorizedSignals = new Map<string, AuthorizedSignalToken>();
+  private criticalIntegrityError: string | null = null;
+  private pausedByConsecutiveLosses = false;
+  private consecutiveLossPauseReason: string | null = null;
+  private consecutiveLossStreakCursorMs = 0;
   private appVersion = '2.0.0';
   private pendingOpportunity: PendingEntryOpportunity | null = null;
   private pendingCandidateCache: {
     id: string;
+    signalId: string;
     asset: string;
     analysis: TradeSignalAnalysis;
     assetInfo: AssetMarketInfo | undefined;
@@ -190,8 +237,7 @@ export class UserBotRuntime extends EventEmitter {
     demoValidated: boolean;
     client: BrokerClient;
     appVersion?: string;
-    isDuplicateEngineActive?: (engine: TradingEngineMode) => boolean;
-    groqValidator?: typeof validateSignalWithGroq;
+    isDuplicateEngineActive?: (engine: MarketType) => boolean;
   }) {
     super();
     this.rawToken = params.rawToken;
@@ -203,8 +249,18 @@ export class UserBotRuntime extends EventEmitter {
     this.client = params.client;
     if (params.appVersion) this.appVersion = params.appVersion;
     this.isDuplicateEngineActive = params.isDuplicateEngineActive;
-    this.groqValidator = params.groqValidator ?? validateSignalWithGroq;
     this.config = getBotConfig(this.userKey);
+    this.lastBacktestReport = getLatestBacktestReport(this.userKey);
+    const initialMarket = normalizeMarketType(
+      this.config.selectedMarket ?? this.config.tradingMode,
+      'BINARY',
+    );
+    this.config.selectedMarket = initialMarket;
+    this.config.tradingMode = initialMarket;
+    this.executionManager = new ExecutionManager({
+      initialMarket,
+      onStateChanged: () => this.emitStateUpdate(),
+    });
     this.reconciliation = new ReconciliationService({
       userKey: this.userKey,
       client: this.client,
@@ -216,6 +272,7 @@ export class UserBotRuntime extends EventEmitter {
     });
 
     this.attachClientListeners();
+    this.hydrateRuntimeRecoveryState();
     this.startSettlementWatcher();
     this.startForexPositionsWatcher();
     this.startAssetAvailabilityWatcher();
@@ -226,38 +283,435 @@ export class UserBotRuntime extends EventEmitter {
     }
   }
 
-  isEngineRunning(engine: TradingEngineMode): boolean {
-    return engine === 'FOREX_CFD'
-      ? this.forexBotStatus === 'RUNNING' || this.forexLoopTimer !== null
-      : this.botStatus === 'RUNNING' || this.loopTimer !== null;
+  private hydrateRuntimeRecoveryState(): void {
+    const mode = this.client.getAccountMode();
+    const persisted = listTrades(this.userKey, 200).filter((t) => t.accountMode === mode);
+    this.currentGaleLevel = resolveCurrentGaleLevelFromTrades(
+      persisted,
+      this.config.galeConfig,
+      this.sessionStartedAt,
+    );
+    const openTrades = persisted.filter(
+      (t) => t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN',
+    );
+    if (openTrades.length > 0) {
+      this.logEvent(
+        'info',
+        'broker',
+        `Recuperação de sessão: ${openTrades.length} operação(ões) em aberto restauradas da base local para monitorização contínua.`,
+      );
+    }
+  }
+
+  private setAssetCooldown(asset: string, wallCooldownSec: number, minServerAdvanceSec = 0): void {
+    const wallUntilMs = wallCooldownSec > 0 ? Date.now() + wallCooldownSec * 1000 : 0;
+    const serverUntilSec =
+      minServerAdvanceSec > 0 ? this.client.getServerTimestampSec() + minServerAdvanceSec : 0;
+    this.assetCooldownUntil.set(asset, { wallUntilMs, serverUntilSec });
+  }
+
+  private getAssetCooldownRemainingSec(asset: string): number {
+    const entry = this.assetCooldownUntil.get(asset);
+    if (!entry) return 0;
+    const wallRem = entry.wallUntilMs > 0 ? Math.max(0, Math.ceil((entry.wallUntilMs - Date.now()) / 1000)) : 0;
+    const srvRem =
+      entry.serverUntilSec > 0
+        ? Math.max(0, Math.ceil(entry.serverUntilSec - this.client.getServerTimestampSec()))
+        : 0;
+    return Math.max(wallRem, srvRem);
+  }
+
+  private evaluateCapitalState(): CapitalGuardEvaluation {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const mode = this.client.getAccountMode();
+    const modeTrades = listTrades(this.userKey, 300).filter((t) => t.accountMode === mode);
+    const activeBal = this.client.getActiveBalance()?.amount ?? null;
+    const unconfirmedDebit = modeTrades
+      .filter((t) => t.status === 'PENDING' && !t.brokerOrderId)
+      .reduce((acc, t) => acc + t.amount, 0);
+    const availableBalance = activeBal !== null ? Number(Math.max(0, activeBal - unconfirmedDebit).toFixed(2)) : null;
+
+    return evaluateCapitalEntryGuard({
+      config: this.config,
+      trades: modeTrades,
+      sessionStartedAt: this.sessionStartedAt ?? startOfDay.getTime(),
+      availableBalance,
+      applicableCosts: this.sessionApplicableCosts,
+      currentGaleLevel: this.currentGaleLevel,
+    });
+  }
+
+  private mergeCandleHistory(existing: Candle[], incoming: Candle[], maxBars = 1200): Candle[] {
+    const byTime = new Map<number, Candle>();
+    for (const c of existing) {
+      if (Number.isFinite(c?.from) && c.from > 0) byTime.set(c.from, c);
+    }
+    for (const c of incoming) {
+      if (Number.isFinite(c?.from) && c.from > 0) byTime.set(c.from, c);
+    }
+    const merged = Array.from(byTime.values()).sort((a, b) => a.from - b.from);
+    return merged.length > maxBars ? merged.slice(merged.length - maxBars) : merged;
+  }
+
+  private updateInternalStatusFromAnalysis(analysis: TradeSignalAnalysis): void {
+    const nextStatus = buildInternalEngineStatusFromAnalysis(analysis);
+    this.internalEngineStatus = this.applyRuntimeEngineFlags(nextStatus);
+    const swrTag = nextStatus.strengthWeakness
+      ? ` · ${nextStatus.strengthWeakness.structure} · ${nextStatus.strengthWeakness.breakoutClass}`
+      : '';
+    this.internalValidationStatus = `${nextStatus.validationState} (${nextStatus.decision}) · ${nextStatus.regime} · ADX ${nextStatus.adx14.toFixed(1)} · ${nextStatus.agreedFamiliesCount}/5 · Fluxo ${nextStatus.flow}${swrTag}`;
+  }
+
+  private applyRuntimeEngineFlags(base: InternalEngineStatus): InternalEngineStatus {
+    const opState = this.executionManager.getOperationalState();
+    const isRunning = opState === 'RUNNING' || opState === 'STARTING';
+    const isPaused = opState === 'PAUSED' || opState === 'PAUSING';
+    const motorStatus: InternalEngineStatus['motorStatus'] = isRunning
+      ? 'ATIVO'
+      : isPaused
+        ? 'PAUSADO'
+        : 'INATIVO';
+    const counts = this.getOpenOperationsCounts();
+    const syncGate = this.reconciliation.canAuthorizeEntry(base.asset, null);
+
+    const technicalScore = base.scoreEvaluation?.status === 'CALCULANDO'
+      ? undefined
+      : (base.technicalScore ?? base.scoreEvaluation?.score ?? base.confidenceScore ?? 0);
+    const numericScore = technicalScore ?? 0;
+    const isExecuting =
+      this.orderExecutionInFlight ||
+      counts.openTradesCount > 0 ||
+      counts.openForexPositionsCount > 0;
+
+    let entryBlockReason: string | null = null;
+    if (this.criticalIntegrityError) {
+      entryBlockReason = this.criticalIntegrityError;
+    } else if (this.pausedByConsecutiveLosses) {
+      entryBlockReason = this.consecutiveLossPauseReason || 'Pausa automática por perdas consecutivas.';
+    } else if (base.scoreEvaluation?.status === 'CALCULANDO') {
+      entryBlockReason = base.scoreEvaluation.invalidationReason || 'A aguardar recolha completa das velas para calcular pontuação.';
+    } else if (base.scoreEvaluation?.status === 'DADOS_DESATUALIZADOS') {
+      entryBlockReason = base.scoreEvaluation.invalidationReason || 'Dados de mercado desatualizados — entrada bloqueada.';
+    } else if (!isRunning) {
+      entryBlockReason = isPaused
+        ? 'Robô em PAUSA: varredura e novas ordens bloqueadas.'
+        : 'Robô INATIVO: novas ordens bloqueadas.';
+    } else if (!syncGate.ok) {
+      entryBlockReason = syncGate.reason;
+    } else if (base.manipulationDetected || base.strengthWeakness?.breakoutClass === 'FALSA QUEBRA') {
+      entryBlockReason =
+        base.entryBlockReason ||
+        base.reason ||
+        'Manipulação ou falso rompimento detetado — entrada bloqueada.';
+    } else if (numericScore <= 85) {
+      entryBlockReason =
+        base.entryBlockReason ||
+        `Pontuação técnica (${numericScore}/100) inferior ou igual a 85 pontos — entrada não autorizada.`;
+    } else if (base.decision === 'HOLD' || base.validationState !== 'APROVADA') {
+      entryBlockReason = base.entryBlockReason || base.reason;
+    } else if (!base.authorizedSignalId) {
+      entryBlockReason = 'Sinal sem identificador único autorizado.';
+    }
+
+    const entryAuthorized =
+      isRunning &&
+      syncGate.ok &&
+      !this.criticalIntegrityError &&
+      !this.pausedByConsecutiveLosses &&
+      !this.orderExecutionInFlight &&
+      !this.hasBlockingUnconfirmedTrades() &&
+      base.scoreEvaluation?.status !== 'CALCULANDO' &&
+      base.scoreEvaluation?.status !== 'DADOS_DESATUALIZADOS' &&
+      numericScore > 85 &&
+      !base.manipulationDetected &&
+      base.decision !== 'HOLD' &&
+      base.validationState === 'APROVADA' &&
+      Boolean(base.authorizedSignalId);
+
+    const autoEntryStatus: InternalEngineStatus['autoEntryStatus'] = isExecuting
+      ? 'ENTRADA EXECUTADA'
+      : base.scoreEvaluation?.status === 'DADOS_DESATUALIZADOS' ||
+          base.manipulationDetected ||
+          base.autoEntryStatus === 'ENTRADA BLOQUEADA' ||
+          (!syncGate.ok && numericScore > 85) ||
+          (numericScore > 85 && !entryAuthorized && isRunning)
+        ? 'ENTRADA BLOQUEADA'
+        : entryAuthorized
+          ? 'SINAL APROVADO'
+          : 'A ANALISAR';
+
+    return {
+      ...base,
+      motorStatus,
+      serviceAlive: true,
+      technicalScore,
+      scoreEvaluation: base.scoreEvaluation
+        ? {
+            ...base.scoreEvaluation,
+            entryAuthorized,
+          }
+        : undefined,
+      analysisActive: isRunning || isPaused,
+      scannerActive: isRunning && (this.cycleBusy || this.forexCycleBusy),
+      entryAuthorized,
+      executingTrade: isExecuting,
+      autoEntryStatus,
+      entryBlockReason,
+    };
+  }
+
+  private hasAuthorizedIndependentSignal(analysis: TradeSignalAnalysis): boolean {
+    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') return false;
+    return Boolean(
+      analysis.independentSignals?.some(
+        (s) =>
+          s.strategyId === analysis.strategyUsed &&
+          s.authorized &&
+          s.score > 85 &&
+          s.direction === analysis.direction,
+      ),
+    );
+  }
+
+  private issueAuthorizedSignalToken(
+    analysis: TradeSignalAnalysis,
+    market: MarketType,
+  ): AuthorizedSignalToken | null {
+    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') {
+      return null;
+    }
+    const score = analysis.technicalScore ?? analysis.confidenceScore ?? 0;
+    if (score <= 85) {
+      return null;
+    }
+    if (analysis.autoEntryStatus === 'ENTRADA BLOQUEADA') {
+      return null;
+    }
+    if (!analysis.dataFresh) return null;
+    const isIndependentAuthorized = market === 'BINARY' && this.hasAuthorizedIndependentSignal(analysis);
+    if (
+      market === 'BINARY' &&
+      !isIndependentAuthorized &&
+      (!analysis.antiLossFlow?.approved ||
+        analysis.antiLossFlow.decision !== analysis.direction ||
+        (analysis.multiIndicators && !analysis.multiIndicators.approved))
+    ) {
+      return null;
+    }
+    const closedCandleTime = analysis.closedCandleTime ?? analysis.antiLossFlow?.lastClosedCandleTime ?? 0;
+    if (!closedCandleTime) return null;
+
+    // Invalidate older unused AUTHORIZED tokens for the same market/asset
+    for (const tok of this.authorizedSignals.values()) {
+      if (tok.status === 'AUTHORIZED' && tok.market === market && tok.asset === analysis.asset) {
+        tok.status = 'INVALIDATED';
+        tok.invalidationReason = 'Substituído por nova análise fechada do mesmo ativo.';
+      }
+    }
+
+    const now = Date.now();
+    const ttlMs = Math.max(30_000, analysis.timeframeSeconds * 1000);
+    const token: AuthorizedSignalToken = {
+      signalId: crypto.randomUUID(),
+      market,
+      asset: analysis.asset,
+      direction: analysis.direction,
+      timeframeSeconds: analysis.timeframeSeconds,
+      durationMinutes: analysis.durationMinutes,
+      closedCandleTime,
+      confidenceScore: analysis.confidenceScore,
+      strategyUsed: analysis.strategyUsed ?? 'LOGICA_DO_PRECO',
+      createdAt: now,
+      expiresAt: now + ttlMs,
+      status: 'AUTHORIZED',
+      invalidationReason: null,
+      consumedTradeId: null,
+    };
+    this.authorizedSignals.set(token.signalId, token);
+    if (this.authorizedSignals.size > 60) {
+      const oldestKey = this.authorizedSignals.keys().next().value;
+      if (oldestKey) this.authorizedSignals.delete(oldestKey);
+    }
+    analysis.signalId = token.signalId;
+    return token;
+  }
+
+  private invalidateAllAuthorizedSignals(reason: string): void {
+    for (const tok of this.authorizedSignals.values()) {
+      if (tok.status === 'AUTHORIZED') {
+        tok.status = 'INVALIDATED';
+        tok.invalidationReason = reason;
+      }
+    }
+  }
+
+  private triggerCriticalIntegrityLock(reason: string): void {
+    this.criticalIntegrityError = reason;
+    this.invalidateAllAuthorizedSignals(reason);
+    this.logEvent('error', 'risk', `[INTEGRIDADE CRÍTICA] ${reason} Novas entradas bloqueadas.`);
+    if (this.executionManager.isRunning()) {
+      this.executionManager.pause(this.getStopOrPauseHooks(), reason);
+    }
+    this.emitStateUpdate();
+  }
+
+  canAuthorizeNewEntry(
+    asset?: string | null,
+    timeframeSeconds?: number | null,
+  ): { ok: boolean; reason: string | null } {
+    if (this.criticalIntegrityError) {
+      return { ok: false, reason: this.criticalIntegrityError };
+    }
+    if (!this.executionManager.isRunning()) {
+      return {
+        ok: false,
+        reason: `Motor em estado ${this.executionManager.getOperationalState()} — entradas bloqueadas.`,
+      };
+    }
+    if (this.executionManager.isEmergencyActive()) {
+      return { ok: false, reason: 'Paragem de emergência ativa.' };
+    }
+    if (this.pausedByConsecutiveLosses) {
+      return {
+        ok: false,
+        reason: this.consecutiveLossPauseReason || 'Pausa automática por perdas consecutivas.',
+      };
+    }
+    const syncGate = this.reconciliation.canAuthorizeEntry(asset, timeframeSeconds);
+    if (!syncGate.ok) {
+      return { ok: false, reason: syncGate.reason };
+    }
+    return { ok: true, reason: null };
+  }
+
+  private emitSwrTerminalLogs(
+    marketLabel: 'BINÁRIAS' | 'FOREX CFD',
+    asset: string,
+    swr: StrengthWeaknessReversalSnapshot | undefined,
+  ): void {
+    if (!swr || swr.terminalMessages.length === 0) return;
+    const key = `swr:${marketLabel}:${asset}:${swr.lastClosedCandleTime}`;
+    const selectedTags = new Set(['ESTRUTURA', 'FORÇA', 'ROMPIMENTO', 'REVERSÃO', 'FRAQUEZA', 'DECISÃO']);
+    const compact = swr.terminalMessages
+      .filter((m) => selectedTags.has(m.tag))
+      .slice(0, 4)
+      .map((m) => `[${m.tag}] ${m.message}`)
+      .join(' | ');
+    const level: 'info' | 'warn' | 'success' = swr.falseBreakoutDetected || swr.doublePositionContext.isReversalBlockedByTrend
+      ? 'warn'
+      : swr.approved
+        ? 'success'
+        : 'info';
+    this.logEventThrottled(
+      key,
+      55_000,
+      level,
+      'analysis',
+      `[${marketLabel} · ${asset}] ${compact}`,
+    );
+  }
+
+  private getStopOrPauseHooks(): StopOrPauseHooks {
+    return {
+      onDisarmEngine: (market, reason) => this.disarmEngineLoop(market, reason),
+    };
+  }
+
+  private disarmEngineLoop(market: MarketType, reason: string): void {
+    this.stopLoop();
+    this.stopForexLoop();
+    this.clearPendingOpportunity();
+    this.invalidateAllAuthorizedSignals(reason);
+    this.currentlyAnalyzingAsset = null;
+    this.forexCurrentlyAnalyzingAsset = null;
+    if (this.autoSelectedDirection !== 'AGUARDAR') {
+      this.autoSelectedDirection = 'AGUARDAR';
+    }
+    if (market === 'FOREX') {
+      this.forexStopReason = reason;
+    } else {
+      this.botStopReason = reason;
+    }
+  }
+
+  private getOpenOperationsCounts(): {
+    openTradesCount: number;
+    openForexPositionsCount: number;
+  } {
+    const mode = this.client.getAccountMode();
+    const openTradesCount = listTrades(this.userKey, 100).filter(
+      (t) =>
+        t.accountMode === mode &&
+        (t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN'),
+    ).length;
+    const openForexPositionsCount = listForexPositions(this.userKey, 80).filter(
+      (p) => p.accountMode === mode && p.status === 'OPEN',
+    ).length;
+    return { openTradesCount, openForexPositionsCount };
+  }
+
+  isEngineRunning(engine?: MarketType): boolean {
+    if (this.executionManager.isRunning(engine)) return true;
+    if (engine === 'FOREX') return this.forexLoopTimer !== null;
+    if (engine === 'BINARY') return this.loopTimer !== null;
+    return this.loopTimer !== null || this.forexLoopTimer !== null;
+  }
+
+  private async runPostReconnectConsistencySync(): Promise<void> {
+    this.reconciliation.setSyncing('RECONCILIATION');
+    this.emitStateUpdate();
+    try {
+      await this.client.refreshBalances().catch(() => []);
+      await this.refreshAndTrackAssets(true).catch(() => []);
+      await Promise.allSettled([
+        this.primeChartCandles(),
+        this.primeForexCandles(),
+        this.client.refreshForexPositions(),
+      ]);
+      await this.reconcileAndSettleTrades(true, true);
+      if (this.client.getConnectionStatus() === 'CONNECTED') {
+        this.executionManager.handleBrokerReconnected(
+          `Reconexão e sincronização com a ${this.client.brokerLabel} concluídas. Mercado preservado: ${this.executionManager.getSelectedMarket()}.`,
+        );
+        this.logEvent(
+          'success',
+          'broker',
+          `Reconexão com a ${this.client.brokerLabel} concluída: saldo, ativos, velas e operações sincronizados.`,
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.reconciliation.recordError('Reconexão', 'RECONNECT_SYNC_FAILED', msg);
+      this.logEvent('error', 'broker', `Erro na sincronização pós-reconexão: ${msg}`);
+    } finally {
+      this.emitStateUpdate();
+    }
   }
 
   private attachClientListeners(): void {
     this.client.on('status', (status) => {
-      if (status === 'RECONNECTING') {
-        this.reconciliation.setDisconnected(
+      if (status === 'CONNECTING') {
+        this.reconciliation.setConnecting();
+      } else if (status === 'RECONNECTING') {
+        this.reconciliation.setReconnecting(
           `Ligação à ${this.client.brokerLabel} interrompida — a tentar reconexão automática e preservar operações pendentes.`,
         );
         this.logEvent('warn', 'broker', `Ligação à ${this.client.brokerLabel} instável. A tentar reconexão segura...`);
       } else if (status === 'CONNECTED') {
         this.connectedAtMs = Date.now();
         this.reconciliation.clearConnectionAlerts();
-        this.logEvent('success', 'broker', `Sessão WebSocket ${this.client.brokerLabel} ativa e sincronizada.`);
-        void this.reconciliation.reconcile({ forceBalanceRefresh: true, forceFullCheck: true });
+        this.reconciliation.evaluateBalanceSync(this.client.getActiveBalance(), this.client.getAccountMode());
+        this.logEvent('success', 'broker', `Sessão WebSocket ${this.client.brokerLabel} ativa.`);
+        void this.reconcileAndSettleTrades(true, true);
       } else if (status === 'DISCONNECTED' || status === 'ERROR') {
         this.reconciliation.setDisconnected(
           `Ligação com a ${this.client.brokerLabel} interrompida. Operações pendentes preservadas para reconciliação automática.`,
         );
-        if (this.botStatus === 'RUNNING') {
-          this.botStatus = 'PAUSED';
-          this.botStopReason = 'Ligação com a corretora interrompida.';
-          this.stopLoop();
-        }
-        if (this.forexBotStatus === 'RUNNING') {
-          this.forexBotStatus = 'PAUSED';
-          this.forexStopReason = 'Ligação com a corretora interrompida.';
-          this.stopForexLoop();
-        }
+        this.executionManager.handleBrokerDisconnected(
+          this.getStopOrPauseHooks(),
+          'Ligação com a corretora interrompida.',
+        );
       }
       this.emitStateUpdate();
     });
@@ -265,21 +719,18 @@ export class UserBotRuntime extends EventEmitter {
     this.client.on('reconnected', () => {
       this.connectedAtMs = Date.now();
       this.reconciliation.clearConnectionAlerts();
-      this.logEvent('success', 'broker', `Reconexão com a ${this.client.brokerLabel} restabelecida. A reconciliar operações por ID...`);
-      void this.refreshAndTrackAssets(true);
-      void this.primeChartCandles();
-      void this.primeForexCandles();
-      void this.client.refreshForexPositions();
-      void this.reconcileAndSettleTrades(true, true);
-      this.emitStateUpdate();
+      this.logEvent('info', 'broker', `Reconexão WebSocket estabelecida com a ${this.client.brokerLabel}. A validar saldo, ativos, velas e operações...`);
+      void this.runPostReconnectConsistencySync();
     });
 
     this.client.on('brokerError', (msg: string) => {
+      this.reconciliation.recordError('Corretora', 'BROKER_ERROR', msg);
       this.logEvent('error', 'broker', `Erro da corretora: ${msg}`);
       this.emitStateUpdate();
     });
 
     this.client.on('balancesUpdated', () => {
+      this.reconciliation.evaluateBalanceSync(this.client.getActiveBalance(), this.client.getAccountMode());
       this.emitStateUpdate();
     });
 
@@ -293,15 +744,46 @@ export class UserBotRuntime extends EventEmitter {
         const list = this.chartCandles[asset] || [];
         if (list.length > 0) {
           const last = list[list.length - 1];
+          const gapDelta = candle.from - last.from;
+          if (gapDelta > size * 1.5 && gapDelta < 7200) {
+            void this.primeChartCandles(asset);
+          }
           if (last.from === candle.from) {
             list[list.length - 1] = candle;
           } else if (candle.from > last.from) {
             list.push(candle);
-            if (list.length > 140) list.shift();
+            if (list.length > 1200) list.shift();
           }
           this.chartCandles[asset] = list;
+          this.binaryCandleHistoryCache.set(`${asset}:${size}`, list);
 
-          if (asset === this.config.activeChartAsset) {
+          const displayedBinaryAsset = this.autoSelectedAsset || this.config.activeChartAsset;
+          if (asset === this.config.activeChartAsset || asset === displayedBinaryAsset) {
+            const cHealth = validateCandleSeriesHealth(
+              list,
+              this.config.timeframeSeconds,
+              this.client.getServerTimestampSec(),
+              40,
+            );
+            this.reconciliation.recordCandleHealth({
+              asset,
+              timeframeSeconds: this.config.timeframeSeconds,
+              status: cHealth.recentGapDetected
+                ? 'GAPS'
+                : cHealth.isStale
+                  ? 'STALE'
+                  : cHealth.closedCandles.length < 40
+                    ? 'INSUFFICIENT'
+                    : 'OK',
+              totalBars: cHealth.dedupedSorted.length,
+              closedBars: cHealth.closedCandles.length,
+              formingExcluded: cHealth.formingExcluded,
+              gapCount: cHealth.gapCount,
+              lastClosedFrom: cHealth.closedCandles[cHealth.closedCandles.length - 1]?.from ?? null,
+              lastTickAt: Date.now(),
+              message: cHealth.issueMessage,
+            });
+
             const analysis = analyzeMarketCandles({
               asset,
               candles: list,
@@ -318,8 +800,28 @@ export class UserBotRuntime extends EventEmitter {
                 this.config.timeframeSeconds,
                 this.config.durationMinutes,
               ),
+              empiricalStats: getVerifiedEmpiricalStats({
+                userKey: this.userKey,
+                market: 'BINARY',
+                asset,
+                timeframeSeconds: this.config.timeframeSeconds,
+                durationMinutes: this.config.durationMinutes,
+                strategyLabel: 'A Lógica do Preço',
+              }),
+              antiLossWindowStore: this.antiLossWindowStore,
+              strengthWindowStore: this.strengthWindowStore,
             });
             this.latestAnalysis[asset] = analysis;
+            if (asset === displayedBinaryAsset || !this.executionManager.isRunning('BINARY')) {
+              this.updateInternalStatusFromAnalysis(analysis);
+              if (
+                this.autoSelectedAsset === asset &&
+                this.executionManager.isRunning('BINARY') &&
+                !this.orderExecutionInFlight
+              ) {
+                this.autoSelectedDirection = analysis.direction;
+              }
+            }
             if (analysis.internalModulesUsed && analysis.internalModulesUsed.length > 0) {
               this.latestInternalModulesUsed = analysis.internalModulesUsed;
             }
@@ -328,8 +830,13 @@ export class UserBotRuntime extends EventEmitter {
             }
             this.emit('candleUpdate', {
               asset,
+              market: 'BINARY',
               candle,
               analysis,
+              internalEngineStatus: this.applyRuntimeEngineFlags(this.internalEngineStatus),
+              serverTimestampMs: this.client.getServerTimestampMs
+                ? this.client.getServerTimestampMs()
+                : Date.now(),
             });
           }
         }
@@ -349,13 +856,30 @@ export class UserBotRuntime extends EventEmitter {
           this.forexCandles[asset] = fxList;
 
           if (asset === fxCfg.activeForexAsset) {
-            this.latestForexAnalysis[asset] = analyzeForexCfdMarket({
+            const fxAnalysis = analyzeForexCfdMarket({
               asset,
               candles: fxList,
               timeframeSeconds: fxCfg.timeframeSeconds,
               forexConfig: fxCfg,
               serverTimestampSec: this.client.getServerTimestampSec(),
-              commandCandleThresholds: this.config.commandCandleThresholds,
+              strengthWindowStore: this.strengthWindowStore,
+              empiricalStats: getVerifiedEmpiricalStats({
+                userKey: this.userKey,
+                market: 'FOREX',
+                asset,
+                timeframeSeconds: fxCfg.timeframeSeconds,
+                strategyLabel: 'SMC & Wyckoff',
+              }),
+            });
+            this.latestForexAnalysis[asset] = fxAnalysis;
+            this.emit('candleUpdate', {
+              asset,
+              market: 'FOREX',
+              candle,
+              forexAnalysis: fxAnalysis,
+              serverTimestampMs: this.client.getServerTimestampMs
+                ? this.client.getServerTimestampMs()
+                : Date.now(),
             });
             this.emitStateUpdate();
           }
@@ -428,6 +952,7 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   private detectAndLogAssetChanges(assets: AssetMarketInfo[]): void {
+    this.reconciliation.updateAssetCounts(assets);
     const watched = new Set([this.config.activeChartAsset, ...this.config.selectedAssets]);
     let changed = false;
 
@@ -521,6 +1046,7 @@ export class UserBotRuntime extends EventEmitter {
         t.accountMode === mode &&
         (t.status === 'PENDING' ||
           t.status === 'UNKNOWN' ||
+          t.executionState === 'AGUARDANDO_ENVIO' ||
           t.executionState === 'ORDEM_ENVIADA' ||
           t.executionState === 'AGUARDANDO_CONFIRMACAO' ||
           t.executionState === 'ESTADO_DESCONHECIDO'),
@@ -793,6 +1319,9 @@ export class UserBotRuntime extends EventEmitter {
       matching.executionState === 'RESULTADO_PENDENTE';
     const nextOrderId = matching.brokerOrderId ?? settlement.orderId ?? null;
     const nextPositionId = settlement.positionId ?? matching.brokerPositionId ?? null;
+
+    // Authoritative balance refresh BEFORE persisting balanceAfter or running risk-limit/streak evaluation
+    await this.client.refreshBalances().catch(() => []);
     const currentBal = this.client.getActiveBalance()?.amount ?? null;
     const resolvedPayoutAmount =
       settlement.payoutAmount !== undefined && settlement.payoutAmount !== null
@@ -803,12 +1332,20 @@ export class UserBotRuntime extends EventEmitter {
             ? Number(Math.max(0, matching.amount + settlement.profit).toFixed(2))
             : Number((matching.amount + settlement.profit).toFixed(2));
     const resolvedClosedAt = settlement.closedAtMs ?? Date.now();
+    const sanitizedClosePrice =
+      settlement.closePrice !== null &&
+      settlement.closePrice !== undefined &&
+      Number.isFinite(settlement.closePrice) &&
+      (settlement.status === 'EQUAL' ||
+        Math.abs(settlement.closePrice - matching.entryPrice) > 1e-10)
+        ? settlement.closePrice
+        : null;
 
     updateTradeResult(matching.id, {
       status: settlement.status,
       profit: settlement.profit,
       payoutAmount: resolvedPayoutAmount,
-      closePrice: settlement.closePrice,
+      closePrice: sanitizedClosePrice,
       closedAt: resolvedClosedAt,
       executionState: 'FINALIZADA',
       brokerOrderId: nextOrderId,
@@ -832,6 +1369,14 @@ export class UserBotRuntime extends EventEmitter {
       profit: settlement.profit,
       executionStage: 'OPERACAO_EXECUTADA',
     });
+    const resolvedStrat = (matching.strategyId as ConcreteStrategyId) || this.latestAnalysis[matching.asset]?.strategyUsed;
+    if (resolvedStrat) {
+      globalCentralMultiStrategyManager.recordTradeSettlement({
+        strategyId: resolvedStrat,
+        outcome: settlement.status === 'WIN' ? 'WIN' : settlement.status === 'LOSS' ? 'LOSS' : 'EQUAL',
+        profit: settlement.profit,
+      });
+    }
     this.pushLifecycleEvent({
       asset: matching.asset,
       stage: 'OPERACAO_EXECUTADA',
@@ -874,57 +1419,87 @@ export class UserBotRuntime extends EventEmitter {
       `Operação #${nextOrderId || nextPositionId} em ${matching.asset} encerrada: ${label}.`,
     );
 
+    if (settlement.status === 'WIN') {
+      this.pausedByConsecutiveLosses = false;
+      this.consecutiveLossPauseReason = null;
+    }
+
+    const galeOutcome =
+      settlement.status === 'WIN' ? 'WIN' : settlement.status === 'LOSS' ? 'LOSS' : 'EQUAL';
+    this.currentGaleLevel = resolveNextGaleLevel(
+      this.currentGaleLevel,
+      galeOutcome,
+      this.config.galeConfig,
+    );
+
+    this.reconciliation.evaluateBalanceSync(this.client.getActiveBalance(), matching.accountMode);
     this.evaluateRiskLimitsAfterSettlement();
     this.emitStateUpdate();
-    await this.syncPostSettlementBalance(matching.id);
+    if (currentBal === null) {
+      await this.syncPostSettlementBalance(matching.id);
+    }
   }
 
   private evaluateRiskLimitsAfterSettlement(): void {
-    if (this.botStatus !== 'RUNNING') return;
-    const stats = this.computeRiskStats();
-    const sessionPnl = stats.sessionProfitLoss ?? stats.dailyProfitLoss;
+    const cap = this.evaluateCapitalState();
+    const hooks = this.getStopOrPauseHooks();
+    const openCounts = this.getOpenOperationsCounts();
+    const openOpsTotal = openCounts.openTradesCount + openCounts.openForexPositionsCount;
 
-    if (sessionPnl >= this.config.dailyProfitTarget) {
+    if (cap.goalReached) {
       this.sessionGoalReached = true;
-      this.botStatus = 'STOPPED';
-      this.botStopReason = `Meta financeira da sessão atingida (+${sessionPnl.toFixed(2)} / ${this.config.dailyProfitTarget.toFixed(2)}).`;
-      this.stopLoop();
-      this.clearPendingOpportunity();
-      this.logEvent('success', 'risk', this.botStopReason);
+      this.goalReachedReason =
+        cap.stopReason ??
+        `META ATINGIDA · Lucro líquido da sessão (${cap.sessionNetProfit.toFixed(2)}) atingiu a meta de ${this.config.dailyProfitTarget.toFixed(2)}.`;
+      this.logEvent('success', 'risk', this.goalReachedReason);
+      if (this.executionManager.isRunning('BINARY')) {
+        this.executionManager.stop(hooks, this.goalReachedReason, {
+          openOperationsCount: openOpsTotal,
+          asAutoStop: true,
+        });
+      } else {
+        this.botStopReason = this.goalReachedReason;
+      }
       return;
     }
 
-    if (sessionPnl <= -this.config.dailyLossLimit) {
-      this.botStatus = 'STOPPED';
-      this.botStopReason = `Stop Loss da sessão atingido (${sessionPnl.toFixed(2)} / -${this.config.dailyLossLimit.toFixed(2)}).`;
-      this.stopLoop();
-      this.clearPendingOpportunity();
-      this.logEvent('error', 'risk', this.botStopReason);
+    if (cap.consecutiveLossReached) {
+      const reason =
+        cap.stopReason || `Pausa automática após ${cap.consecutiveLosses} perdas consecutivas.`;
+      if (!this.pausedByConsecutiveLosses) {
+        this.pausedByConsecutiveLosses = true;
+        this.consecutiveLossPauseReason = reason;
+        this.logEvent('warn', 'risk', reason);
+      }
+      if (this.executionManager.isRunning('BINARY')) {
+        this.executionManager.pause(hooks, reason);
+      }
       return;
     }
 
-    if (stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
-      this.botStatus = 'STOPPED';
-      this.botStopReason = `Limite de perda diária atingido (${stats.dailyProfitLoss.toFixed(2)}).`;
-      this.stopLoop();
-      this.clearPendingOpportunity();
-      this.logEvent('error', 'risk', this.botStopReason);
+    if (!this.executionManager.isRunning('BINARY')) return;
+
+    if (cap.lossLimitReached) {
+      const reason =
+        cap.stopReason ||
+        `Stop Loss da sessão atingido (${cap.sessionNetProfit.toFixed(2)} / -${this.config.dailyLossLimit.toFixed(2)}).`;
+      this.logEvent('error', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openOpsTotal,
+        asAutoStop: true,
+      });
       return;
     }
 
-    if (stats.totalTradesToday >= this.config.maxDailyTrades) {
-      this.botStatus = 'STOPPED';
-      this.botStopReason = `Número máximo de operações diárias (${this.config.maxDailyTrades}) atingido.`;
-      this.stopLoop();
-      this.logEvent('warn', 'risk', this.botStopReason);
+    if (cap.maxDailyTradesReached) {
+      const reason =
+        cap.stopReason || `Número máximo de operações da sessão (${this.config.maxDailyTrades}) atingido.`;
+      this.logEvent('warn', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openOpsTotal,
+        asAutoStop: true,
+      });
       return;
-    }
-
-    if (stats.consecutiveLosses >= this.config.maxConsecutiveLosses) {
-      this.botStatus = 'PAUSED';
-      this.botStopReason = `Pausa automática após ${stats.consecutiveLosses} perdas consecutivas.`;
-      this.stopLoop();
-      this.logEvent('warn', 'risk', this.botStopReason);
     }
   }
 
@@ -932,9 +1507,40 @@ export class UserBotRuntime extends EventEmitter {
     if (this.client.getConnectionStatus() !== 'CONNECTED') return;
     const targetAsset = assetOverride || this.config.activeChartAsset;
     try {
-      const candles = await this.client.getCandles(targetAsset, this.config.timeframeSeconds, 120);
+      const fetched = await this.client.getCandles(targetAsset, this.config.timeframeSeconds, 600);
+      const cacheKey = `${targetAsset}:${this.config.timeframeSeconds}`;
+      const candles = this.mergeCandleHistory(
+        this.binaryCandleHistoryCache.get(cacheKey) ?? this.chartCandles[targetAsset] ?? [],
+        fetched,
+        1200,
+      );
       this.chartCandles[targetAsset] = candles;
+      this.binaryCandleHistoryCache.set(cacheKey, candles);
       this.client.subscribeCandles(targetAsset, this.config.timeframeSeconds);
+      const cHealth = validateCandleSeriesHealth(
+        candles,
+        this.config.timeframeSeconds,
+        this.client.getServerTimestampSec(),
+        40,
+      );
+      this.reconciliation.recordCandleHealth({
+        asset: targetAsset,
+        timeframeSeconds: this.config.timeframeSeconds,
+        status: cHealth.recentGapDetected
+          ? 'GAPS'
+          : cHealth.isStale
+            ? 'STALE'
+            : cHealth.closedCandles.length < 40
+              ? 'INSUFFICIENT'
+              : 'OK',
+        totalBars: cHealth.dedupedSorted.length,
+        closedBars: cHealth.closedCandles.length,
+        formingExcluded: cHealth.formingExcluded,
+        gapCount: cHealth.gapCount,
+        lastClosedFrom: cHealth.closedCandles[cHealth.closedCandles.length - 1]?.from ?? null,
+        lastTickAt: Date.now(),
+        message: cHealth.issueMessage,
+      });
       const analysis = analyzeMarketCandles({
         asset: targetAsset,
         candles,
@@ -951,8 +1557,27 @@ export class UserBotRuntime extends EventEmitter {
           this.config.timeframeSeconds,
           this.config.durationMinutes,
         ),
+        empiricalStats: getVerifiedEmpiricalStats({
+          userKey: this.userKey,
+          market: 'BINARY',
+          asset: targetAsset,
+          timeframeSeconds: this.config.timeframeSeconds,
+          durationMinutes: this.config.durationMinutes,
+          strategyLabel: 'A Lógica do Preço',
+        }),
+        antiLossWindowStore: this.antiLossWindowStore,
+        strengthWindowStore: this.strengthWindowStore,
       });
       this.latestAnalysis[targetAsset] = analysis;
+      const trackedAsset = this.autoSelectedAsset || this.config.activeChartAsset;
+      if (!this.executionManager.isRunning('BINARY') || targetAsset === trackedAsset) {
+        this.updateInternalStatusFromAnalysis(analysis);
+        if (!this.executionManager.isRunning('BINARY')) {
+          this.autoSelectedAsset = targetAsset;
+          this.autoSelectedDirection = analysis.direction;
+        }
+      }
+      this.emitSwrTerminalLogs('BINÁRIAS', targetAsset, analysis.strengthWeakness);
       if (analysis.internalModulesUsed && analysis.internalModulesUsed.length > 0) {
         this.latestInternalModulesUsed = analysis.internalModulesUsed;
       }
@@ -998,14 +1623,23 @@ export class UserBotRuntime extends EventEmitter {
       const candles = await this.client.getCandles(targetAsset, fxCfg.timeframeSeconds, 120);
       this.forexCandles[targetAsset] = candles;
       this.client.subscribeCandles(targetAsset, fxCfg.timeframeSeconds);
-      this.latestForexAnalysis[targetAsset] = analyzeForexCfdMarket({
+      const fxAnalysis = analyzeForexCfdMarket({
         asset: targetAsset,
         candles,
         timeframeSeconds: fxCfg.timeframeSeconds,
         forexConfig: fxCfg,
         serverTimestampSec: this.client.getServerTimestampSec(),
-        commandCandleThresholds: this.config.commandCandleThresholds,
+        strengthWindowStore: this.strengthWindowStore,
+        empiricalStats: getVerifiedEmpiricalStats({
+          userKey: this.userKey,
+          market: 'FOREX',
+          asset: targetAsset,
+          timeframeSeconds: fxCfg.timeframeSeconds,
+          strategyLabel: 'SMC & Wyckoff',
+        }),
       });
+      this.latestForexAnalysis[targetAsset] = fxAnalysis;
+      this.emitSwrTerminalLogs('FOREX CFD', targetAsset, fxAnalysis.strengthWeakness);
       this.emitStateUpdate();
     } catch (err) {
       this.logEvent(
@@ -1017,12 +1651,7 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   updateConfig(partial: Partial<BotConfig>): BotConfig {
-    if (
-      this.botStatus === 'RUNNING' ||
-      this.botStatus === 'PAUSED' ||
-      this.forexBotStatus === 'RUNNING' ||
-      this.forexBotStatus === 'PAUSED'
-    ) {
+    if (this.executionManager.isConfigLocked()) {
       throw new Error('Pare o robô antes de alterar as configurações.');
     }
     const baseThresholds = this.config.commandCandleThresholds;
@@ -1090,12 +1719,16 @@ export class UserBotRuntime extends EventEmitter {
       nextFx.selectedForexAssets = [nextFx.activeForexAsset, ...nextFx.selectedForexAssets];
     }
 
-    const nextTradingMode: TradingEngineMode =
-      partial.tradingMode === 'FOREX_CFD'
-        ? 'FOREX_CFD'
-        : partial.tradingMode === 'BINARY'
-          ? 'BINARY'
-          : (this.config.tradingMode ?? 'BINARY');
+    const rawRequestedMarket =
+      partial.selectedMarket !== undefined ? partial.selectedMarket : partial.tradingMode;
+    let nextTradingMode: MarketType = this.executionManager.getSelectedMarket();
+    if (rawRequestedMarket !== undefined) {
+      const normalized = normalizeMarketType(rawRequestedMarket, nextTradingMode);
+      if (normalized !== nextTradingMode) {
+        this.executionManager.selectMarket(normalized, true);
+      }
+      nextTradingMode = normalized;
+    }
 
     const ALLOWED_FIXED_DURATIONS = [1, 5, 15, 30, 60];
     let nextDurationMinutes = ALLOWED_FIXED_DURATIONS.includes(this.config.durationMinutes)
@@ -1124,13 +1757,30 @@ export class UserBotRuntime extends EventEmitter {
 
     const nextSelectionMode: AssetSelectionMode =
       partial.assetSelectionMode === 'MANUAL' ? 'MANUAL' : 'AUTO';
+    const nextAllowedMarket = normalizeAllowedMarketFilter(
+      partial.allowedMarketCategories ?? this.config.allowedMarketCategories,
+    );
+    const nextGaleConfig = normalizeStoredGaleConfig(
+      partial.galeConfig !== undefined
+        ? { ...(this.config.galeConfig ?? {}), ...partial.galeConfig }
+        : this.config.galeConfig,
+    );
+    const rawRefBal =
+      partial.referenceBalance !== undefined ? partial.referenceBalance : this.config.referenceBalance;
+    const nextRefBal =
+      rawRefBal !== null && rawRefBal !== undefined && Number.isFinite(Number(rawRefBal)) && Number(rawRefBal) > 0
+        ? Number(Number(rawRefBal).toFixed(2))
+        : null;
 
     const next: BotConfig = {
       ...this.config,
       ...partial,
+      selectedMarket: nextTradingMode,
       tradingMode: nextTradingMode,
       assetSelectionMode: nextSelectionMode,
       preferredStrategy: 'AUTO',
+      allowedMarketCategories: nextAllowedMarket,
+      referenceBalance: nextRefBal,
       minPayoutPercent: Math.max(
         50,
         Math.min(99, Math.round(Number(partial.minPayoutPercent ?? this.config.minPayoutPercent ?? 75))),
@@ -1159,6 +1809,7 @@ export class UserBotRuntime extends EventEmitter {
         partial.requireEntryConfirmation !== undefined
           ? Boolean(partial.requireEntryConfirmation)
           : Boolean(this.config.requireEntryConfirmation),
+      galeConfig: nextGaleConfig,
       commandCandleThresholds: nextThresholds,
       forexConfig: nextFx,
     };
@@ -1176,6 +1827,11 @@ export class UserBotRuntime extends EventEmitter {
       nextFx.timeframeSeconds !== baseFx.timeframeSeconds;
 
     this.config = next;
+    if (!nextGaleConfig.enabled) {
+      this.currentGaleLevel = 0;
+    } else if (this.currentGaleLevel > nextGaleConfig.maxLevels) {
+      this.currentGaleLevel = 0;
+    }
     saveBotConfig(this.userKey, next);
 
     if (durationChanged) {
@@ -1197,20 +1853,36 @@ export class UserBotRuntime extends EventEmitter {
     if (chartChanged) {
       void this.primeChartCandles(next.activeChartAsset);
     }
-    if (forexChanged || nextTradingMode === 'FOREX_CFD') {
+    if (forexChanged || nextTradingMode === 'FOREX') {
       void this.primeForexCandles(nextFx.activeForexAsset);
     }
     this.emitStateUpdate();
     return next;
   }
 
+  selectMarket(rawMarket: unknown): ExecutionControlNotice {
+    const notice = this.executionManager.selectMarket(rawMarket, true);
+    const nextMarket = notice.market;
+    this.config.selectedMarket = nextMarket;
+    this.config.tradingMode = nextMarket;
+    saveBotConfig(this.userKey, this.config);
+    this.logEvent(
+      'info',
+      'risk',
+      `Mercado alterado explicitamente pelo utilizador para ${nextMarket} (${getMotorForMarket(nextMarket)}).`,
+    );
+    if (nextMarket === 'FOREX') {
+      const fxAsset = this.config.forexConfig?.activeForexAsset ?? 'EURUSD';
+      void this.primeForexCandles(fxAsset);
+    } else {
+      void this.primeChartCandles(this.config.activeChartAsset);
+    }
+    this.emitStateUpdate();
+    return notice;
+  }
+
   switchAccount(mode: AccountMode, confirmRealPhrase?: string, balanceId?: number): void {
-    if (
-      this.botStatus === 'RUNNING' ||
-      this.botStatus === 'PAUSED' ||
-      this.forexBotStatus === 'RUNNING' ||
-      this.forexBotStatus === 'PAUSED'
-    ) {
+    if (this.executionManager.isConfigLocked()) {
       throw new Error('Pare o robô ativo antes de alternar o modo de conta.');
     }
     this.clearPendingOpportunity();
@@ -1232,9 +1904,15 @@ export class UserBotRuntime extends EventEmitter {
 
     const selected = this.client.switchAccountMode(mode, balanceId);
     updateSessionFlags(this.rawToken, { accountMode: mode });
+    this.reconciliation.evaluateBalanceSync(selected, mode);
     this.sessionStartedAt = null;
     this.sessionGoalReached = false;
     this.consecutiveExecutionFailures = 0;
+    this.pausedByConsecutiveLosses = false;
+    this.consecutiveLossPauseReason = null;
+    this.consecutiveLossStreakCursorMs = Date.now();
+    this.criticalIntegrityError = null;
+    this.invalidateAllAuthorizedSignals('ALTERACAO_CONTA');
     this.autoSelectedAsset = null;
     this.autoSelectedStrategy = null;
     this.autoSelectedStrategyName = 'A Lógica do Preço';
@@ -1265,231 +1943,355 @@ export class UserBotRuntime extends EventEmitter {
     this.emitStateUpdate();
   }
 
-  startBot(): void {
-    if (
-      this.startLock ||
-      this.botStatus === 'RUNNING' ||
-      this.loopTimer !== null ||
-      this.isDuplicateEngineActive?.('BINARY')
-    ) {
-      this.logEventThrottled(
-        'duplicate_start:BINARY',
-        10_000,
-        'warn',
-        'risk',
-        'MOTOR JÁ EM EXECUÇÃO: pedido duplicado para iniciar o Robô Binárias ignorado (instância única ativa).',
-      );
-      throw new Error(
-        'MOTOR JÁ EM EXECUÇÃO: já existe uma instância ativa do Robô Binárias para este utilizador.',
-      );
+  async controlExecution(
+    action: 'start' | 'pause' | 'stop' | 'emergency_stop',
+    requestedMarket?: MarketType | null,
+  ): Promise<ExecutionControlNotice> {
+    const hooks = this.getStopOrPauseHooks();
+    if (action === 'emergency_stop') {
+      return this.emergencyStop();
     }
-
-    this.startLock = true;
-    try {
-      if (this.client.getConnectionStatus() !== 'CONNECTED') {
-        throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o robô.`);
-      }
-
-      if (this.client.getAccountMode() === 'REAL') {
-        if (!this.demoValidated || !this.realAccountConfirmed) {
-          throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
-        }
-      }
-
-      const isResumingPausedSession =
-        this.botStatus === 'PAUSED' && this.sessionStartedAt !== null && !this.sessionGoalReached;
-
-      if (!isResumingPausedSession) {
-        this.sessionStartedAt = Date.now();
-        this.sessionGoalReached = false;
-        this.opportunitiesAnalyzedCount = 0;
-        this.autoSelectedAsset = null;
-        this.autoSelectedStrategy = null;
-        this.autoSelectedStrategyName = 'A Lógica do Preço';
-        this.latestInternalModulesUsed = [];
-        this.autoSelectedDirection = null;
-        this.autoSelectedModality = null;
-        this.autoSelectedDurationMinutes = this.config.durationMinutes;
-        this.groqValidationStatus = null;
-        this.lastExecutionStatusLabel = null;
-        this.latestMhiStatus = null;
-      }
-      this.consecutiveExecutionFailures = 0;
-
-      const stats = this.computeRiskStats();
-      if (stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
-        throw new Error('Limite de perda diária já atingido hoje. Ajuste o limite ou aguarde o próximo dia.');
-      }
-      if ((stats.sessionProfitLoss ?? 0) >= this.config.dailyProfitTarget) {
-        throw new Error('Meta financeira da sessão já atingida.');
-      }
-      if (stats.totalTradesToday >= this.config.maxDailyTrades) {
-        throw new Error('Limite máximo de operações diárias atingido.');
-      }
-
-      const activeBal = this.client.getActiveBalance();
-      if (this.client.getAccountMode() === 'TOURNAMENT' && (!activeBal || activeBal.mode !== 'TOURNAMENT')) {
-        throw new Error('Nenhuma conta de torneio inscrita selecionada na corretora.');
-      }
-      if (!activeBal || activeBal.amount < this.config.stakeAmount) {
-        throw new Error(
-          this.client.getAccountMode() === 'TOURNAMENT'
-            ? 'Saldo insuficiente no torneio selecionado para o valor por operação configurado.'
-            : 'Saldo insuficiente na conta selecionada para o valor por operação configurado.',
-        );
-      }
-
-      this.botStatus = 'RUNNING';
-      this.botStopReason = null;
-      const tfLabel = formatTimeframeLabel(this.config.timeframeSeconds);
-      const modeDesc = (this.config.assetSelectionMode ?? 'AUTO') === 'AUTO'
-        ? `varredura autónoma multi-mercado · TF ${tfLabel}`
-        : `modo manual (TF ${tfLabel} · exp ${this.config.durationMinutes}m)`;
-      this.logEvent(
-        'success',
-        'risk',
-        `GUANY IQ BOT iniciado em ${this.client.getAccountMode()} (${modeDesc} · entrada fixa: ${this.config.stakeAmount} ${activeBal.currency} · meta: +${this.config.dailyProfitTarget} ${activeBal.currency}).`,
-      );
-
-      this.stopLoop();
-      void this.runAnalysisCycle();
-      this.loopTimer = setInterval(() => {
-        void this.runAnalysisCycle();
-      }, 12_000);
+    if (action === 'pause') {
+      const notice = this.executionManager.pause(hooks);
+      this.logEvent('warn', 'risk', notice.message);
       this.emitStateUpdate();
-    } finally {
-      this.startLock = false;
+      return notice;
     }
-  }
-
-  pauseBot(): void {
-    this.botStatus = 'PAUSED';
-    this.botStopReason = 'Pausado manualmente pelo utilizador.';
-    this.clearPendingOpportunity();
-    this.stopLoop();
-    this.logEvent('warn', 'risk', 'Robô pausado. Nenhuma nova operação será aberta.');
-    this.emitStateUpdate();
-  }
-
-  stopBot(): void {
-    this.botStatus = 'STOPPED';
-    this.botStopReason = 'Parado manualmente pelo utilizador.';
-    this.currentlyAnalyzingAsset = null;
-    this.clearPendingOpportunity();
-    this.stopLoop();
-    this.logEvent('info', 'risk', 'Robô parado. Abertura de novas operações interrompida imediatamente.');
-    this.emitStateUpdate();
-  }
-
-  startForexBot(): void {
-    if (
-      this.forexStartLock ||
-      this.forexBotStatus === 'RUNNING' ||
-      this.forexLoopTimer !== null ||
-      this.isDuplicateEngineActive?.('FOREX_CFD')
-    ) {
-      this.logEventThrottled(
-        'duplicate_start:FOREX_CFD',
-        10_000,
-        'warn',
-        'risk',
-        'MOTOR JÁ EM EXECUÇÃO: pedido duplicado para iniciar o Motor Forex CFD ignorado (instância única ativa).',
-      );
-      throw new Error(
-        'MOTOR JÁ EM EXECUÇÃO: já existe uma instância ativa do Motor Forex CFD para este utilizador.',
-      );
-    }
-
-    this.forexStartLock = true;
-    try {
-      if (this.client.getConnectionStatus() !== 'CONNECTED') {
-        throw new Error(`Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o motor Forex CFD.`);
-      }
-
-      if (this.client.getAccountMode() === 'TOURNAMENT') {
-        throw new Error(
-          'As contas de torneio operam exclusivamente em Opções Binárias. Alterne para DEMO ou REAL para operar Forex CFD.',
-        );
-      }
-
-      if (this.client.getAccountMode() === 'REAL') {
-        if (!this.demoValidated || !this.realAccountConfirmed) {
-          throw new Error('Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.');
-        }
-      }
-
-      const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
-      const stats = this.computeForexRiskStats();
-      if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
-        throw new Error('Limite de perda diária Forex CFD já atingido hoje.');
-      }
-      if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
-        throw new Error('Meta de ganho diário Forex CFD já atingida hoje.');
-      }
-      if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
-        throw new Error('Limite máximo de operações Forex CFD diárias atingido.');
-      }
-
-      const activeBal = this.client.getActiveBalance();
-      const volCheck = calculateForexPositionVolume({
-        balanceAmount: activeBal?.amount ?? 0,
-        dailyLossRemaining: stats.dailyLossRemaining,
-        forexConfig: fxCfg,
+    if (action === 'stop') {
+      const counts = this.getOpenOperationsCounts();
+      const openCount = counts.openTradesCount + counts.openForexPositionsCount;
+      const notice = this.executionManager.stop(hooks, 'Parado manualmente pelo utilizador.', {
+        openOperationsCount: openCount,
       });
-      if (!activeBal || !volCheck.allowed || activeBal.amount < volCheck.volume) {
-        throw new Error(volCheck.reason || 'Saldo insuficiente para operar Forex CFD com os parâmetros definidos.');
-      }
-
-      this.forexBotStatus = 'RUNNING';
-      this.forexStopReason = null;
-      this.logEvent(
-        'success',
-        'risk',
-        `Motor Forex CFD iniciado em modo ${this.client.getAccountMode()} (volume base: ${volCheck.volume.toFixed(2)} ${activeBal.currency}, alavancagem ${fxCfg.leverage}x).`,
-      );
-
-      this.stopForexLoop();
-      void this.runForexAnalysisCycle();
-      this.forexLoopTimer = setInterval(() => {
-        void this.runForexAnalysisCycle();
-      }, 12_000);
+      this.logEvent('info', 'risk', notice.message);
       this.emitStateUpdate();
-    } finally {
-      this.forexStartLock = false;
+      return notice;
     }
+
+    // action === 'start'
+    const notice = await this.executionManager.requestStart(
+      {
+        onBeforeStart: async (ctx) => {
+          if (this.client.getConnectionStatus() !== 'CONNECTED') {
+            return {
+              ok: false,
+              reason: `Aguarde a ligação WebSocket ativa com a ${this.client.brokerLabel} antes de iniciar o robô.`,
+            };
+          }
+          if (this.client.getAccountMode() === 'REAL') {
+            if (!this.demoValidated || !this.realAccountConfirmed) {
+              return {
+                ok: false,
+                reason: 'Conta REAL bloqueada: exige validação prévia em DEMO e confirmação explícita.',
+              };
+            }
+          }
+
+          if (ctx.market === 'FOREX') {
+            if (this.client.brokerId === 'QUOTEX') {
+              return {
+                ok: false,
+                reason:
+                  'A Quotex opera apenas Opções Binárias. Forex não é suportado pela integração atual (sem simulação).',
+              };
+            }
+            if (this.client.getAccountMode() === 'TOURNAMENT') {
+              return {
+                ok: false,
+                reason:
+                  'As contas de torneio operam exclusivamente em Opções Binárias. Alterne para DEMO ou REAL para operar Forex.',
+              };
+            }
+
+            let assetsMeta = this.client.getCachedAssets();
+            if (assetsMeta.length === 0) {
+              assetsMeta = await this.refreshAndTrackAssets(false).catch(() => []);
+            }
+            if (!this.executionManager.isRunCurrent(ctx)) {
+              return { ok: false, reason: 'Inicialização interrompida.' };
+            }
+            const cfdAssets = assetsMeta.filter(
+              (a) =>
+                a.availabilityStatus === 'AVAILABLE' &&
+                (Boolean(a.cfdSupported) ||
+                  a.cfdAvailabilityStatus === 'AVAILABLE' ||
+                  Boolean(a.supportedModalities?.includes('forex'))),
+            );
+            if (assetsMeta.length > 0 && cfdAssets.length === 0) {
+              return {
+                ok: false,
+                reason: `Motor Forex indisponível na ${this.client.brokerLabel}: nenhum ativo Forex CFD confirmado neste momento.`,
+              };
+            }
+
+            const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
+            const stats = this.computeForexRiskStats();
+            if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
+              return { ok: false, reason: 'Limite de perda diária Forex já atingido hoje.' };
+            }
+            if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
+              return { ok: false, reason: 'Meta de ganho diário Forex já atingida hoje.' };
+            }
+            if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
+              return { ok: false, reason: 'Limite máximo de operações Forex diárias atingido.' };
+            }
+
+            const activeBal = this.client.getActiveBalance();
+            const volCheck = calculateForexPositionVolume({
+              balanceAmount: activeBal?.amount ?? 0,
+              dailyLossRemaining: stats.dailyLossRemaining,
+              forexConfig: fxCfg,
+            });
+            if (!activeBal || !volCheck.allowed || activeBal.amount < volCheck.volume) {
+              return {
+                ok: false,
+                reason:
+                  volCheck.reason ||
+                  'Saldo insuficiente para operar Forex com os parâmetros definidos.',
+              };
+            }
+            return { ok: true };
+          }
+
+          // BINARY validation
+          if (this.criticalIntegrityError) {
+            return { ok: false, reason: this.criticalIntegrityError };
+          }
+          if (this.reconciliation.isReconnectSyncPending()) {
+            await this.reconcileAndSettleTrades(true, true);
+            const postSyncGate = this.reconciliation.canAuthorizeEntry(null, null);
+            if (!postSyncGate.ok) {
+              return {
+                ok: false,
+                reason: postSyncGate.reason || 'Sincronização pós-reconexão ainda pendente.',
+              };
+            }
+          }
+
+          if (this.pausedByConsecutiveLosses) {
+            this.pausedByConsecutiveLosses = false;
+            this.consecutiveLossPauseReason = null;
+            this.consecutiveLossStreakCursorMs = Date.now();
+            this.logEvent(
+              'info',
+              'risk',
+              'Retoma manual confirmada após pausa por perdas consecutivas: sequência de perdas reiniciada.',
+            );
+          }
+
+          const cap = this.evaluateCapitalState();
+          if (cap.consecutiveLossReached) {
+            const reason = `Pausa automática ativa após ${cap.consecutiveLosses} perdas consecutivas.`;
+            this.pausedByConsecutiveLosses = true;
+            this.consecutiveLossPauseReason = reason;
+            return { ok: false, reason };
+          }
+          if (cap.lossLimitReached) {
+            return {
+              ok: false,
+              reason:
+                cap.stopReason ||
+                'Limite de perda já atingido. Ajuste o limite ou aguarde o próximo ciclo.',
+            };
+          }
+          if (cap.goalReached && !this.botStopReason?.includes('Parado manualmente')) {
+            return { ok: false, reason: cap.stopReason || 'META ATINGIDA na sessão atual.' };
+          }
+          if (cap.maxDailyTradesReached) {
+            return { ok: false, reason: 'Limite máximo de operações da sessão atingido.' };
+          }
+
+          const activeBal = this.client.getActiveBalance();
+          if (
+            this.client.getAccountMode() === 'TOURNAMENT' &&
+            (!activeBal || activeBal.mode !== 'TOURNAMENT')
+          ) {
+            return {
+              ok: false,
+              reason: 'Nenhuma conta de torneio inscrita selecionada na corretora.',
+            };
+          }
+          if (!activeBal || activeBal.amount < cap.nextStake) {
+            return {
+              ok: false,
+              reason:
+                this.client.getAccountMode() === 'TOURNAMENT'
+                  ? 'Saldo insuficiente no torneio selecionado para o valor por operação configurado.'
+                  : `Saldo insuficiente (${activeBal?.amount?.toFixed(2) ?? '0.00'}) para a entrada configurada (${cap.nextStake.toFixed(2)}).`,
+            };
+          }
+          return { ok: true };
+        },
+        onArmEngine: async (ctx) => {
+          if (!this.executionManager.isRunCurrent(ctx)) {
+            return { ok: false, reason: 'Inicialização cancelada antes de armar o motor.' };
+          }
+          this.stopLoop();
+          this.stopForexLoop();
+
+          if (ctx.market === 'FOREX') {
+            this.forexStopReason = null;
+            this.forexLoopTimer = setInterval(() => {
+              if (this.executionManager.isRunCurrent(ctx)) {
+                void this.runForexAnalysisCycle(ctx);
+              }
+            }, 12_000);
+            if (!this.forexLoopTimer) {
+              return { ok: false, reason: 'Falha interna ao iniciar o temporizador Forex.' };
+            }
+            const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
+            const activeBal = this.client.getActiveBalance();
+            this.logEvent(
+              'success',
+              'risk',
+              `Motor Forex (${ctx.motor}) iniciado [${ctx.executionId.slice(0, 8)}] em ${this.client.getAccountMode()} (alavancagem ${fxCfg.leverage}x · meta +${fxCfg.dailyProfitTarget} ${activeBal?.currency ?? 'USD'}).`,
+            );
+            return { ok: true };
+          }
+
+          const isResumingPaused =
+            this.sessionStartedAt !== null && !this.sessionGoalReached && this.botStopReason?.includes('Pausa');
+          if (!isResumingPaused) {
+            this.sessionStartedAt = Date.now();
+            this.sessionGoalReached = false;
+            this.goalReachedReason = null;
+            this.currentGaleLevel = normalizeGaleConfig(this.config.galeConfig).enabled
+              ? resolveCurrentGaleLevelFromTrades(
+                  listTrades(this.userKey, 200).filter((t) => t.accountMode === this.client.getAccountMode()),
+                  this.config.galeConfig,
+                  this.sessionStartedAt,
+                )
+              : 0;
+            this.opportunitiesAnalyzedCount = 0;
+            this.autoSelectedAsset = null;
+            this.autoSelectedStrategy = null;
+            this.autoSelectedStrategyName = 'A Lógica do Preço';
+            this.latestInternalModulesUsed = [];
+            this.autoSelectedDirection = null;
+            this.autoSelectedModality = null;
+            this.autoSelectedDurationMinutes = this.config.durationMinutes;
+            this.lastExecutionStatusLabel = null;
+            this.latestMhiStatus = null;
+            this.antiLossWindowStore.clear();
+          }
+          this.consecutiveExecutionFailures = 0;
+          this.botStopReason = null;
+
+          this.loopTimer = setInterval(() => {
+            if (this.executionManager.isRunCurrent(ctx)) {
+              void this.runAnalysisCycle(ctx);
+            }
+          }, 12_000);
+          if (!this.loopTimer) {
+            return { ok: false, reason: 'Falha interna ao iniciar o temporizador Binárias.' };
+          }
+
+          const activeBal = this.client.getActiveBalance();
+          const tfLabel = formatTimeframeLabel(this.config.timeframeSeconds);
+          this.logEvent(
+            'success',
+            'risk',
+            `GUANY IQ BOT (${ctx.motor}) iniciado [${ctx.executionId.slice(0, 8)}] em ${this.client.getAccountMode()} (TF ${tfLabel} · entrada ${this.config.stakeAmount} ${activeBal?.currency ?? 'USD'} · meta +${this.config.dailyProfitTarget}).`,
+          );
+          return { ok: true };
+        },
+        onTriggerFirstCycle: (ctx) => {
+          if (!this.executionManager.isRunCurrent(ctx)) return;
+          if (ctx.market === 'FOREX') {
+            void this.runForexAnalysisCycle(ctx);
+          } else {
+            void this.runAnalysisCycle(ctx);
+          }
+        },
+      },
+      requestedMarket ?? null,
+      (m) => this.isDuplicateEngineActive?.(m) ?? false,
+    );
+
+    if (notice.outcome === 'ERROR') {
+      this.logEvent('error', 'risk', notice.message);
+    } else if (notice.idempotent) {
+      this.logEventThrottled(
+        `duplicate_start:${notice.market}`,
+        10_000,
+        'info',
+        'risk',
+        notice.message,
+      );
+    }
+    this.emitStateUpdate();
+    return notice;
   }
 
-  pauseForexBot(): void {
-    this.forexBotStatus = 'PAUSED';
-    this.forexStopReason = 'Motor Forex CFD pausado manualmente pelo utilizador.';
-    this.stopForexLoop();
-    this.logEvent('warn', 'risk', 'Motor Forex CFD pausado. Posições abertas continuam monitorizadas.');
-    this.emitStateUpdate();
+  async startBot(): Promise<ExecutionControlNotice> {
+    if (this.executionManager.getSelectedMarket() !== 'BINARY') {
+      this.selectMarket('BINARY');
+    }
+    return this.controlExecution('start', 'BINARY');
   }
 
-  stopForexBot(): void {
-    this.forexBotStatus = 'STOPPED';
-    this.forexStopReason = 'Motor Forex CFD parado manualmente pelo utilizador.';
-    this.forexCurrentlyAnalyzingAsset = null;
-    this.stopForexLoop();
-    this.logEvent('info', 'risk', 'Motor Forex CFD parado.');
+  pauseBot(): ExecutionControlNotice {
+    const notice = this.executionManager.pause(this.getStopOrPauseHooks());
+    this.logEvent('warn', 'risk', notice.message);
     this.emitStateUpdate();
+    return notice;
   }
 
-  emergencyStop(): void {
-    this.botStatus = 'EMERGENCY_STOP';
-    this.botStopReason = 'Paragem de emergência acionada.';
-    this.currentlyAnalyzingAsset = null;
-    this.clearPendingOpportunity();
-    this.stopLoop();
-
-    this.forexBotStatus = 'EMERGENCY_STOP';
-    this.forexStopReason = 'Paragem de emergência acionada.';
-    this.forexCurrentlyAnalyzingAsset = null;
-    this.stopForexLoop();
-
-    this.logEvent('error', 'risk', 'PARAGEM DE EMERGÊNCIA acionada! Motores Binárias e Forex CFD bloqueados.');
+  stopBot(): ExecutionControlNotice {
+    const counts = this.getOpenOperationsCounts();
+    const notice = this.executionManager.stop(
+      this.getStopOrPauseHooks(),
+      'Robô parado manualmente pelo utilizador.',
+      { openOperationsCount: counts.openTradesCount + counts.openForexPositionsCount },
+    );
+    this.logEvent('info', 'risk', notice.message);
     this.emitStateUpdate();
+    return notice;
+  }
+
+  async startForexBot(): Promise<ExecutionControlNotice> {
+    if (this.executionManager.getSelectedMarket() !== 'FOREX') {
+      this.selectMarket('FOREX');
+    }
+    return this.controlExecution('start', 'FOREX');
+  }
+
+  pauseForexBot(): ExecutionControlNotice {
+    const notice = this.executionManager.pause(this.getStopOrPauseHooks());
+    this.logEvent('warn', 'risk', notice.message);
+    this.emitStateUpdate();
+    return notice;
+  }
+
+  stopForexBot(): ExecutionControlNotice {
+    const counts = this.getOpenOperationsCounts();
+    const notice = this.executionManager.stop(
+      this.getStopOrPauseHooks(),
+      'Motor Forex parado manualmente pelo utilizador.',
+      { openOperationsCount: counts.openTradesCount + counts.openForexPositionsCount },
+    );
+    this.logEvent('info', 'risk', notice.message);
+    this.emitStateUpdate();
+    return notice;
+  }
+
+  emergencyStop(): ExecutionControlNotice {
+    const hadPending = Boolean(this.pendingOpportunity);
+    const counts = this.getOpenOperationsCounts();
+    const openCount = counts.openTradesCount + counts.openForexPositionsCount;
+    const cancelSummary = hadPending
+      ? 'oportunidade pendente cancelada; contratos já abertos seguem na corretora'
+      : 'contratos já abertos seguem acompanhados na corretora';
+    const notice = this.executionManager.emergencyStop(
+      this.getStopOrPauseHooks(),
+      openCount,
+      cancelSummary,
+    );
+    this.botStopReason = notice.message;
+    this.forexStopReason = notice.message;
+    this.logEvent('error', 'risk', notice.message);
+    this.emitStateUpdate();
+    return notice;
   }
 
   private clearPendingOpportunity(cooldownMs?: number): void {
@@ -1498,14 +2300,14 @@ export class UserBotRuntime extends EventEmitter {
       this.pendingOpportunityTimer = null;
     }
     if (cooldownMs && cooldownMs > 0 && this.pendingOpportunity?.asset) {
-      this.assetCooldownUntil.set(this.pendingOpportunity.asset, Date.now() + cooldownMs);
+      this.setAssetCooldown(this.pendingOpportunity.asset, cooldownMs / 1000, 0);
     }
     this.pendingOpportunity = null;
     this.pendingCandidateCache = null;
   }
 
   async confirmPendingOpportunity(opportunityId: string): Promise<SessionSnapshot> {
-    if (this.botStatus !== 'RUNNING') {
+    if (!this.executionManager.isRunning('BINARY') || this.executionManager.isEmergencyActive()) {
       throw new Error('O robô precisa estar em execução para confirmar a entrada.');
     }
     if (!this.pendingOpportunity || !this.pendingCandidateCache || this.pendingOpportunity.id !== opportunityId) {
@@ -1682,10 +2484,16 @@ export class UserBotRuntime extends EventEmitter {
     modality: MarketModality;
     payoutPercent: number | null;
   } | null {
+    const nextStake = calculateGaleSchedule(
+      this.config.stakeAmount,
+      this.config.galeConfig,
+      this.currentGaleLevel,
+    ).nextStake;
+
     if (!asset.isOpen || asset.availabilityStatus !== 'AVAILABLE') return null;
     if (asset.optionType === 'closed' || asset.optionType === 'unknown') return null;
-    if (asset.minAmount && this.config.stakeAmount < asset.minAmount) return null;
-    if (asset.maxAmount && this.config.stakeAmount > asset.maxAmount) return null;
+    if (asset.minAmount && nextStake < asset.minAmount) return null;
+    if (asset.maxAmount && nextStake > asset.maxAmount) return null;
 
     const allowDigital = this.config.allowDigitalFallback ?? true;
     const fixedDuration = this.config.durationMinutes;
@@ -1721,11 +2529,11 @@ export class UserBotRuntime extends EventEmitter {
       asset.turboDeadtimeSeconds === null ||
       asset.turboDeadtimeSeconds < fixedDuration * 60;
     const turboAmountOk =
-      (!asset.turboMinAmount || this.config.stakeAmount >= asset.turboMinAmount) &&
-      (!asset.turboMaxAmount || this.config.stakeAmount <= asset.turboMaxAmount);
+      (!asset.turboMinAmount || nextStake >= asset.turboMinAmount) &&
+      (!asset.turboMaxAmount || nextStake <= asset.turboMaxAmount);
     const binaryAmountOk =
-      (!asset.binaryMinAmount || this.config.stakeAmount >= asset.binaryMinAmount) &&
-      (!asset.binaryMaxAmount || this.config.stakeAmount <= asset.binaryMaxAmount);
+      (!asset.binaryMinAmount || nextStake >= asset.binaryMinAmount) &&
+      (!asset.binaryMaxAmount || nextStake <= asset.binaryMaxAmount);
 
     if (
       fixedDuration <= 5 &&
@@ -1804,33 +2612,44 @@ export class UserBotRuntime extends EventEmitter {
     const isAuto = (this.config.assetSelectionMode ?? 'AUTO') === 'AUTO';
     const configuredTimeframe = this.config.timeframeSeconds;
     const fixedDuration = this.config.durationMinutes;
+    const allowedMarketFilter = normalizeAllowedMarketFilter(this.config.allowedMarketCategories);
+    const nextStake = calculateGaleSchedule(
+      this.config.stakeAmount,
+      this.config.galeConfig,
+      this.currentGaleLevel,
+    ).nextStake;
     const now = Date.now();
     const activeBal = this.client.getActiveBalance();
 
     if (!isAuto) {
-      return this.config.selectedAssets.map((name) => {
-        const meta = assetsMeta.find((a) => a.name === name);
-        return {
-          asset: name,
-          durationMinutes: fixedDuration,
-          timeframeSeconds: configuredTimeframe,
-          modality:
-            meta?.optionType === 'digital'
-              ? 'digital'
-              : meta?.optionType === 'binary'
-                ? 'binary'
-                : 'turbo',
-          assetInfo: meta ?? {
-            id: 0,
-            name,
-            category: name.endsWith('-OTC') ? 'OTC' : 'FOREX',
-            isOpen: false,
-            payoutPercent: null,
-            optionType: 'unknown',
-            availabilityStatus: 'UNKNOWN',
-          },
-        };
-      });
+      return this.config.selectedAssets
+        .filter((name) => {
+          const meta = assetsMeta.find((a) => a.name === name);
+          return isAssetAllowedByMarketFilter(classifyMarketCategory(name, meta), allowedMarketFilter);
+        })
+        .map((name) => {
+          const meta = assetsMeta.find((a) => a.name === name);
+          return {
+            asset: name,
+            durationMinutes: fixedDuration,
+            timeframeSeconds: configuredTimeframe,
+            modality:
+              meta?.optionType === 'digital'
+                ? 'digital'
+                : meta?.optionType === 'binary'
+                  ? 'binary'
+                  : 'turbo',
+            assetInfo: meta ?? {
+              id: 0,
+              name,
+              category: name.endsWith('-OTC') ? 'OTC' : 'FOREX',
+              isOpen: false,
+              payoutPercent: null,
+              optionType: 'unknown',
+              availabilityStatus: 'UNKNOWN',
+            },
+          };
+        });
     }
 
     const minPayout = this.config.minPayoutPercent ?? 70;
@@ -1848,10 +2667,12 @@ export class UserBotRuntime extends EventEmitter {
     }> = [];
 
     for (const a of assetsMeta) {
+      if (!isAssetAllowedByMarketFilter(classifyMarketCategory(a.name, a), allowedMarketFilter)) {
+        continue;
+      }
       if (!a.isOpen || a.availabilityStatus !== 'AVAILABLE') continue;
-      const cooldownUntil = this.assetCooldownUntil.get(a.name) ?? 0;
-      if (now < cooldownUntil) continue;
-      if (activeBal && Number.isFinite(activeBal.amount) && activeBal.amount < this.config.stakeAmount) {
+      if (this.getAssetCooldownRemainingSec(a.name) > 0) continue;
+      if (activeBal && Number.isFinite(activeBal.amount) && activeBal.amount < nextStake) {
         continue;
       }
       const profile = this.resolveCompatibleAssetProfile(a);
@@ -1935,13 +2756,27 @@ export class UserBotRuntime extends EventEmitter {
     }));
   }
 
-  private async runAnalysisCycle(): Promise<void> {
-    if (this.cycleBusy || this.botStatus !== 'RUNNING') return;
+  private async runAnalysisCycle(runCtx?: ActiveRunContext): Promise<void> {
+    const ctx = runCtx ?? this.executionManager.getCurrentRunContext();
+    if (this.cycleBusy || !this.executionManager.isRunCurrent(ctx)) return;
     if (this.client.getConnectionStatus() !== 'CONNECTED') return;
 
     this.cycleBusy = true;
     try {
       await this.reconcileAndSettleTrades(false);
+      if (!this.executionManager.isRunCurrent(ctx)) return;
+
+      const entryGate = this.canAuthorizeNewEntry(null, null);
+      if (!entryGate.ok) {
+        this.logEventThrottled(
+          'sync:cycle_blocked',
+          15_000,
+          'warn',
+          'risk',
+          `[Gate Operacional] ${entryGate.reason}`,
+        );
+        return;
+      }
 
       if (this.pendingOpportunity) {
         if (Date.now() >= this.pendingOpportunity.expiresAt) {
@@ -1969,27 +2804,52 @@ export class UserBotRuntime extends EventEmitter {
         return;
       }
 
-      const preCycleStats = this.computeRiskStats();
-      const sessionPnl = preCycleStats.sessionProfitLoss ?? preCycleStats.dailyProfitLoss;
-      if (sessionPnl >= this.config.dailyProfitTarget) {
+      const preCycleCap = this.evaluateCapitalState();
+      const hooks = this.getStopOrPauseHooks();
+      const openCounts = this.getOpenOperationsCounts();
+      const openOpsTotal = openCounts.openTradesCount + openCounts.openForexPositionsCount;
+
+      if (preCycleCap.goalReached) {
         this.sessionGoalReached = true;
-        this.botStatus = 'STOPPED';
-        this.botStopReason = `Meta financeira da sessão atingida (+${sessionPnl.toFixed(2)} / ${this.config.dailyProfitTarget.toFixed(2)}).`;
-        this.stopLoop();
-        this.clearPendingOpportunity();
-        this.logEvent('success', 'risk', this.botStopReason);
+        this.goalReachedReason =
+          preCycleCap.stopReason ??
+          `META ATINGIDA · Lucro líquido (${preCycleCap.sessionNetProfit.toFixed(2)}) atingiu a meta de ${this.config.dailyProfitTarget.toFixed(2)}.`;
+        this.logEvent('success', 'risk', this.goalReachedReason);
+        this.executionManager.stop(hooks, this.goalReachedReason, {
+          openOperationsCount: openOpsTotal,
+          asAutoStop: true,
+        });
         return;
       }
-      if (sessionPnl <= -this.config.dailyLossLimit) {
-        this.botStatus = 'STOPPED';
-        this.botStopReason = `Stop Loss da sessão atingido (${sessionPnl.toFixed(2)} / -${this.config.dailyLossLimit.toFixed(2)}).`;
-        this.stopLoop();
-        this.clearPendingOpportunity();
-        this.logEvent('error', 'risk', this.botStopReason);
+      if (preCycleCap.consecutiveLossReached) {
+        const reason = `Pausa automática após ${preCycleCap.consecutiveLosses} perdas consecutivas.`;
+        this.pausedByConsecutiveLosses = true;
+        this.consecutiveLossPauseReason = reason;
+        this.logEvent('warn', 'risk', reason);
+        this.executionManager.pause(hooks, reason);
+        return;
+      }
+      if (preCycleCap.lossLimitReached || preCycleCap.maxDailyTradesReached) {
+        const reason =
+          preCycleCap.stopReason ||
+          `Stop Loss da sessão atingido (${preCycleCap.sessionNetProfit.toFixed(2)} / -${this.config.dailyLossLimit.toFixed(2)}).`;
+        this.logEvent('error', 'risk', reason);
+        this.executionManager.stop(hooks, reason, {
+          openOperationsCount: openOpsTotal,
+          asAutoStop: true,
+        });
+        return;
+      }
+      if (!preCycleCap.allowed && preCycleCap.blockReason) {
+        this.logEventThrottled('precycle-cap', 20_000, 'warn', 'risk', preCycleCap.blockReason);
+        if (preCycleCap.galeRiskCapReached || preCycleCap.insufficientBalance) {
+          this.executionManager.pause(hooks, preCycleCap.blockReason);
+        }
         return;
       }
 
       const assetsMeta = await this.refreshAndTrackAssets(true);
+      if (!this.executionManager.isRunCurrent(ctx)) return;
       const allowDigital = this.config.allowDigitalFallback ?? true;
       const isAutoSelection = (this.config.assetSelectionMode ?? 'AUTO') === 'AUTO';
       const scanTargets = this.selectAutonomousTargetsForCycle(assetsMeta);
@@ -2016,13 +2876,12 @@ export class UserBotRuntime extends EventEmitter {
       }> = [];
 
       for (const target of scanTargets) {
-        if (this.botStatus !== 'RUNNING') break;
+        if (!this.executionManager.isRunCurrent(ctx)) break;
         const { asset, durationMinutes, timeframeSeconds } = target;
 
         const assetInfoFromMeta = assetsMeta.find((a) => a.name === asset) ?? target.assetInfo;
-        const cooldownUntil = this.assetCooldownUntil.get(asset) ?? 0;
-        if (Date.now() < cooldownUntil) {
-          const remSec = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
+        const remSec = this.getAssetCooldownRemainingSec(asset);
+        if (remSec > 0) {
           const deadtimeReason = `DEADTIME ATIVO em ${asset}: proteção contra entradas repetidas (${remSec}s restantes).`;
           this.upsertPairDiagnostic(asset, assetInfoFromMeta, this.latestAnalysis[asset] ?? null, deadtimeReason);
           if (!isAutoSelection) {
@@ -2050,11 +2909,17 @@ export class UserBotRuntime extends EventEmitter {
         this.emitStateUpdate();
 
         // Fail-closed availability + parameters check BEFORE analyzing/operating asset
+        const effectivePreStake = calculateGaleSchedule(
+          this.config.stakeAmount,
+          this.config.galeConfig,
+          this.currentGaleLevel,
+        ).nextStake;
         const preCheck = await this.client.verifyAssetAvailability(
           asset,
           durationMinutes,
-          { allowDigitalFallback: allowDigital, amount: this.config.stakeAmount },
+          { allowDigitalFallback: allowDigital, amount: effectivePreStake },
         );
+        if (!this.executionManager.isRunCurrent(ctx)) break;
         const assetInfo = assetInfoFromMeta ?? preCheck.assetInfo;
 
         if (!preCheck.available) {
@@ -2079,8 +2944,20 @@ export class UserBotRuntime extends EventEmitter {
         }
 
         let candles: Candle[];
+        const cacheKey = `${asset}:${timeframeSeconds}`;
         try {
-          candles = await this.client.getCandles(asset, timeframeSeconds, 120);
+          const cachedSeries = this.binaryCandleHistoryCache.get(cacheKey) ?? [];
+          const fetchCount = cachedSeries.length >= 520 ? 80 : 600;
+          const fetched = await this.client.getCandles(asset, timeframeSeconds, fetchCount);
+          if (!this.executionManager.isRunCurrent(ctx)) break;
+          candles = this.mergeCandleHistory(
+            cachedSeries.length > 0
+              ? cachedSeries
+              : (timeframeSeconds === this.config.timeframeSeconds ? (this.chartCandles[asset] ?? []) : []),
+            fetched,
+            1200,
+          );
+          this.binaryCandleHistoryCache.set(cacheKey, candles);
           if (timeframeSeconds === this.config.timeframeSeconds) {
             this.chartCandles[asset] = candles;
           }
@@ -2110,8 +2987,46 @@ export class UserBotRuntime extends EventEmitter {
             timeframeSeconds,
             this.config.durationMinutes,
           ),
+          empiricalStats: getVerifiedEmpiricalStats({
+            userKey: this.userKey,
+            market: 'BINARY',
+            asset,
+            timeframeSeconds,
+            durationMinutes: this.config.durationMinutes,
+            strategyLabel: 'A Lógica do Preço',
+          }),
+          antiLossWindowStore: this.antiLossWindowStore,
+          strengthWindowStore: this.strengthWindowStore,
+        });
+        const cHealth = validateCandleSeriesHealth(
+          candles,
+          timeframeSeconds,
+          this.client.getServerTimestampSec(),
+          40,
+        );
+        this.reconciliation.recordCandleHealth({
+          asset,
+          timeframeSeconds,
+          status: cHealth.recentGapDetected
+            ? 'GAPS'
+            : cHealth.isStale
+              ? 'STALE'
+              : cHealth.closedCandles.length < 40
+                ? 'INSUFFICIENT'
+                : 'OK',
+          totalBars: cHealth.dedupedSorted.length,
+          closedBars: cHealth.closedCandles.length,
+          formingExcluded: cHealth.formingExcluded,
+          gapCount: cHealth.gapCount,
+          lastClosedFrom: cHealth.closedCandles[cHealth.closedCandles.length - 1]?.from ?? null,
+          lastTickAt: Date.now(),
+          message: cHealth.issueMessage,
         });
         this.latestAnalysis[asset] = analysis;
+        if (!isAutoSelection) {
+          this.updateInternalStatusFromAnalysis(analysis);
+        }
+        this.emitSwrTerminalLogs('BINÁRIAS', asset, analysis.strengthWeakness);
         if (analysis.internalModulesUsed && analysis.internalModulesUsed.length > 0) {
           this.latestInternalModulesUsed = analysis.internalModulesUsed;
         }
@@ -2132,10 +3047,18 @@ export class UserBotRuntime extends EventEmitter {
             recordMhiOpportunity(this.userKey, {
               asset,
               timeframeSeconds,
-              cycleStartSec: analysis.mhi.cycleStartSec,
+              cycleStartSec: analysis.mhi.concludedQuadrantStartSec ?? analysis.mhi.cycleStartSec,
               sequenceTag: analysis.mhi.sequenceTag,
               direction: analysis.mhi.direction,
               confidenceScore: analysis.mhi.confidenceScore,
+              marketCategory: classifyMarketCategory(asset, assetInfo),
+              durationMinutes: this.config.durationMinutes,
+              quadrantLabel: analysis.mhi.quadrantLabel,
+              referenceCandles: analysis.mhi.referenceCandles,
+              greenCount: analysis.mhi.greenCount,
+              redCount: analysis.mhi.redCount,
+              neutralCount: analysis.mhi.neutralCount,
+              minorityColor: analysis.mhi.minorityColor,
             });
           }
         }
@@ -2147,9 +3070,82 @@ export class UserBotRuntime extends EventEmitter {
             60_000,
             'warn',
             'analysis',
-            `${asset}: Velas desatualizadas ou incompletas — entrada bloqueada por segurança.`,
+            `${asset}: ${cHealth.issueMessage || 'Velas desatualizadas ou incompletas — entrada bloqueada por segurança.'}`,
           );
           continue;
+        }
+
+        // Evaluate all independent strategy signals through the Central Multi-Strategy Manager
+        const activeModeForCentral = this.client.getAccountMode();
+        const capForCentral = this.evaluateCapitalState();
+        const openTradesForCentral = listTrades(this.userKey, 100).filter(
+          (t) =>
+            t.accountMode === activeModeForCentral &&
+            (t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN'),
+        );
+        const openPositionsPerAsset: Record<string, number> = {};
+        for (const t of openTradesForCentral) {
+          openPositionsPerAsset[t.asset] = (openPositionsPerAsset[t.asset] ?? 0) + 1;
+        }
+        const centralDecision = globalCentralMultiStrategyManager.evaluateSignalsForExecution({
+          signals: analysis.independentSignals || [],
+          riskConfig: {
+            maxSimultaneousTrades: this.config.maxConcurrentTrades || 3,
+            minScore: 85,
+            stopLossUsd: this.config.dailyLossLimit,
+            takeProfitUsd: this.config.dailyProfitTarget,
+            minBalanceUsd: capForCentral.nextStake,
+            minPayoutPercent: this.config.minPayoutPercent || 70,
+            currentBalanceUsd: this.client.getActiveBalance()?.amount ?? 0,
+            sessionProfitUsd: capForCentral.sessionNetProfit,
+            openTradesCount: openTradesForCentral.length,
+            openPositionsPerAsset,
+          },
+          assetInfo,
+          userKey: this.userKey,
+        });
+
+        try {
+          const catalogEntries = buildCatalogEntriesFromAnalysis({
+            asset,
+            assetInfo,
+            analysis,
+            candles,
+            config: this.config,
+            centralDecision,
+          });
+          upsertCatalogEntries(this.userKey, catalogEntries);
+        } catch (catalogErr) {
+          this.logEventThrottled(
+            `catalog-err:${asset}`,
+            60_000,
+            'warn',
+            'analysis',
+            `Aviso ao gravar catalogação de ${asset}: ${catalogErr instanceof Error ? catalogErr.message : String(catalogErr)}`,
+          );
+        }
+
+        // Apply Central Manager decision: independent strategies operate autonomously
+        if (centralDecision.action === 'EXECUTAR' && centralDecision.selectedSignal) {
+          const sel = centralDecision.selectedSignal;
+          analysis.direction = sel.direction === 'HOLD' ? 'AGUARDAR' : sel.direction;
+          analysis.confidenceScore = sel.score;
+          analysis.technicalScore = sel.score;
+          analysis.strategyUsed = sel.strategyId;
+          analysis.strategyName = sel.strategyName;
+          analysis.autoEntryStatus = 'SINAL APROVADO';
+          analysis.entryBlockReason = null;
+          analysis.rejectionReasons = [];
+        } else if (centralDecision.action.startsWith('BLOQUEAR')) {
+          analysis.direction = 'AGUARDAR';
+          analysis.rejectionReasons = [centralDecision.reason];
+          analysis.autoEntryStatus = 'ENTRADA BLOQUEADA';
+          analysis.entryBlockReason = centralDecision.reason;
+        } else {
+          analysis.direction = 'AGUARDAR';
+          analysis.rejectionReasons = [centralDecision.reason];
+          analysis.autoEntryStatus = 'A ANALISAR';
+          analysis.entryBlockReason = centralDecision.reason;
         }
 
         if (analysis.direction === 'AGUARDAR') {
@@ -2173,6 +3169,12 @@ export class UserBotRuntime extends EventEmitter {
             createdAt: Date.now(),
           });
           if (!isAutoSelection) {
+            this.autoSelectedAsset = asset;
+            this.autoSelectedStrategy = analysis.strategyUsed ?? null;
+            this.autoSelectedStrategyName = analysis.strategyName || 'A Lógica do Preço';
+            this.autoSelectedDirection = 'AGUARDAR';
+            this.autoSelectedModality = target.modality;
+            this.autoSelectedDurationMinutes = durationMinutes;
             this.logEvent(
               'info',
               'analysis',
@@ -2234,36 +3236,39 @@ export class UserBotRuntime extends EventEmitter {
           continue;
         }
 
-        const directGroqRes = await this.groqValidator({
-          asset,
-          category: assetInfo?.category ?? (asset.endsWith('-OTC') ? 'OTC' : 'FOREX'),
-          otc: assetInfo?.otc ?? asset.endsWith('-OTC'),
-          modality,
-          durationMinutes: this.config.durationMinutes,
-          timeframeSeconds,
-          payoutPercent: assetInfo?.payoutPercent ?? null,
-          analysis,
-          candles,
-          assetWinRatePercent: assetPerfMap.get(asset)?.winRatePercent ?? null,
-          assetSettledTrades: assetPerfMap.get(asset)?.settledTrades ?? 0,
-        });
-        if (directGroqRes.used) {
-          this.groqValidationStatus = directGroqRes.approved
-            ? `Groq confirmou ${asset} (${directGroqRes.decision}): ${directGroqRes.reason}`
-            : `Groq vetou ${asset} (${directGroqRes.decision}): ${directGroqRes.reason}`;
-          if (!directGroqRes.approved) {
-            this.logEvent(
-              'info',
-              'analysis',
-              `[Filtro Groq] Oportunidade em ${asset} (${analysis.direction}) vetada: ${directGroqRes.reason}`,
-            );
-            continue;
-          }
+        const score = analysis.technicalScore ?? analysis.confidenceScore;
+        if (score <= 85) {
+          this.updateInternalStatusFromAnalysis(analysis);
+          this.logEventThrottled(
+            `score85:${asset}`,
+            30_000,
+            'info',
+            'analysis',
+            `[Confluência ${score}/100] ${asset} (${analysis.direction}) mantido em análise: pontuação <= 85 pontos.`,
+          );
+          continue;
         }
 
+        if (!analysis.antiLossFlow?.approved && !this.hasAuthorizedIndependentSignal(analysis)) {
+          this.updateInternalStatusFromAnalysis(analysis);
+          this.logEvent(
+            'info',
+            'analysis',
+            `[Motor Interno · Anti Loss Flow] ${asset} (${analysis.direction}) bloqueado: ${analysis.antiLossFlow?.reason || 'Validação interna rejeitada.'}`,
+          );
+          continue;
+        }
+
+        const issuedToken = this.issueAuthorizedSignalToken(analysis, 'BINARY');
+        if (!issuedToken) {
+          this.updateInternalStatusFromAnalysis(analysis);
+          continue;
+        }
+
+        this.updateInternalStatusFromAnalysis(analysis);
         this.autoSelectedAsset = asset;
         this.autoSelectedStrategy = analysis.strategyUsed ?? null;
-        this.autoSelectedStrategyName = 'A Lógica do Preço';
+        this.autoSelectedStrategyName = analysis.strategyName || 'A Lógica do Preço';
         this.latestInternalModulesUsed = analysis.internalModulesUsed ?? [];
         this.autoSelectedDirection = analysis.direction;
         this.autoSelectedModality = modality;
@@ -2276,19 +3281,21 @@ export class UserBotRuntime extends EventEmitter {
           modality,
           durationMinutes: this.config.durationMinutes,
           timeframeSeconds,
+          runCtx: ctx,
         });
         if (execOutcome === 'STOP' || execOutcome === 'QUEUED_FOR_CONFIRMATION') break;
       }
 
-      if (isAutoSelection && validAutoCandidates.length === 0 && scanTargets.length > 0) {
+      if (isAutoSelection && validAutoCandidates.length === 0 && scanTargets.length > 0 && this.executionManager.isRunCurrent(ctx)) {
         const bestHold = scanTargets
           .map((t) => ({ t, a: this.latestAnalysis[t.asset] }))
           .filter((item): item is { t: (typeof scanTargets)[number]; a: TradeSignalAnalysis } => Boolean(item.a))
           .sort((x, y) => y.a.confidenceScore - x.a.confidenceScore)[0];
         if (bestHold) {
+          this.updateInternalStatusFromAnalysis(bestHold.a);
           this.autoSelectedAsset = bestHold.t.asset;
           this.autoSelectedStrategy = bestHold.a.strategyUsed ?? null;
-          this.autoSelectedStrategyName = 'A Lógica do Preço';
+          this.autoSelectedStrategyName = bestHold.a.strategyName || 'A Lógica do Preço';
           this.latestInternalModulesUsed = bestHold.a.internalModulesUsed ?? [];
           this.autoSelectedDirection = bestHold.a.direction;
           this.autoSelectedModality = bestHold.t.modality;
@@ -2296,54 +3303,37 @@ export class UserBotRuntime extends EventEmitter {
         }
       }
 
-      if (isAutoSelection && validAutoCandidates.length > 0 && this.botStatus === 'RUNNING') {
+      if (isAutoSelection && validAutoCandidates.length > 0 && this.executionManager.isRunCurrent(ctx)) {
         validAutoCandidates.sort((a, b) => b.rankScore - a.rankScore);
         for (const candidate of validAutoCandidates) {
-          if (this.botStatus !== 'RUNNING') break;
+          if (!this.executionManager.isRunCurrent(ctx)) break;
 
-          // Optional Groq validation layer as strict confirmation/HOLD veto filter
-          const groqRes = await this.groqValidator({
-            asset: candidate.asset,
-            category: candidate.assetInfo?.category ?? (candidate.asset.endsWith('-OTC') ? 'OTC' : 'FOREX'),
-            otc: candidate.assetInfo?.otc ?? candidate.asset.endsWith('-OTC'),
-            modality: candidate.modality,
-            durationMinutes: candidate.durationMinutes,
-            timeframeSeconds: candidate.timeframeSeconds,
-            payoutPercent: candidate.assetInfo?.payoutPercent ?? null,
-            analysis: candidate.analysis,
-            candles: candidate.candles,
-            assetWinRatePercent: candidate.assetWinRatePercent,
-            assetSettledTrades: candidate.assetSettledTrades,
-          });
-
-          if (groqRes.used) {
-            this.groqValidationStatus = groqRes.approved
-              ? `Groq confirmou ${candidate.asset} (${groqRes.decision} ${groqRes.confidenceAdjustment >= 0 ? '+' : ''}${groqRes.confidenceAdjustment}): ${groqRes.reason}`
-              : `Groq vetou ${candidate.asset} (${groqRes.decision}): ${groqRes.reason}`;
-            if (!groqRes.approved) {
-              this.logEvent(
-                'info',
-                'analysis',
-                `[Filtro Groq] Oportunidade em ${candidate.asset} (${candidate.analysis.direction}) descartada: ${groqRes.reason}`,
-              );
-              continue;
-            }
-            const adjustedScore = Math.max(0, Math.min(100, candidate.analysis.confidenceScore + groqRes.confidenceAdjustment));
-            if (adjustedScore < this.config.minConfidence) {
-              this.logEvent(
-                'info',
-                'analysis',
-                `[Filtro Groq] Confiança ajustada em ${candidate.asset} (${adjustedScore}/100) ficou abaixo do mínimo (${this.config.minConfidence}).`,
-              );
-              continue;
-            }
-          } else {
-            this.groqValidationStatus = groqRes.reason;
+          const candidateScore = candidate.analysis.technicalScore ?? candidate.analysis.confidenceScore;
+          if (candidateScore <= 85) {
+            this.updateInternalStatusFromAnalysis(candidate.analysis);
+            continue;
           }
 
+          if (!candidate.analysis.antiLossFlow?.approved && !this.hasAuthorizedIndependentSignal(candidate.analysis)) {
+            this.updateInternalStatusFromAnalysis(candidate.analysis);
+            this.logEvent(
+              'info',
+              'analysis',
+              `[Anti Loss Flow] Oportunidade em ${candidate.asset} (${candidate.analysis.direction}) retida: ${candidate.analysis.antiLossFlow?.reason || 'Critérios internos não satisfeitos.'}`,
+            );
+            continue;
+          }
+
+          const issuedToken = this.issueAuthorizedSignalToken(candidate.analysis, 'BINARY');
+          if (!issuedToken) {
+            this.updateInternalStatusFromAnalysis(candidate.analysis);
+            continue;
+          }
+
+          this.updateInternalStatusFromAnalysis(candidate.analysis);
           this.autoSelectedAsset = candidate.asset;
           this.autoSelectedStrategy = candidate.analysis.strategyUsed ?? null;
-          this.autoSelectedStrategyName = 'A Lógica do Preço';
+          this.autoSelectedStrategyName = candidate.analysis.strategyName || 'A Lógica do Preço';
           this.latestInternalModulesUsed = candidate.analysis.internalModulesUsed ?? [];
           this.autoSelectedDirection = candidate.analysis.direction;
           this.autoSelectedModality = candidate.modality;
@@ -2359,6 +3349,7 @@ export class UserBotRuntime extends EventEmitter {
             modality: candidate.modality,
             durationMinutes: this.config.durationMinutes,
             timeframeSeconds: candidate.timeframeSeconds,
+            runCtx: ctx,
           });
           if (execOutcome === 'STOP' || execOutcome === 'QUEUED_FOR_CONFIRMATION') break;
           if (execOutcome === 'EXECUTED') {
@@ -2368,7 +3359,7 @@ export class UserBotRuntime extends EventEmitter {
               this.logEvent(
                 'info',
                 'analysis',
-                `[A Lógica do Preço] Ativo selecionado: ${candidate.asset} (${candidate.modality.toUpperCase()} ${this.config.durationMinutes}m · ${candidate.analysis.internalModulesUsed?.join(' + ') || 'Módulos internos'} · ${candidate.analysis.confidenceScore}/100 · Payout ${candidate.assetInfo?.payoutPercent ?? '—'}%).`,
+                `[A Lógica do Preço + Anti Loss Flow] Ativo selecionado: ${candidate.asset} (${candidate.modality.toUpperCase()} ${this.config.durationMinutes}m · ${candidate.analysis.internalModulesUsed?.join(' + ') || 'Módulos internos'} · ${candidate.analysis.confidenceScore}/100 · Payout ${candidate.assetInfo?.payoutPercent ?? '—'}%).`,
               );
             }
             break;
@@ -2389,54 +3380,84 @@ export class UserBotRuntime extends EventEmitter {
     modality: MarketModality | 'unknown';
     durationMinutes?: number;
     timeframeSeconds?: number;
+    runCtx?: ActiveRunContext | null;
   }): Promise<'EXECUTED' | 'QUEUED_FOR_CONFIRMATION' | 'PRE_ORDER_BLOCKED' | 'BROKER_REJECTED' | 'RISK_SKIPPED' | 'STOP'> {
+    const activeCtx = params.runCtx ?? this.executionManager.getCurrentRunContext();
+    if (!this.executionManager.isRunCurrent(activeCtx)) return 'STOP';
+
     if (!this.config.requireEntryConfirmation) {
       return this.executeValidatedBinaryCandidate(params);
     }
 
     const { asset, analysis, assetInfo } = params;
     if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') return 'RISK_SKIPPED';
+    if ((analysis.technicalScore ?? analysis.confidenceScore) <= 85) return 'RISK_SKIPPED';
     if (this.pendingOpportunity) return 'QUEUED_FOR_CONFIRMATION';
     if (this.orderExecutionInFlight || this.hasBlockingUnconfirmedTrades()) return 'RISK_SKIPPED';
 
-    const stats = this.computeRiskStats();
-    const sessionPnl = stats.sessionProfitLoss ?? stats.dailyProfitLoss;
-    if (sessionPnl >= this.config.dailyProfitTarget) {
+    const cap = this.evaluateCapitalState();
+    const hooks = this.getStopOrPauseHooks();
+    const openCounts = this.getOpenOperationsCounts();
+    const openOpsTotal = openCounts.openTradesCount + openCounts.openForexPositionsCount;
+
+    if (cap.consecutiveLossReached) {
+      const reason = cap.stopReason || `Pausa automática após ${cap.consecutiveLosses} perdas consecutivas.`;
+      this.pausedByConsecutiveLosses = true;
+      this.consecutiveLossPauseReason = reason;
+      this.invalidateAllAuthorizedSignals('MAX_CONSECUTIVE_LOSSES');
+      this.executionManager.pause(hooks, reason);
+      return 'STOP';
+    }
+    if (cap.goalReached) {
       this.sessionGoalReached = true;
-      this.botStatus = 'STOPPED';
-      this.botStopReason = `Meta financeira da sessão atingida (+${sessionPnl.toFixed(2)} / ${this.config.dailyProfitTarget.toFixed(2)}).`;
-      this.stopLoop();
-      this.logEvent('success', 'risk', this.botStopReason);
+      this.goalReachedReason =
+        cap.stopReason ??
+        `META ATINGIDA · Lucro líquido (${cap.sessionNetProfit.toFixed(2)}) atingiu a meta de ${this.config.dailyProfitTarget.toFixed(2)}.`;
+      this.logEvent('success', 'risk', this.goalReachedReason);
+      this.executionManager.stop(hooks, this.goalReachedReason, {
+        openOperationsCount: openOpsTotal,
+        asAutoStop: true,
+      });
       return 'STOP';
     }
-    if (sessionPnl <= -this.config.dailyLossLimit || stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
-      this.botStatus = 'STOPPED';
-      this.botStopReason = 'Stop Loss da sessão atingido.';
-      this.stopLoop();
-      this.logEvent('error', 'risk', this.botStopReason);
+    if (cap.lossLimitReached || cap.maxDailyTradesReached) {
+      const reason = cap.stopReason || 'Limite de risco da sessão atingido.';
+      this.logEvent('error', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openOpsTotal,
+        asAutoStop: true,
+      });
       return 'STOP';
     }
-    if (stats.openTradesCount >= this.config.maxConcurrentTrades) return 'STOP';
-    if (stats.totalTradesToday >= this.config.maxDailyTrades) {
-      this.botStatus = 'STOPPED';
-      this.botStopReason = 'Número máximo de operações diárias atingido.';
-      this.stopLoop();
-      return 'STOP';
-    }
-
-    const activeBalance = this.client.getActiveBalance();
-    if (!activeBalance || activeBalance.amount < this.config.stakeAmount) {
-      this.botStatus = 'PAUSED';
-      this.botStopReason = 'Saldo insuficiente para abrir nova operação.';
-      this.stopLoop();
+    if (!cap.allowed) {
+      if (cap.insufficientBalance || cap.galeRiskCapReached) {
+        this.executionManager.pause(hooks, cap.blockReason || 'Bloqueio de risco ou saldo insuficiente.');
+      }
       return 'STOP';
     }
 
+    const entryGate = this.canAuthorizeNewEntry(
+      asset,
+      params.timeframeSeconds ?? this.config.timeframeSeconds,
+    );
+    if (!entryGate.ok) {
+      this.logEventThrottled(
+        `queue-gate:${asset}`,
+        15_000,
+        'warn',
+        'risk',
+        `Oportunidade em ${asset} não enfileirada: ${entryGate.reason}`,
+      );
+      return 'PRE_ORDER_BLOCKED';
+    }
+
+    const stake = cap.nextStake;
     const preCheck = await this.client.verifyAssetAvailability(asset, this.config.durationMinutes, {
       forceRefresh: true,
       allowDigitalFallback: this.config.allowDigitalFallback ?? true,
-      amount: this.config.stakeAmount,
+      amount: stake,
     });
+    if (!this.executionManager.isRunCurrent(activeCtx)) return 'STOP';
     if (!preCheck.available) {
       return 'PRE_ORDER_BLOCKED';
     }
@@ -2458,18 +3479,24 @@ export class UserBotRuntime extends EventEmitter {
     const id = crypto.randomUUID();
     const now = Date.now();
     const windowMs = 45_000;
+    const token =
+      analysis.signalId && this.authorizedSignals.get(analysis.signalId)?.status === 'AUTHORIZED'
+        ? this.authorizedSignals.get(analysis.signalId)!
+        : this.issueAuthorizedSignalToken(analysis, 'BINARY');
+    if (!token) return 'PRE_ORDER_BLOCKED';
     const opportunity: PendingEntryOpportunity = {
       id,
+      signalId: token.signalId,
       asset,
       direction: analysis.direction,
-      amount: this.config.stakeAmount,
+      amount: stake,
       durationMinutes: this.config.durationMinutes,
       modality: resolvedModality,
       timeframeSeconds: params.timeframeSeconds ?? this.config.timeframeSeconds,
       payoutPercent: preCheck.payoutPercent ?? assetInfo?.payoutPercent ?? null,
       qualityScore,
       technicalReason,
-      strategyName: 'A Lógica do Preço',
+      strategyName: analysis.strategyName || 'A Lógica do Preço',
       internalModulesUsed: analysis.internalModulesUsed ?? [],
       createdAt: now,
       expiresAt: now + windowMs,
@@ -2478,6 +3505,7 @@ export class UserBotRuntime extends EventEmitter {
     this.pendingOpportunity = opportunity;
     this.pendingCandidateCache = {
       id,
+      signalId: token.signalId,
       asset,
       analysis,
       assetInfo,
@@ -2511,14 +3539,65 @@ export class UserBotRuntime extends EventEmitter {
     modality: MarketModality | 'unknown';
     durationMinutes?: number;
     timeframeSeconds?: number;
+    runCtx?: ActiveRunContext | null;
   }): Promise<'EXECUTED' | 'PRE_ORDER_BLOCKED' | 'BROKER_REJECTED' | 'RISK_SKIPPED' | 'STOP'> {
-    const { asset, analysis, assetInfo } = params;
+    const activeCtx = params.runCtx ?? this.executionManager.getCurrentRunContext();
+    if (!this.executionManager.isRunCurrent(activeCtx)) return 'STOP';
+
+    let { analysis } = params;
+    const { asset, assetInfo } = params;
     const configuredDuration = this.config.durationMinutes;
     const requestedDuration = params.durationMinutes ?? configuredDuration;
     const tradeTimeframe = params.timeframeSeconds ?? this.config.timeframeSeconds;
-    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') return 'RISK_SKIPPED';
 
-    // Central mandatory fixed-expiration tamper guard before any risk check or broker call
+    // Invariant 1: HOLD can NEVER generate an order; CALL/PUT require score > 85 and valid single-use AuthorizedSignalToken
+    if (analysis.direction !== 'CALL' && analysis.direction !== 'PUT') {
+      this.triggerCriticalIntegrityLock(
+        `Tentativa bloqueada de executar ordem em ${asset} com decisão ${analysis.direction}. HOLD nunca pode gerar ordem.`,
+      );
+      return 'PRE_ORDER_BLOCKED';
+    }
+    const entryScore = analysis.technicalScore ?? analysis.confidenceScore ?? 0;
+    if (entryScore <= 85) {
+      this.logEvent(
+        'warn',
+        'risk',
+        `Entrada automática bloqueada em ${asset}: pontuação técnica ${entryScore}/100 <= 85.`,
+      );
+      return 'PRE_ORDER_BLOCKED';
+    }
+
+    const tokenId = analysis.signalId;
+    const signalToken = tokenId ? this.authorizedSignals.get(tokenId) : undefined;
+    if (
+      !tokenId ||
+      !signalToken ||
+      signalToken.status !== 'AUTHORIZED' ||
+      Date.now() > signalToken.expiresAt ||
+      signalToken.asset !== asset ||
+      signalToken.direction !== analysis.direction ||
+      signalToken.durationMinutes !== configuredDuration ||
+      signalToken.timeframeSeconds !== tradeTimeframe
+    ) {
+      const reason = !tokenId || !signalToken
+        ? `Tentativa de envio em ${asset} (${analysis.direction}) sem token de decisão autorizado (signalId ausente).`
+        : signalToken.status !== 'AUTHORIZED'
+          ? `Decisão ${tokenId.slice(0, 8)} já ${signalToken.status} (${signalToken.invalidationReason || 'invalidada'}).`
+          : Date.now() > signalToken.expiresAt
+            ? `Sinal ${tokenId.slice(0, 8)} expirado antes do envio.`
+            : `Divergência entre sinal autorizado (${signalToken.asset}/${signalToken.direction}/${signalToken.durationMinutes}m) e ordem (${asset}/${analysis.direction}/${configuredDuration}m).`;
+      if (!tokenId || !signalToken) {
+        this.triggerCriticalIntegrityLock(reason);
+      } else {
+        signalToken.status = Date.now() > signalToken.expiresAt ? 'EXPIRED' : 'INVALIDATED';
+        signalToken.invalidationReason = reason;
+        this.logEvent('warn', 'risk', reason);
+      }
+      return 'PRE_ORDER_BLOCKED';
+    }
+    const authorizedDirection: TradeDirection = signalToken.direction;
+
+    // Re-check central fixed-expiration tamper guard
     const tamperedCandidate = analysis.strategyCandidates?.find(
       (c) =>
         c.valid &&
@@ -2535,6 +3614,8 @@ export class UserBotRuntime extends EventEmitter {
             : null;
 
     if (tamperReason) {
+      signalToken.status = 'INVALIDATED';
+      signalToken.invalidationReason = tamperReason;
       this.lastExecutionStatusLabel = `Bloqueada pré-ordem (${asset}): ${tamperReason}`;
       this.recordBlockedOperation({
         asset,
@@ -2561,6 +3642,8 @@ export class UserBotRuntime extends EventEmitter {
 
     const blockingTrade = this.hasBlockingUnconfirmedTrades();
     if (this.orderExecutionInFlight || blockingTrade) {
+      signalToken.status = 'INVALIDATED';
+      signalToken.invalidationReason = 'Execução simultânea ou operação pendente de reconciliação.';
       this.logEventThrottled(
         'idempotency:exec_blocked',
         10_000,
@@ -2574,38 +3657,144 @@ export class UserBotRuntime extends EventEmitter {
       return 'RISK_SKIPPED';
     }
 
+    // Gate on complete broker synchronization (connection, balance, assets, candles, zero pending divergence)
+    const syncGatePre = this.canAuthorizeNewEntry(asset, tradeTimeframe);
+    if (!syncGatePre.ok) {
+      signalToken.status = 'INVALIDATED';
+      signalToken.invalidationReason = syncGatePre.reason;
+      this.logEvent('warn', 'risk', `[Pré-Ordem · Sincronização] Entrada em ${asset} bloqueada: ${syncGatePre.reason}`);
+      this.emitStateUpdate();
+      return 'PRE_ORDER_BLOCKED';
+    }
+
     this.orderExecutionInFlight = true;
     try {
       const tradeDuration = configuredDuration;
       const allowDigital = this.config.allowDigitalFallback ?? true;
 
-      // Refresh broker balances immediately before order so balanceBefore is authoritative
-      await this.client.refreshBalances().catch(() => []);
-
-      // Verify risk limits & session goal immediately before placing real order
-      const stats = this.computeRiskStats();
-      const sessionPnl = stats.sessionProfitLoss ?? stats.dailyProfitLoss;
-      if (sessionPnl >= this.config.dailyProfitTarget) {
-        this.sessionGoalReached = true;
-        this.botStatus = 'STOPPED';
-        this.botStopReason = `Meta financeira da sessão atingida (+${sessionPnl.toFixed(2)} / ${this.config.dailyProfitTarget.toFixed(2)}).`;
-        this.stopLoop();
-        this.logEvent('success', 'risk', this.botStopReason);
-        return 'STOP';
+      // Fresh closed-candle verification right before sending order (prevents stale signals after multi-asset scan)
+      const cacheKey = `${asset}:${tradeTimeframe}`;
+      try {
+        const latestFetched = await this.client.getCandles(asset, tradeTimeframe, 80);
+        if (!this.executionManager.isRunCurrent(activeCtx)) {
+          signalToken.status = 'INVALIDATED';
+          signalToken.invalidationReason = 'Execução interrompida antes do envio.';
+          return 'STOP';
+        }
+        const mergedFresh = this.mergeCandleHistory(
+          this.binaryCandleHistoryCache.get(cacheKey) ?? [],
+          latestFetched,
+          1200,
+        );
+        this.binaryCandleHistoryCache.set(cacheKey, mergedFresh);
+        if (tradeTimeframe === this.config.timeframeSeconds) {
+          this.chartCandles[asset] = mergedFresh;
+        }
+        const freshHealth = validateCandleSeriesHealth(
+          mergedFresh,
+          tradeTimeframe,
+          this.client.getServerTimestampSec(),
+          40,
+        );
+        const latestClosedFrom = freshHealth.closedCandles[freshHealth.closedCandles.length - 1]?.from ?? 0;
+        const candleAdvanced =
+          signalToken.closedCandleTime > 0 && latestClosedFrom > signalToken.closedCandleTime;
+        const elapsedSinceSignalMs = Date.now() - signalToken.createdAt;
+        if (candleAdvanced || elapsedSinceSignalMs > 10_000) {
+          const reAnalysis = analyzeMarketCandles({
+            asset,
+            candles: mergedFresh,
+            timeframeSeconds: tradeTimeframe,
+            durationMinutes: tradeDuration,
+            minConfidence: this.config.minConfidence,
+            serverTimestampSec: this.client.getServerTimestampSec(),
+            commandCandleThresholds: this.config.commandCandleThresholds,
+            preferredStrategy: 'AUTO',
+            strategyMemoryBonus: this.computeStrategyMemoryBonus(),
+            mhiSequenceBonus: this.computeMhiSequenceBonus(),
+            validatedSampleStats: this.computeValidatedSampleStats(asset, tradeTimeframe, tradeDuration),
+            empiricalStats: getVerifiedEmpiricalStats({
+              userKey: this.userKey,
+              market: 'BINARY',
+              asset,
+              timeframeSeconds: tradeTimeframe,
+              durationMinutes: tradeDuration,
+              strategyLabel: 'A Lógica do Preço',
+            }),
+            antiLossWindowStore: this.antiLossWindowStore,
+            strengthWindowStore: this.strengthWindowStore,
+          });
+          this.latestAnalysis[asset] = reAnalysis;
+          const reScore = reAnalysis.technicalScore ?? reAnalysis.confidenceScore ?? 0;
+          if (
+            !reAnalysis.dataFresh ||
+            reAnalysis.direction !== signalToken.direction ||
+            reScore <= 85 ||
+            !reAnalysis.antiLossFlow?.approved
+          ) {
+            signalToken.status = 'INVALIDATED';
+            signalToken.invalidationReason =
+              reScore <= 85
+                ? `Revalidação pré-ordem baixou pontuação para ${reScore}/100 (exige > 85).`
+                : `Revalidação pré-ordem alterou decisão de ${signalToken.direction} para ${reAnalysis.direction} (${reAnalysis.rejectionReasons[0] || 'vela fechada mudou'}).`;
+            this.updateInternalStatusFromAnalysis(reAnalysis);
+            this.autoSelectedDirection = reAnalysis.direction;
+            this.logEvent(
+              'warn',
+              'analysis',
+              `[Pré-Ordem] Sinal ${signalToken.direction} em ${asset} invalidado antes do envio: ${signalToken.invalidationReason}`,
+            );
+            this.emitStateUpdate();
+            return 'PRE_ORDER_BLOCKED';
+          }
+          reAnalysis.signalId = signalToken.signalId;
+          signalToken.closedCandleTime = reAnalysis.closedCandleTime ?? signalToken.closedCandleTime;
+          analysis = reAnalysis;
+        }
+      } catch {
+        // If live refresh fails right before order, block safely if signal is > 25s old
+        if (Date.now() - signalToken.createdAt > 25_000) {
+          signalToken.status = 'EXPIRED';
+          signalToken.invalidationReason = 'Sinal expirou sem confirmação de vela atualizada.';
+          return 'PRE_ORDER_BLOCKED';
+        }
       }
 
-      const openExposure = listTrades(this.userKey, 40)
-        .filter(
-          (t) =>
-            t.accountMode === this.client.getAccountMode() &&
-            (t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN'),
-        )
-        .reduce((acc, t) => acc + t.amount, 0);
-      const maxExposure =
-        this.config.maxExposureAmount ??
-        Math.max(this.config.stakeAmount * this.config.maxConcurrentTrades, 10);
+      // Refresh broker balances immediately before order so balanceBefore is authoritative
+      await this.client.refreshBalances().catch(() => []);
+      if (!this.executionManager.isRunCurrent(activeCtx)) return 'STOP';
 
-      if (stats.openTradesCount >= this.config.maxConcurrentTrades) {
+      // Verify risk limits, Gale limits & session net profit target immediately before placing real order
+      const cap = this.evaluateCapitalState();
+      const hooks = this.getStopOrPauseHooks();
+      const openCounts = this.getOpenOperationsCounts();
+      const openOpsTotal = openCounts.openTradesCount + openCounts.openForexPositionsCount;
+
+      if (cap.consecutiveLossReached) {
+        const reason = cap.stopReason || `Pausa automática após ${cap.consecutiveLosses} perdas consecutivas.`;
+        signalToken.status = 'INVALIDATED';
+        signalToken.invalidationReason = reason;
+        this.pausedByConsecutiveLosses = true;
+        this.consecutiveLossPauseReason = reason;
+        this.logEvent('warn', 'risk', reason);
+        this.executionManager.pause(hooks, reason);
+        return 'STOP';
+      }
+      if (cap.goalReached) {
+        this.sessionGoalReached = true;
+        this.goalReachedReason =
+          cap.stopReason ??
+          `META ATINGIDA · Lucro líquido da sessão (${cap.sessionNetProfit.toFixed(2)}) atingiu a meta de ${this.config.dailyProfitTarget.toFixed(2)}.`;
+        signalToken.status = 'INVALIDATED';
+        signalToken.invalidationReason = this.goalReachedReason;
+        this.logEvent('success', 'risk', this.goalReachedReason);
+        this.executionManager.stop(hooks, this.goalReachedReason, {
+          openOperationsCount: openOpsTotal,
+          asAutoStop: true,
+        });
+        return 'STOP';
+      }
+      if (cap.maxConcurrentReached) {
         this.logEvent(
           'warn',
           'risk',
@@ -2613,39 +3802,35 @@ export class UserBotRuntime extends EventEmitter {
         );
         return 'STOP';
       }
-      if (openExposure + this.config.stakeAmount > maxExposure) {
+      if (cap.exposureLimitReached) {
         this.logEvent(
           'warn',
           'risk',
-          `Sinal ${analysis.direction} em ${asset} ignorado: exposição aberta (${openExposure.toFixed(2)}) + entrada excede o limite de exposição (${maxExposure.toFixed(2)}).`,
+          cap.blockReason ||
+            `Sinal ${analysis.direction} em ${asset} ignorado: exposição aberta excede o limite configurado.`,
         );
         return 'STOP';
       }
-      if (stats.totalTradesToday >= this.config.maxDailyTrades) {
-        this.botStatus = 'STOPPED';
-        this.botStopReason = 'Número máximo de operações diárias atingido.';
-        this.stopLoop();
-        this.logEvent('warn', 'risk', this.botStopReason);
-        return 'STOP';
-      }
-      if (sessionPnl <= -this.config.dailyLossLimit || stats.dailyProfitLoss <= -this.config.dailyLossLimit) {
-        this.botStatus = 'STOPPED';
-        this.botStopReason =
-          sessionPnl <= -this.config.dailyLossLimit
-            ? `Stop Loss da sessão atingido (${sessionPnl.toFixed(2)}).`
-            : 'Limite de perda diária atingido.';
-        this.stopLoop();
-        this.clearPendingOpportunity();
-        this.logEvent('error', 'risk', this.botStopReason);
+      if (cap.maxDailyTradesReached || cap.lossLimitReached) {
+        const reason = cap.stopReason || 'Limite de risco da sessão atingido.';
+        signalToken.status = 'INVALIDATED';
+        signalToken.invalidationReason = reason;
+        this.logEvent(cap.lossLimitReached ? 'error' : 'warn', 'risk', reason);
+        this.executionManager.stop(hooks, reason, {
+          openOperationsCount: openOpsTotal,
+          asAutoStop: true,
+        });
         return 'STOP';
       }
 
+      const stake = cap.nextStake;
       const activeBalance = this.client.getActiveBalance();
-      if (!activeBalance || activeBalance.amount < this.config.stakeAmount) {
-        this.botStatus = 'PAUSED';
-        this.botStopReason = 'Saldo insuficiente para abrir nova operação.';
-        this.stopLoop();
-        this.logEvent('error', 'risk', this.botStopReason);
+      if (!activeBalance || activeBalance.amount < stake || cap.insufficientBalance || cap.galeRiskCapReached) {
+        const reason = cap.blockReason || 'Saldo insuficiente para abrir nova operação.';
+        signalToken.status = 'INVALIDATED';
+        signalToken.invalidationReason = reason;
+        this.logEvent('error', 'risk', reason);
+        this.executionManager.pause(hooks, reason);
         return 'STOP';
       }
 
@@ -2656,16 +3841,17 @@ export class UserBotRuntime extends EventEmitter {
         {
           forceRefresh: true,
           allowDigitalFallback: allowDigital,
-          amount: this.config.stakeAmount,
+          amount: stake,
         },
       );
+      if (!this.executionManager.isRunCurrent(activeCtx)) return 'STOP';
       if (!preOrderCheck.available) {
         const category =
           preOrderCheck.rejectionCategory ?? classifyRejectionReason(preOrderCheck.reason);
         this.lastExecutionStatusLabel = `Bloqueada pré-ordem (${asset}): ${preOrderCheck.reason}`;
         this.recordBlockedOperation({
           asset,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           stage: 'PRE_ORDER',
           availabilityStatus: preOrderCheck.status,
           reason: preOrderCheck.reason,
@@ -2677,17 +3863,16 @@ export class UserBotRuntime extends EventEmitter {
           stage: 'ORDEM_REJEITADA',
           modality: params.modality,
           strategyId: analysis.strategyUsed ?? null,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           rejectionCategory: category,
           message: `[${formatRejectionCategory(category)}] ${preOrderCheck.reason}`,
         });
         this.logEvent(
           'warn',
           'trade',
-          `Compra ${analysis.direction} em ${asset} bloqueada pré-ordem [${formatRejectionCategory(category)}]: ${preOrderCheck.reason}`,
+          `Compra ${authorizedDirection} em ${asset} bloqueada pré-ordem [${formatRejectionCategory(category)}]: ${preOrderCheck.reason}`,
         );
-        const blockCooldownMs = Math.max(tradeTimeframe, this.config.cooldownSeconds ?? 0) * 1000;
-        this.assetCooldownUntil.set(asset, Date.now() + blockCooldownMs);
+        this.setAssetCooldown(asset, this.config.cooldownSeconds ?? 0, tradeTimeframe);
         this.emitStateUpdate();
         return 'PRE_ORDER_BLOCKED';
       }
@@ -2699,25 +3884,31 @@ export class UserBotRuntime extends EventEmitter {
           ? preOrderCheck.optionType
           : params.modality;
 
-      // Fixed stake (NO Martingale ever)
-      const stake = this.config.stakeAmount;
-      const balanceBefore = activeBalance.amount;
+      // Consume signal token atomically right before creating pre-send trade intent
       const tradeId = crypto.randomUUID();
+      signalToken.status = 'CONSUMED';
+      signalToken.consumedTradeId = tradeId;
+
+      const balanceBefore = activeBalance.amount;
       const clientOrderKey = crypto.randomUUID();
       const openedAt = Date.now();
       const expectedExpiresAt = openedAt + tradeDuration * 60_000;
       const payoutPct = preOrderCheck.payoutPercent ?? assetInfo?.payoutPercent ?? null;
+      const marketCategory: MarketCategory = classifyMarketCategory(asset, assetInfo);
 
-      // Persist trade BEFORE calling broker so balance debits or disconnects never lose the order record
+      // Persist pre-send local intent BEFORE sending to broker so balance debits or disconnects never lose the order record
       const pendingTrade: TradeRecord = {
         id: tradeId,
+        signalId: signalToken.signalId,
         brokerOrderId: null,
         brokerPositionId: null,
         clientOrderKey,
         modality: resolvedModality,
-        executionState: 'ORDEM_ENVIADA',
+        marketCategory,
+        galeLevel: cap.currentGaleLevel,
+        executionState: 'AGUARDANDO_ENVIO',
         asset,
-        direction: analysis.direction,
+        direction: authorizedDirection,
         amount: stake,
         durationMinutes: tradeDuration,
         accountMode: this.client.getAccountMode(),
@@ -2734,50 +3925,54 @@ export class UserBotRuntime extends EventEmitter {
         balanceBefore,
         balanceAfter: null,
         expectedExpiresAt,
-        reconciliationNote: 'Ordem registada localmente antes do envio à corretora.',
+        reconciliationNote: `Intenção de ordem registada localmente antes do envio à corretora (Sinal ${signalToken.signalId.slice(0, 8)} · Gale Nível ${cap.currentGaleLevel}).`,
+        timeframeSeconds: tradeTimeframe,
+        strategyId: analysis.strategyUsed ?? null,
+        strategyName: analysis.strategyName ?? null,
         openedAt,
         closedAt: null,
       };
       insertTrade(this.userKey, pendingTrade);
+      this.reconciliation.evaluateBalanceSync(activeBalance, this.client.getAccountMode());
 
-      this.lastExecutionStatusLabel = `Ordem enviada: ${analysis.direction} em ${asset} (${tradeDuration}m)`;
+      this.lastExecutionStatusLabel = `A aguardar envio: ${authorizedDirection} em ${asset} (${tradeDuration}m)`;
+      this.pushLifecycleEvent({
+        asset,
+        stage: 'AGUARDANDO_ENVIO',
+        modality: resolvedModality,
+        strategyId: analysis.strategyUsed ?? null,
+        direction: authorizedDirection,
+        message: `Ordem ${authorizedDirection} (${stake} ${activeBalance.currency}, ${tradeDuration}m, ${resolvedModality.toUpperCase()}) registada em fila de envio.`,
+      });
+      this.emitStateUpdate();
+
+      updateTradeExecution(tradeId, { executionState: 'ORDEM_ENVIADA' });
+      this.lastExecutionStatusLabel = `A enviar: ${authorizedDirection} em ${asset} (${tradeDuration}m)`;
       this.pushLifecycleEvent({
         asset,
         stage: 'ORDEM_ENVIADA',
         modality: resolvedModality,
         strategyId: analysis.strategyUsed ?? null,
-        direction: analysis.direction,
-        message: `Ordem ${analysis.direction} (${stake} ${activeBalance.currency}, ${tradeDuration}m, ${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}) enviada à corretora.`,
-      });
-      this.emitStateUpdate();
-
-      updateTradeExecution(tradeId, { executionState: 'AGUARDANDO_CONFIRMACAO' });
-      this.pushLifecycleEvent({
-        asset,
-        stage: 'AGUARDANDO_CONFIRMACAO',
-        modality: resolvedModality,
-        strategyId: analysis.strategyUsed ?? null,
-        direction: analysis.direction,
-        message: `A aguardar confirmação real da ${this.client.brokerLabel} para ${asset} ${analysis.direction}.`,
+        direction: authorizedDirection,
+        message: `A enviar ${authorizedDirection} em ${asset} [${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}] à ${this.client.brokerLabel}.`,
       });
       this.logEvent(
         'info',
         'trade',
-        `A executar ${analysis.direction} em ${asset} [${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}] (${stake} ${activeBalance.currency}, ${tradeDuration}m, ${analysis.strategyName || 'Motor'} ${analysis.confidenceScore}/100)...`,
+        `A executar ${authorizedDirection} em ${asset} [${resolvedModality.toUpperCase()}${preOrderCheck.activeId ? ` · ID ${preOrderCheck.activeId}` : ''}] (${stake} ${activeBalance.currency}, ${tradeDuration}m, ${analysis.strategyName || 'Motor'} ${analysis.confidenceScore}/100 · Sinal ${signalToken.signalId.slice(0, 8)})...`,
       );
       this.emitStateUpdate();
 
       const orderRes = await this.client.buyBinaryOption({
         asset,
         amount: stake,
-        direction: analysis.direction,
+        direction: authorizedDirection,
         durationMinutes: tradeDuration,
         allowDigitalFallback: allowDigital,
       });
 
       // Cooldown per asset to prevent repeated entries on same candle
-      const cooldownMs = Math.max(tradeTimeframe, this.config.cooldownSeconds ?? 0) * 1000;
-      this.assetCooldownUntil.set(asset, Date.now() + cooldownMs);
+      this.setAssetCooldown(asset, this.config.cooldownSeconds ?? 0, tradeTimeframe);
 
       // Immediately refresh balances after broker response to reconcile any debit
       await this.client.refreshBalances().catch(() => []);
@@ -2813,10 +4008,11 @@ export class UserBotRuntime extends EventEmitter {
         const openMeta = this.extractLogicHistoryMeta(analysis);
         insertAnalysisHistory(this.userKey, {
           id: crypto.randomUUID(),
+          signalId: signalToken.signalId,
           asset,
           timeframeSeconds: tradeTimeframe,
           durationMinutes: tradeDuration,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           confidenceScore: analysis.confidenceScore,
           marketState: analysis.priceAction.marketState,
           commandModel: analysis.commandCandle.operationModel,
@@ -2834,7 +4030,7 @@ export class UserBotRuntime extends EventEmitter {
           asset,
           timeframeSeconds: tradeTimeframe,
           strategyId: analysis.strategyUsed ?? 'LOGICA_DO_PRECO',
-          marketContext: `${analysis.priceAction.marketState}${analysis.wyckoff ? ` / ${analysis.wyckoff.phase}` : ''}`,
+          marketContext: `${analysis.priceAction.marketState} (${analysis.logicaDoPreco.marketCycle})`,
           entryConditions: analysis.confirmedIndicators.slice(0, 4),
           confidenceScore: analysis.confidenceScore,
           outcome: 'PENDING',
@@ -2848,27 +4044,30 @@ export class UserBotRuntime extends EventEmitter {
           stage: 'ORDEM_ACEITE',
           modality: confirmedModality,
           strategyId: analysis.strategyUsed ?? null,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           orderId: orderRes.orderId,
           message: `Ordem #${orderRes.orderId} aceite em ${asset} [${confirmedModality.toUpperCase()} · ${tradeDuration}m]. ${debitNote}`,
         });
-        this.lastExecutionStatusLabel = `Aceite (#${orderRes.orderId}): ${asset} ${analysis.direction} (${tradeDuration}m)`;
+        this.lastExecutionStatusLabel = `Aceite (#${orderRes.orderId}): ${asset} ${authorizedDirection} (${tradeDuration}m)`;
         if (analysis.strategyUsed === 'MHI' && analysis.mhi?.sequenceTag) {
           markMhiTradeExecution(this.userKey, {
             tradeId,
             asset,
             timeframeSeconds: tradeTimeframe,
-            cycleStartSec: analysis.mhi.cycleStartSec,
+            cycleStartSec: analysis.mhi.concludedQuadrantStartSec ?? analysis.mhi.cycleStartSec,
             sequenceTag: analysis.mhi.sequenceTag,
-            direction: analysis.direction,
+            direction: authorizedDirection,
             confidenceScore: analysis.confidenceScore,
             outcome: 'PENDING',
+            marketCategory: classifyMarketCategory(asset, assetInfo),
+            durationMinutes: tradeDuration,
+            quadrantLabel: analysis.mhi.quadrantLabel,
           });
         }
         this.logEvent(
           'success',
           'trade',
-          `Ordem #${orderRes.orderId} aceite em ${asset} [${confirmedModality.toUpperCase()} · ${tradeDuration}m] (${analysis.direction} · ${stake} ${activeBalance.currency}). ${debitNote}`,
+          `Ordem #${orderRes.orderId} aceite em ${asset} [${confirmedModality.toUpperCase()} · ${tradeDuration}m] (${authorizedDirection} · ${stake} ${activeBalance.currency}). ${debitNote}`,
         );
         this.emitStateUpdate();
         // Immediately reconcile with broker open positions to bind positionId & promote to OPERACAO_EM_ANDAMENTO
@@ -2900,10 +4099,11 @@ export class UserBotRuntime extends EventEmitter {
         const unkMeta = this.extractLogicHistoryMeta(analysis);
         insertAnalysisHistory(this.userKey, {
           id: crypto.randomUUID(),
+          signalId: signalToken.signalId,
           asset,
           timeframeSeconds: tradeTimeframe,
           durationMinutes: tradeDuration,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           confidenceScore: analysis.confidenceScore,
           marketState: analysis.priceAction.marketState,
           commandModel: analysis.commandCandle.operationModel,
@@ -2921,7 +4121,7 @@ export class UserBotRuntime extends EventEmitter {
           asset,
           timeframeSeconds: tradeTimeframe,
           strategyId: analysis.strategyUsed ?? 'LOGICA_DO_PRECO',
-          marketContext: `${analysis.priceAction.marketState}${analysis.wyckoff ? ` / ${analysis.wyckoff.phase}` : ''}`,
+          marketContext: `${analysis.priceAction.marketState} (${analysis.logicaDoPreco.marketCycle})`,
           entryConditions: analysis.confirmedIndicators.slice(0, 4),
           confidenceScore: analysis.confidenceScore,
           outcome: 'UNKNOWN',
@@ -2937,7 +4137,7 @@ export class UserBotRuntime extends EventEmitter {
           stage: 'ESTADO_DESCONHECIDO',
           modality: orderRes.modality ?? resolvedModality,
           strategyId: analysis.strategyUsed ?? null,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           rejectionCategory: orderRes.rejectionCategory ?? 'COMMUNICATION_ERROR',
           rawBrokerResponse: orderRes.rawBrokerResponse ?? null,
           message: `ESTADO DESCONHECIDO — A CONFIRMAR em ${asset}: ${unknownNote}`,
@@ -2980,10 +4180,11 @@ export class UserBotRuntime extends EventEmitter {
       const rejectedMeta = this.extractLogicHistoryMeta(analysis);
       insertAnalysisHistory(this.userKey, {
         id: crypto.randomUUID(),
+        signalId: signalToken.signalId,
         asset,
         timeframeSeconds: tradeTimeframe,
         durationMinutes: tradeDuration,
-        direction: analysis.direction,
+        direction: authorizedDirection,
         confidenceScore: analysis.confidenceScore,
         marketState: analysis.priceAction.marketState,
         commandModel: analysis.commandCandle.operationModel,
@@ -3001,7 +4202,7 @@ export class UserBotRuntime extends EventEmitter {
         asset,
         timeframeSeconds: tradeTimeframe,
         strategyId: analysis.strategyUsed ?? 'LOGICA_DO_PRECO',
-        marketContext: `${analysis.priceAction.marketState}${analysis.wyckoff ? ` / ${analysis.wyckoff.phase}` : ''}`,
+        marketContext: `${analysis.priceAction.marketState} (${analysis.logicaDoPreco.marketCycle})`,
         entryConditions: analysis.confirmedIndicators.slice(0, 4),
         confidenceScore: analysis.confidenceScore,
         outcome: 'REJECTED',
@@ -3017,7 +4218,7 @@ export class UserBotRuntime extends EventEmitter {
         stage: 'ORDEM_REJEITADA',
         modality: orderRes.modality ?? resolvedModality,
         strategyId: analysis.strategyUsed ?? null,
-        direction: analysis.direction,
+        direction: authorizedDirection,
         rejectionCategory,
         rawBrokerResponse,
         message: `[${formatRejectionCategory(rejectionCategory)}] ${reason}`,
@@ -3025,11 +4226,13 @@ export class UserBotRuntime extends EventEmitter {
 
       if (isUnavailableRejectionCategory(rejectionCategory) || isUnavailableRejectionMessage(reason)) {
         this.client.markAssetUnavailable(asset, reason, tradeDuration, rejectionCategory);
+        void this.refreshAndTrackAssets(true);
       }
+      this.reconciliation.evaluateBalanceSync(this.client.getActiveBalance(), this.client.getAccountMode());
 
       this.recordBlockedOperation({
         asset,
-        direction: analysis.direction,
+        direction: authorizedDirection,
         stage: 'BROKER_REJECTED',
         availabilityStatus: isUnavailableRejectionCategory(rejectionCategory)
           ? 'UNAVAILABLE'
@@ -3046,11 +4249,14 @@ export class UserBotRuntime extends EventEmitter {
           tradeId,
           asset,
           timeframeSeconds: tradeTimeframe,
-          cycleStartSec: analysis.mhi.cycleStartSec,
+          cycleStartSec: analysis.mhi.concludedQuadrantStartSec ?? analysis.mhi.cycleStartSec,
           sequenceTag: analysis.mhi.sequenceTag,
-          direction: analysis.direction,
+          direction: authorizedDirection,
           confidenceScore: analysis.confidenceScore,
           outcome: 'REJECTED',
+          marketCategory: classifyMarketCategory(asset, assetInfo),
+          durationMinutes: tradeDuration,
+          quadrantLabel: analysis.mhi.quadrantLabel,
         });
       }
       this.logEvent(
@@ -3059,15 +4265,13 @@ export class UserBotRuntime extends EventEmitter {
         `Ordem em ${asset} rejeitada pela ${this.client.brokerLabel} [${formatRejectionCategory(rejectionCategory)}]: ${reason}${rawBrokerResponse ? ` | Resp: ${rawBrokerResponse}` : ''}`,
       );
       // Put asset on 2-minute cooldown after broker rejection and NEVER retry automatically
-      this.assetCooldownUntil.set(asset, Date.now() + 120_000);
+      this.setAssetCooldown(asset, 120, 0);
 
       this.consecutiveExecutionFailures += 1;
       if (this.consecutiveExecutionFailures >= 3) {
-        this.botStatus = 'PAUSED';
-        this.botStopReason = `Pausa automática após ${this.consecutiveExecutionFailures} falhas consecutivas de execução na corretora.`;
-        this.stopLoop();
-        this.logEvent('error', 'risk', this.botStopReason);
-        this.emitStateUpdate();
+        const failReason = `Pausa automática após ${this.consecutiveExecutionFailures} falhas consecutivas de execução na corretora.`;
+        this.logEvent('error', 'risk', failReason);
+        this.executionManager.pause(this.getStopOrPauseHooks(), failReason);
         return 'STOP';
       }
 
@@ -3146,22 +4350,36 @@ export class UserBotRuntime extends EventEmitter {
       .reduce((acc, t) => acc + t.amount, 0);
     const availableBalance = Number(Math.max(0, activeBalAmount - unconfirmedPendingDebit).toFixed(2));
     const lastTrade =
-      allModeTrades.find((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') ??
-      allModeTrades[0] ??
+      recentTrades.find((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') ??
+      recentTrades.find((t) => t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN') ??
       null;
 
     let consecutiveLosses = 0;
     for (const t of allTrades) {
-      if (t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN') continue;
+      if (t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN' || t.status === 'EQUAL') {
+        continue;
+      }
+      const settledAt = t.closedAt ?? t.openedAt;
+      if (this.consecutiveLossStreakCursorMs > 0 && settledAt < this.consecutiveLossStreakCursorMs) {
+        break;
+      }
       if (t.status === 'LOSS') consecutiveLosses += 1;
       else if (t.status === 'WIN') break;
     }
 
+    const cap = this.evaluateCapitalState();
+    const activeBalanceObj = this.client.getActiveBalance();
+    const goalReached = this.sessionGoalReached || cap.goalReached;
+
     return {
       dailyProfitLoss: Number(dailyProfitLoss.toFixed(2)),
       sessionProfitLoss: Number(sessionProfitLoss.toFixed(2)),
+      sessionNetProfit: cap.sessionNetProfit,
+      applicableCosts: cap.applicableCosts,
       sessionStartedAt: sessionStart,
-      sessionGoalReached: this.sessionGoalReached,
+      sessionGoalReached: goalReached,
+      goalReachedLabel: goalReached ? 'META ATINGIDA' : null,
+      goalReachedReason: goalReached ? (this.goalReachedReason ?? cap.stopReason) : null,
       completedTradesSession: sessionSettledTrades.length,
       completedTradesTotal,
       totalTradesToday: allTrades.length,
@@ -3170,9 +4388,12 @@ export class UserBotRuntime extends EventEmitter {
       drawsToday,
       winRatePercent: Number(winRatePercent.toFixed(1)),
       consecutiveLosses,
-      openTradesCount,
-      dailyLossRemaining: Number(Math.max(0, this.config.dailyLossLimit + dailyProfitLoss).toFixed(2)),
-      dailyProfitRemaining: Number(Math.max(0, this.config.dailyProfitTarget - sessionProfitLoss).toFixed(2)),
+      pausedByConsecutiveLosses: this.pausedByConsecutiveLosses,
+      consecutiveLossPauseReason: this.consecutiveLossPauseReason,
+      criticalIntegrityError: this.criticalIntegrityError,
+      openTradesCount: cap.openTradesCount || openTradesCount,
+      dailyLossRemaining: cap.dailyLossRemaining,
+      dailyProfitRemaining: cap.dailyProfitRemaining,
       investedSession: Number(investedSession.toFixed(2)),
       sessionGrossProfit: Number(sessionGrossProfit.toFixed(2)),
       sessionGrossLoss: Number(sessionGrossLoss.toFixed(2)),
@@ -3180,6 +4401,9 @@ export class UserBotRuntime extends EventEmitter {
       pendingOrUnknownCount,
       rejectedTradesSession,
       availableBalance,
+      referenceBalance: this.config.referenceBalance ?? null,
+      currency: activeBalanceObj?.currency ?? 'USD',
+      galeState: cap.galeState,
       cumulativeProfitLoss: Number(cumulativeProfitLoss.toFixed(2)),
       totalWinsAll,
       totalLossesAll,
@@ -3243,31 +4467,39 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   private evaluateForexRiskLimitsAfterClose(): void {
-    if (this.forexBotStatus !== 'RUNNING') return;
+    if (!this.executionManager.isRunning('FOREX')) return;
     const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
     const stats = this.computeForexRiskStats();
+    const hooks = this.getStopOrPauseHooks();
+    const openCounts = this.getOpenOperationsCounts();
 
     if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
-      this.forexBotStatus = 'STOPPED';
-      this.forexStopReason = `Limite de perda diária Forex CFD atingido (${stats.dailyProfitLoss.toFixed(2)}).`;
-      this.stopForexLoop();
-      this.logEvent('error', 'risk', this.forexStopReason);
+      const reason = `Limite de perda diária Forex atingido (${stats.dailyProfitLoss.toFixed(2)}).`;
+      this.logEvent('error', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+        asAutoStop: true,
+      });
       return;
     }
 
     if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
-      this.forexBotStatus = 'STOPPED';
-      this.forexStopReason = `Meta de ganho diário Forex CFD atingida (+${stats.dailyProfitLoss.toFixed(2)}).`;
-      this.stopForexLoop();
-      this.logEvent('success', 'risk', this.forexStopReason);
+      const reason = `Meta de ganho diário Forex atingida (+${stats.dailyProfitLoss.toFixed(2)}).`;
+      this.logEvent('success', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+        asAutoStop: true,
+      });
       return;
     }
 
     if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
-      this.forexBotStatus = 'STOPPED';
-      this.forexStopReason = `Limite máximo diário de operações Forex CFD (${fxCfg.maxDailyTrades}) atingido.`;
-      this.stopForexLoop();
-      this.logEvent('warn', 'risk', this.forexStopReason);
+      const reason = `Limite máximo diário de operações Forex (${fxCfg.maxDailyTrades}) atingido.`;
+      this.logEvent('warn', 'risk', reason);
+      this.executionManager.stop(hooks, reason, {
+        openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+        asAutoStop: true,
+      });
     }
   }
 
@@ -3327,7 +4559,7 @@ export class UserBotRuntime extends EventEmitter {
           timeframeSeconds: fxCfg.timeframeSeconds,
           forexConfig: fxCfg,
           serverTimestampSec: this.client.getServerTimestampSec(),
-          commandCandleThresholds: this.config.commandCandleThresholds,
+          strengthWindowStore: this.strengthWindowStore,
         });
         this.latestForexAnalysis[pos.asset] = liveAnalysis;
         if (
@@ -3415,29 +4647,58 @@ export class UserBotRuntime extends EventEmitter {
     this.emitStateUpdate();
   }
 
-  private async runForexAnalysisCycle(): Promise<void> {
-    if (this.forexCycleBusy || this.forexBotStatus !== 'RUNNING') return;
+  private async runForexAnalysisCycle(runCtx?: ActiveRunContext): Promise<void> {
+    const ctx = runCtx ?? this.executionManager.getCurrentRunContext();
+    if (this.forexCycleBusy || !this.executionManager.isRunCurrent(ctx)) return;
     if (this.client.getConnectionStatus() !== 'CONNECTED') return;
+    if (this.criticalIntegrityError) return;
+    const syncPreGate = this.reconciliation.canAuthorizeEntry(null, null);
+    if (!syncPreGate.ok) {
+      this.logEventThrottled(
+        'fx-sync-gate',
+        15_000,
+        'warn',
+        'risk',
+        `[Forex CFD] Ciclo bloqueado por sincronização: ${syncPreGate.reason}`,
+      );
+      return;
+    }
+    const hooks = this.getStopOrPauseHooks();
+    if (this.client.brokerId === 'QUOTEX') {
+      const reason = 'A Quotex suporta apenas Opções Binárias — Forex indisponível sem simulação.';
+      this.logEvent('warn', 'risk', reason);
+      this.executionManager.transitionToError(reason, hooks);
+      return;
+    }
 
     this.forexCycleBusy = true;
     try {
       await this.refreshAndTrackAssets(true);
+      if (!this.executionManager.isRunCurrent(ctx)) return;
       await this.client.refreshForexPositions();
+      if (!this.executionManager.isRunCurrent(ctx)) return;
       await this.monitorOpenForexPositions();
+      if (!this.executionManager.isRunCurrent(ctx)) return;
 
       const fxCfg = this.config.forexConfig ?? DEFAULT_FOREX_CONFIG;
       const assetsToScan = Array.from(
         new Set([fxCfg.activeForexAsset, ...(fxCfg.selectedForexAssets || [])].filter(Boolean)),
       );
+      let cfdAvailableCount = 0;
+      let explicitUnavailableCount = 0;
 
       for (const asset of assetsToScan) {
-        if (this.forexBotStatus !== 'RUNNING') break;
+        if (!this.executionManager.isRunCurrent(ctx)) break;
 
         this.forexCurrentlyAnalyzingAsset = asset;
         this.emitStateUpdate();
 
         const preCfdCheck = await this.client.verifyCfdAvailability(asset);
+        if (!this.executionManager.isRunCurrent(ctx)) break;
         if (!preCfdCheck.available) {
+          if (preCfdCheck.status === 'UNAVAILABLE') {
+            explicitUnavailableCount += 1;
+          }
           const recorded = this.recordBlockedOperation({
             asset,
             direction: null,
@@ -3455,6 +4716,7 @@ export class UserBotRuntime extends EventEmitter {
           }
           continue;
         }
+        cfdAvailableCount += 1;
 
         const cooldownUntil = this.forexCooldownUntil.get(asset) ?? 0;
         if (Date.now() < cooldownUntil) continue;
@@ -3462,6 +4724,7 @@ export class UserBotRuntime extends EventEmitter {
         let candles: Candle[];
         try {
           candles = await this.client.getCandles(asset, fxCfg.timeframeSeconds, 120);
+          if (!this.executionManager.isRunCurrent(ctx)) break;
           this.forexCandles[asset] = candles;
           this.client.subscribeCandles(asset, fxCfg.timeframeSeconds);
         } catch (err) {
@@ -3479,15 +4742,32 @@ export class UserBotRuntime extends EventEmitter {
           timeframeSeconds: fxCfg.timeframeSeconds,
           forexConfig: fxCfg,
           serverTimestampSec: this.client.getServerTimestampSec(),
-          commandCandleThresholds: this.config.commandCandleThresholds,
+          strengthWindowStore: this.strengthWindowStore,
+          empiricalStats: getVerifiedEmpiricalStats({
+            userKey: this.userKey,
+            market: 'FOREX',
+            asset,
+            timeframeSeconds: fxCfg.timeframeSeconds,
+            strategyLabel: 'SMC & Wyckoff',
+          }),
         });
         this.latestForexAnalysis[asset] = analysis;
+        this.emitSwrTerminalLogs('FOREX CFD', asset, analysis.strengthWeakness);
 
-        if (!analysis.dataFresh || analysis.direction === 'AGUARDAR' || !analysis.suggestedStopLoss || !analysis.suggestedTakeProfit) {
-          this.logEvent(
+        const fxScore = analysis.technicalScore ?? analysis.confidenceScore ?? 0;
+        if (
+          !analysis.dataFresh ||
+          analysis.direction === 'AGUARDAR' ||
+          fxScore <= 85 ||
+          !analysis.suggestedStopLoss ||
+          !analysis.suggestedTakeProfit
+        ) {
+          this.logEventThrottled(
+            `fx-hold:${asset}:${analysis.strengthWeakness?.lastClosedCandleTime ?? 0}`,
+            50_000,
             'info',
             'analysis',
-            `[Forex CFD] ${asset}: AGUARDAR (${analysis.confidenceScore}/100) — ${analysis.rejectionReasons[0] || analysis.summary}`,
+            `[Forex CFD] ${asset}: AGUARDAR (${fxScore}/100) — ${analysis.entryBlockReason || analysis.rejectionReasons[0] || analysis.summary}`,
           );
           continue;
         }
@@ -3506,6 +4786,7 @@ export class UserBotRuntime extends EventEmitter {
         }
 
         const stats = this.computeForexRiskStats();
+        const openCounts = this.getOpenOperationsCounts();
         if (stats.openPositionsCount >= fxCfg.maxConcurrentPositions) {
           this.logEvent(
             'warn',
@@ -3515,24 +4796,30 @@ export class UserBotRuntime extends EventEmitter {
           continue;
         }
         if (stats.totalTradesToday >= fxCfg.maxDailyTrades) {
-          this.forexBotStatus = 'STOPPED';
-          this.forexStopReason = 'Limite máximo diário de operações Forex CFD atingido.';
-          this.stopForexLoop();
-          this.logEvent('warn', 'risk', this.forexStopReason);
+          const reason = 'Limite máximo diário de operações Forex atingido.';
+          this.logEvent('warn', 'risk', reason);
+          this.executionManager.stop(hooks, reason, {
+            openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+            asAutoStop: true,
+          });
           break;
         }
         if (stats.dailyProfitLoss <= -fxCfg.dailyLossLimit) {
-          this.forexBotStatus = 'STOPPED';
-          this.forexStopReason = 'Limite de perda diária Forex CFD atingido.';
-          this.stopForexLoop();
-          this.logEvent('error', 'risk', this.forexStopReason);
+          const reason = 'Limite de perda diária Forex atingido.';
+          this.logEvent('error', 'risk', reason);
+          this.executionManager.stop(hooks, reason, {
+            openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+            asAutoStop: true,
+          });
           break;
         }
         if (stats.dailyProfitLoss >= fxCfg.dailyProfitTarget) {
-          this.forexBotStatus = 'STOPPED';
-          this.forexStopReason = 'Meta diária Forex CFD atingida.';
-          this.stopForexLoop();
-          this.logEvent('success', 'risk', this.forexStopReason);
+          const reason = 'Meta diária Forex atingida.';
+          this.logEvent('success', 'risk', reason);
+          this.executionManager.stop(hooks, reason, {
+            openOperationsCount: openCounts.openTradesCount + openCounts.openForexPositionsCount,
+            asAutoStop: true,
+          });
           break;
         }
 
@@ -3544,14 +4831,14 @@ export class UserBotRuntime extends EventEmitter {
           minBrokerAmount: preCfdCheck.minAmount,
         });
         if (!activeBalance || !vol.allowed || activeBalance.amount < vol.volume) {
-          this.forexBotStatus = 'PAUSED';
-          this.forexStopReason = vol.reason || 'Saldo insuficiente para posição Forex CFD.';
-          this.stopForexLoop();
-          this.logEvent('error', 'risk', this.forexStopReason);
+          const reason = vol.reason || 'Saldo insuficiente para posição Forex.';
+          this.logEvent('error', 'risk', reason);
+          this.executionManager.pause(hooks, reason);
           break;
         }
 
         const preOrderCfd = await this.client.verifyCfdAvailability(asset, { forceRefresh: true });
+        if (!this.executionManager.isRunCurrent(ctx)) break;
         if (!preOrderCfd.available) {
           this.recordBlockedOperation({
             asset,
@@ -3679,6 +4966,17 @@ export class UserBotRuntime extends EventEmitter {
         );
         void this.client.refreshBalances();
         this.emitStateUpdate();
+      }
+      if (
+        this.executionManager.isRunCurrent(ctx) &&
+        assetsToScan.length > 0 &&
+        cfdAvailableCount === 0 &&
+        explicitUnavailableCount === assetsToScan.length
+      ) {
+        const reason =
+          'A corretora não confirmou disponibilidade real de CFDs para os ativos configurados (simulação desativada).';
+        this.logEvent('error', 'risk', reason);
+        this.executionManager.transitionToError(reason, hooks);
       }
     } finally {
       this.forexCurrentlyAnalyzingAsset = null;
@@ -3855,14 +5153,21 @@ export class UserBotRuntime extends EventEmitter {
     const strategyFilter: StrategyId = 'AUTO';
 
     let candles = params?.candles;
+    const cacheKey = `${asset}:${timeframeSeconds}`;
     if (!candles || candles.length === 0) {
       try {
-        candles = await this.client.getCandles(asset, timeframeSeconds, 250);
+        const fetched = await this.client.getCandles(asset, timeframeSeconds, 1000);
+        candles = this.mergeCandleHistory(
+          this.binaryCandleHistoryCache.get(cacheKey) ?? this.chartCandles[asset] ?? [],
+          fetched,
+          2000,
+        );
+        this.binaryCandleHistoryCache.set(cacheKey, candles);
         if (candles.length > 0 && timeframeSeconds === this.config.timeframeSeconds) {
           this.chartCandles[asset] = candles;
         }
       } catch {
-        candles = this.chartCandles[asset] || [];
+        candles = this.binaryCandleHistoryCache.get(cacheKey) ?? this.chartCandles[asset] ?? [];
       }
     }
 
@@ -3886,6 +5191,15 @@ export class UserBotRuntime extends EventEmitter {
     });
 
     this.lastBacktestReport = report;
+    try {
+      saveBacktestReport(this.userKey, report);
+    } catch (err) {
+      this.logEvent(
+        'warn',
+        'analysis',
+        `Backtest executado, mas houve aviso ao gravar em SQLite: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     this.logEvent(
       'info',
       'analysis',
@@ -3957,7 +5271,7 @@ export class UserBotRuntime extends EventEmitter {
       ordersAcceptedCount: this.lifecycleCounters.ordersAccepted,
       ordersRejectedCount: this.lifecycleCounters.ordersRejected,
       consecutiveExecutionFailures: this.consecutiveExecutionFailures,
-      groqValidationStatus: this.groqValidationStatus,
+      internalValidationStatus: this.internalValidationStatus,
       executionStatusLabel: this.lastExecutionStatusLabel,
       mhiStatus:
         this.latestMhiStatus ??
@@ -3971,6 +5285,21 @@ export class UserBotRuntime extends EventEmitter {
   getSnapshot(): SessionSnapshot {
     const userInfo = this.client.getUserInfo();
     const cachedAssets = this.client.getCachedAssets();
+    const selectedMarket = this.executionManager.getSelectedMarket();
+    const counts = this.getOpenOperationsCounts();
+    const executionStateSnapshot = this.executionManager.getSnapshot({
+      openTradesCount: counts.openTradesCount,
+      openForexPositionsCount: counts.openForexPositionsCount,
+      brokerConnectionStatus: this.client.getConnectionStatus(),
+    });
+    const syncedConfig: BotConfig = {
+      ...this.config,
+      selectedMarket,
+      tradingMode: selectedMarket,
+    };
+    const binaryLegacy = this.executionManager.getLegacyBotStatusForMarket('BINARY');
+    const forexLegacy = this.executionManager.getLegacyBotStatusForMarket('FOREX');
+
     return {
       authenticated: true,
       broker: this.client.brokerId,
@@ -3983,20 +5312,28 @@ export class UserBotRuntime extends EventEmitter {
       activeBalance: this.client.getActiveBalance(),
       realAccountConfirmed: this.realAccountConfirmed,
       demoValidated: this.demoValidated,
-      botStatus: this.botStatus,
-      botStopReason: this.botStopReason,
-      forexBotStatus: this.forexBotStatus,
-      forexStopReason: this.forexStopReason,
+      botStatus: binaryLegacy,
+      botStopReason:
+        executionStateSnapshot.lastError ?? this.botStopReason,
+      forexBotStatus: forexLegacy,
+      forexStopReason:
+        executionStateSnapshot.lastError ?? this.forexStopReason,
       currentlyAnalyzingAsset: this.currentlyAnalyzingAsset,
       forexCurrentlyAnalyzingAsset: this.forexCurrentlyAnalyzingAsset,
-      config: this.config,
+      selectedMarket,
+      executionStateSnapshot,
+      stateVersion: executionStateSnapshot.stateVersion,
+      config: syncedConfig,
       riskStats: this.computeRiskStats(),
       forexRiskStats: this.computeForexRiskStats(),
       availableAssets: cachedAssets,
       latestAnalysis: this.latestAnalysis,
       latestForexAnalysis: this.latestForexAnalysis,
       chartCandles: {
-        [this.config.activeChartAsset]: this.chartCandles[this.config.activeChartAsset] || [],
+        [this.config.activeChartAsset]: (this.chartCandles[this.config.activeChartAsset] || []).slice(-120),
+        ...(this.config.forexConfig?.activeForexAsset
+          ? { [this.config.forexConfig.activeForexAsset]: (this.forexCandles[this.config.forexConfig.activeForexAsset] || []).slice(-120) }
+          : {}),
       },
       trades: listTrades(this.userKey, 100),
       forexPositions: listForexPositions(this.userKey, 80),
@@ -4008,11 +5345,28 @@ export class UserBotRuntime extends EventEmitter {
       diagnostics: this.computeBotDiagnostics(cachedAssets),
       operationalMemory: listOperationalMemory(this.userKey, 60),
       strategyMetrics: getStrategyPerformanceMetrics(this.userKey),
+      catalogEntries: listCatalogEntries(this.userKey, { limit: 80 }),
+      catalogSummary: getCatalogSummary(this.userKey),
       mhiStats: getMhiStats(this.userKey),
+      mhiSnapshot: this.latestMhiStatus ?? null,
       lastBacktestReport: this.lastBacktestReport,
       pendingOpportunity: this.pendingOpportunity,
+      internalEngineStatus: this.applyRuntimeEngineFlags(this.internalEngineStatus),
       appVersion: this.appVersion,
-      syncStatus: this.reconciliation.getStatus(),
+      syncStatus: (() => {
+        const s = this.reconciliation.getStatus();
+        return s;
+      })(),
+      ...(() => {
+        const s = this.reconciliation.getStatus();
+        return {
+          syncSeq: s.seq,
+          syncSessionId: s.sessionId,
+          syncEventId: s.eventId,
+          syncSource: s.source,
+          syncUpdatedAt: s.updatedAt,
+        };
+      })(),
       serverTimestamp: this.client.getServerTimestampSec(),
       serverTimestampMs: this.client.getServerTimestampMs
         ? this.client.getServerTimestampMs()
@@ -4020,7 +5374,32 @@ export class UserBotRuntime extends EventEmitter {
     };
   }
 
+  getCatalogData(filters?: {
+    strategyId?: string;
+    asset?: string;
+    marketCategory?: MarketCategory;
+    timeframeSeconds?: number;
+    category?: CatalogCategory;
+    limit?: number;
+  }): { entries: CatalogEntry[]; summary: CatalogStrategySummary[] } {
+    return {
+      entries: listCatalogEntries(this.userKey, filters),
+      summary: getCatalogSummary(this.userKey, {
+        marketCategory: filters?.marketCategory,
+        timeframeSeconds: filters?.timeframeSeconds,
+      }),
+    };
+  }
+
+  async executeAutoFlowCycleForTest(): Promise<void> {
+    const ctx = this.executionManager.getCurrentRunContext();
+    if (ctx) {
+      await this.runAnalysisCycle(ctx);
+    }
+  }
+
   private emitStateUpdate(): void {
+    this.executionManager.bumpVersion();
     this.emit('stateUpdate', this.getSnapshot());
   }
 
@@ -4054,7 +5433,7 @@ export class BotManager {
 
   hasActiveEngineForUser(
     userKey: string,
-    engine: TradingEngineMode,
+    engine?: MarketType,
     excludeToken?: string,
   ): boolean {
     for (const runtime of this.runtimes.values()) {

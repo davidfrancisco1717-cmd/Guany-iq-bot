@@ -7,42 +7,67 @@
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-    --bg-canvas: #050807;
-    --bg-panel: #0a100e;
-    --bg-surface: #101a16;
-    --accent-primary: #00f5a0;
-    --accent-neon: #00FF88;
-    --accent-secondary: #00bd78;
-    --text-primary: #eaf7f0;
-    --text-secondary: #82958b;
+    /* Dynamic Broker Theme Tokens (IQ Option default before hydration) */
+    --theme-accent-primary: #FF6B1A;
+    --theme-accent-neon: #FF8533;
+    --theme-accent-hover: #FF7E33;
+    --theme-accent-secondary: #D95409;
+    --theme-accent-soft: rgba(255, 107, 26, 0.14);
+    --theme-accent-soft-strong: rgba(255, 107, 26, 0.24);
+    --theme-accent-glow: rgba(255, 107, 26, 0.34);
+    --theme-accent-glow-bg: radial-gradient(ellipse 72% 40% at 50% 0%, rgba(255, 107, 26, 0.12), transparent 72%);
+    --theme-accent-border: rgba(255, 107, 26, 0.50);
+    --theme-accent-border-subtle: rgba(255, 107, 26, 0.24);
+    --theme-border-muted: rgba(155, 114, 88, 0.24);
+    --theme-accent-text: #FF9457;
+    --theme-text-primary: #F7F1EB;
+    --theme-text-secondary: #BCA595;
+    --theme-text-muted: #8F796B;
+    --theme-btn-start: #FF6B1A;
+    --theme-btn-start-text: #FFFFFF;
+    --theme-btn-start-hover: #FF7E33;
+    --theme-btn-stop: #FF4655;
+    --theme-btn-stop-text: #FFFFFF;
+    --theme-bg-canvas: #090604;
+    --theme-bg-panel: #130D09;
+    --theme-bg-surface: #1B130D;
+    --theme-bg-elevated: #241911;
+    --theme-bg-overlay: rgba(16, 11, 7, 0.92);
+
+    --bg-canvas: var(--theme-bg-canvas);
+    --bg-panel: var(--theme-bg-panel);
+    --bg-surface: var(--theme-bg-surface);
+    --accent-primary: var(--theme-accent-primary);
+    --accent-neon: var(--theme-accent-neon);
+    --accent-secondary: var(--theme-accent-secondary);
+    --text-primary: var(--theme-text-primary);
+    --text-secondary: var(--theme-text-secondary);
+    --semantic-win: #00FF91;
     --semantic-loss: #FF4655;
     --semantic-warn: #F5C451;
-    --border-subtle: rgba(85, 125, 105, 0.22);
+    --border-subtle: var(--theme-border-muted);
   }
 
   html,
   body,
   #root {
     min-height: 100%;
-    background: #050807;
+    background-color: var(--theme-bg-canvas);
+    color: var(--theme-text-primary);
+    transition: background-color 0.25s ease, color 0.2s ease;
   }
 
   html {
     font-family: var(--font-sans);
-    color: var(--text-primary);
+    color: var(--theme-text-primary);
     color-scheme: dark;
+    -webkit-text-size-adjust: 100%;
   }
 
   body {
-    background-color: #050807;
-    color: var(--text-primary);
-    overflow-x: hidden;
-    background-image:
-      radial-gradient(ellipse at 72% -18%, rgba(0, 245, 160, 0.10), transparent 42%),
-      radial-gradient(ellipse at 0% 55%, rgba(0, 130, 90, 0.055), transparent 35%),
-      linear-gradient(rgba(255, 255, 255, 0.012) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(255, 255, 255, 0.012) 1px, transparent 1px);
-    background-size: auto, auto, 42px 42px, 42px 42px;
+    background-color: var(--theme-bg-canvas);
+    color: var(--theme-text-primary);
+    overflow-x: clip;
   }
 
   h1,
@@ -66,11 +91,11 @@
   input,
   select,
   textarea {
-    transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease, box-shadow 0.15s ease;
   }
 
-  button:hover:not(:disabled) {
-    filter: brightness(1.06);
+  button {
+    touch-action: manipulation;
   }
 
   button:focus-visible,
@@ -78,40 +103,36 @@
   input:focus-visible,
   select:focus-visible,
   textarea:focus-visible {
-    outline: 2px solid #00f5a0;
+    outline: 2px solid var(--theme-accent-primary);
     outline-offset: 2px;
   }
 }
 
-/* Custom subtle scrollbars for trading terminal */
+/* Custom subtle scrollbars following broker identity */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #050807;
+  background: var(--theme-bg-canvas);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(85, 125, 105, 0.35);
+  background: var(--theme-accent-border-subtle);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 245, 160, 0.45);
+  background: var(--theme-accent-primary);
 }
 
-/* GUANY IQ BOT — FUTURE TERMINAL UI */
+/* GUANY IQ BOT — DYNAMIC BROKER THEME SURFACES */
 header.sticky {
-  background: rgba(5, 10, 8, 0.88) !important;
-  border-color: rgba(0, 245, 160, 0.15) !important;
-  backdrop-filter: blur(22px);
-  box-shadow: 0 8px 35px rgba(0, 0, 0, 0.22);
-}
-
-main {
-  animation: guany-enter 0.32s ease both;
+  background-color: var(--theme-bg-panel) !important;
+  border-color: var(--theme-accent-border-subtle) !important;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.38);
+  transition: background-color 0.25s ease, border-color 0.25s ease;
 }
 
 .dashboard-workspace {
@@ -122,10 +143,12 @@ main {
 .execution-bar,
 .chart-panel,
 .decision-panel {
-  background: linear-gradient(145deg, rgba(13, 23, 18, 0.96), rgba(7, 13, 11, 0.99));
-  border: 1px solid rgba(105, 155, 125, 0.20);
+  background-color: var(--theme-bg-panel);
+  border: 1px solid var(--theme-accent-border-subtle);
   border-radius: 14px;
-  box-shadow: 0 14px 42px rgba(0, 0, 0, 0.22), inset 0 1px rgba(255, 255, 255, 0.025);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  contain: layout style;
+  transition: background-color 0.25s ease, border-color 0.25s ease;
 }
 
 .execution-bar {
@@ -146,39 +169,25 @@ main {
   position: absolute;
   inset: 0 0 auto;
   height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(0, 245, 160, 0.65), transparent);
+  background: linear-gradient(90deg, transparent, var(--theme-accent-primary), transparent);
 }
 
 .chart-panel > div:first-child {
-  background: rgba(4, 10, 7, 0.55);
+  background: var(--theme-bg-panel);
 }
 
 select,
 input:not([type='checkbox']):not([type='radio']):not([type='range']),
 textarea {
-  background-color: #0b1510;
-  border-color: rgba(112, 155, 130, 0.24);
+  background-color: var(--theme-bg-surface);
+  border-color: var(--theme-border-muted);
+  color: var(--theme-text-primary);
   border-radius: 9px;
 }
 
 .execution-bar button {
   border-radius: 9px;
   letter-spacing: 0.01em;
-}
-
-.execution-bar button:first-child {
-  box-shadow: 0 0 20px rgba(0, 245, 160, 0.16);
-}
-
-@keyframes guany-enter {
-  from {
-    opacity: 0;
-    transform: translateY(7px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 @media (max-width: 1023px) {
@@ -208,9 +217,6 @@ textarea {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  main {
-    animation: none;
-  }
   *,
   *::before,
   *::after {
@@ -222,24 +228,23 @@ textarea {
 
 /* GUANY IQ BOT — LOGIN PORTAL ACCENTS */
 .guany-login-canvas {
-  background-color: #020805;
+  background-color: var(--theme-bg-canvas);
   background-image:
-    radial-gradient(ellipse 65% 48% at 24% 46%, rgba(0, 255, 145, 0.09), transparent 62%),
-    radial-gradient(ellipse 50% 45% at 84% 28%, rgba(0, 168, 107, 0.08), transparent 60%),
-    linear-gradient(rgba(0, 255, 145, 0.018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0, 255, 145, 0.018) 1px, transparent 1px);
-  background-size: auto, auto, 48px 48px, 48px 48px;
+    radial-gradient(ellipse 68% 50% at 24% 46%, var(--theme-accent-glow), transparent 62%),
+    radial-gradient(ellipse 52% 46% at 84% 28%, var(--theme-accent-soft), transparent 60%);
+  background-repeat: no-repeat;
+  transition: background-color 0.25s ease;
 }
 
 .guany-login-card {
   position: relative;
-  background: linear-gradient(160deg, rgba(6, 17, 11, 0.9), rgba(3, 10, 7, 0.94));
-  border: 1px solid rgba(0, 255, 145, 0.34);
+  background-color: var(--theme-bg-panel);
+  border: 1px solid var(--theme-accent-border);
   box-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.55),
-    0 0 38px rgba(0, 255, 145, 0.07),
-    inset 0 1px rgba(0, 255, 145, 0.16);
-  backdrop-filter: blur(20px);
+    0 16px 40px rgba(0, 0, 0, 0.5),
+    inset 0 1px var(--theme-accent-border-subtle);
+  contain: layout style;
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
 }
 
 .login-input-bare {
@@ -261,6 +266,7 @@ textarea {
 
 .guany-hud-spin {
   animation: guany-hud-rotate 18s linear infinite;
+  transform-origin: center center;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -270,11 +276,44 @@ textarea {
 }
 
 .guany-auto-panel {
-  background: linear-gradient(155deg, rgba(8, 19, 13, 0.94), rgba(4, 10, 7, 0.98));
-  border: 1px solid rgba(0, 255, 145, 0.22);
-  box-shadow:
-    0 16px 40px rgba(0, 0, 0, 0.38),
-    inset 0 1px rgba(0, 255, 145, 0.08);
+  background: linear-gradient(135deg, var(--theme-bg-panel), rgba(14, 10, 8, 0.95));
+  border: 1px solid var(--theme-accent-border-subtle);
+  border-radius: 18px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.38), 0 0 28px -12px var(--theme-accent-glow);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  contain: layout style;
+  transition: background-color 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.guany-glass-card {
+  position: relative;
+  background: linear-gradient(135deg, rgba(24, 18, 14, 0.92), rgba(12, 9, 7, 0.96));
+  border: 1px solid var(--theme-accent-border-subtle);
+  border-radius: 18px;
+  box-shadow: 0 12px 35px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  transition: border-color 0.25s ease, background 0.25s ease, transform 0.2s ease, box-shadow 0.25s ease;
+  overflow: hidden;
+}
+
+.guany-glass-card:hover {
+  border-color: var(--theme-accent-border);
+  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.45), 0 0 25px -8px var(--theme-accent-glow);
+}
+
+.guany-glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg, var(--theme-accent-border), transparent 45%, rgba(255, 255, 255, 0.04));
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
 }
 
 .guany-config-select {
@@ -284,4 +323,97 @@ textarea {
   box-shadow: none !important;
 }
 
+/* Text selection follows active broker accent */
+::selection {
+  background-color: var(--theme-accent-soft-strong);
+  color: var(--theme-text-primary);
+}
+
+/* MULTIPLE BROKER FUTURISTIC FINTECH UI STYLING */
+.card, .dashboard-card, .panel {
+  position: relative;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 18px);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  transition: border-color 0.25s ease, background 0.25s ease, transform 0.25s ease;
+  overflow: hidden;
+}
+
+.card:hover, .dashboard-card:hover, .panel:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--primary-border);
+}
+
+.card::before, .dashboard-card::before, .panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(135deg, var(--primary-border), transparent 40%, rgba(255, 255, 255, 0.035));
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+.balance-card {
+  padding: 23px;
+  border-color: var(--primary-border);
+  background: linear-gradient(135deg, var(--primary-soft), transparent 65%), var(--bg-card);
+}
+
+.balance-value {
+  font-size: clamp(27px, 6vw, 36px);
+  font-weight: 750;
+  letter-spacing: -1.2px;
+  color: var(--text-main);
+}
+
+.balance-label {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.broker-card {
+  padding: 18px;
+  min-height: 105px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: all 0.25s ease;
+}
+
+.broker-card:hover, .broker-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 20px var(--primary-border);
+}
+
+.broker-card img {
+  max-width: 120px;
+  max-height: 45px;
+  object-fit: contain;
+}
+
+.divider {
+  height: 1px;
+  background: var(--border);
+  margin: 16px 0;
+}
+
+.profit {
+  color: #00e5a0;
+}
+
+.loss {
+  color: #ff5263;
+}
 

@@ -1,10 +1,24 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { AccountMode, BotConfig, BrokerId, TradingEngineMode } from './shared/types.ts';
+
+if (fs.existsSync(path.resolve(process.cwd(), '.env.local'))) {
+  dotenv.config({ path: path.resolve(process.cwd(), '.env.local'), override: false });
+}
+import { getBrokerLabel, normalizeMarketType } from './shared/market.ts';
+import type {
+  AccountMode,
+  BotConfig,
+  BrokerId,
+  CatalogCategory,
+  MarketCategory,
+  MarketType,
+} from './shared/types.ts';
 import {
   decryptSecret,
   deleteSessionByToken,
@@ -17,6 +31,10 @@ import { BotManager, UserBotRuntime } from './server/engine/BotManager.ts';
 import { LOGICA_DO_PRECO_KB } from './server/engine/LogicaDoPrecoKB.ts';
 import { IQOptionClient } from './server/iqoption/IQOptionClient.ts';
 import { QuotexClient } from './server/quotex/QuotexClient.ts';
+import { ExnovaClient } from './server/exnova/ExnovaClient.ts';
+import { PolariumClient } from './server/polarium/PolariumClient.ts';
+import { BullexClient } from './server/bullex/BullexClient.ts';
+import { PocketOptionClient } from './server/pocketoption/PocketOptionClient.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -41,12 +59,33 @@ interface AuthenticatedRequest extends Request {
 }
 
 function parseBrokerId(raw: unknown): BrokerId {
-  return raw === 'QUOTEX' ? 'QUOTEX' : 'IQ_OPTION';
+  if (raw === 'EXNOVA') return 'EXNOVA';
+  if (raw === 'POLARIUM') return 'POLARIUM';
+  if (raw === 'QUOTEX') return 'QUOTEX';
+  if (raw === 'BULLEX') return 'BULLEX';
+  if (raw === 'POCKET_OPTION') return 'POCKET_OPTION';
+  return 'IQ_OPTION';
 }
 
 function createBrokerClient(broker: BrokerId): BrokerClient {
-  return broker === 'QUOTEX' ? new QuotexClient() : new IQOptionClient();
+  switch (broker) {
+    case 'EXNOVA':
+      return new ExnovaClient();
+    case 'POLARIUM':
+      return new PolariumClient();
+    case 'QUOTEX':
+      return new QuotexClient();
+    case 'BULLEX':
+      return new BullexClient();
+    case 'POCKET_OPTION':
+      return new PocketOptionClient();
+    case 'IQ_OPTION':
+    default:
+      return new IQOptionClient();
+  }
 }
+
+
 
 async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime | null> {
   const existing = botManager.getRuntime(rawToken);
@@ -178,7 +217,7 @@ async function bootstrapServer() {
         ssid?: unknown;
       };
       const broker = parseBrokerId(body.broker);
-      const brokerLabel = broker === 'QUOTEX' ? 'Quotex' : 'IQ Option';
+      const brokerLabel = getBrokerLabel(broker);
 
       const directSsid = typeof body.ssid === 'string' ? body.ssid.trim() : '';
       if (directSsid) {
@@ -199,10 +238,28 @@ async function bootstrapServer() {
         return;
       }
 
-      const authRes =
-        broker === 'QUOTEX'
-          ? await QuotexClient.authenticateWithCredentials(email, password)
-          : await IQOptionClient.authenticateWithCredentials(email, password);
+      let authRes;
+      switch (broker) {
+        case 'EXNOVA':
+          authRes = await ExnovaClient.authenticateWithCredentials(email, password);
+          break;
+        case 'POLARIUM':
+          authRes = await PolariumClient.authenticateWithCredentials(email, password);
+          break;
+        case 'QUOTEX':
+          authRes = await QuotexClient.authenticateWithCredentials(email, password);
+          break;
+        case 'BULLEX':
+          authRes = await BullexClient.authenticateWithCredentials(email, password);
+          break;
+        case 'POCKET_OPTION':
+          authRes = await PocketOptionClient.authenticateWithCredentials(email, password);
+          break;
+        case 'IQ_OPTION':
+        default:
+          authRes = await IQOptionClient.authenticateWithCredentials(email, password);
+          break;
+      }
 
       if (authRes.status === '2FA_REQUIRED') {
         res.json({
@@ -255,10 +312,28 @@ async function bootstrapServer() {
         return;
       }
 
-      const verifyRes =
-        broker === 'QUOTEX'
-          ? await QuotexClient.verifyTwoFactor(twoFactorToken, code)
-          : await IQOptionClient.verifyTwoFactor(twoFactorToken, code);
+      let verifyRes;
+      switch (broker) {
+        case 'EXNOVA':
+          verifyRes = await ExnovaClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'POLARIUM':
+          verifyRes = await PolariumClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'QUOTEX':
+          verifyRes = await QuotexClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'BULLEX':
+          verifyRes = await BullexClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'POCKET_OPTION':
+          verifyRes = await PocketOptionClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'IQ_OPTION':
+        default:
+          verifyRes = await IQOptionClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+      }
 
       if (verifyRes.status !== 'SUCCESS' || !verifyRes.ssid) {
         res.status(401).json({
@@ -355,41 +430,73 @@ async function bootstrapServer() {
     }
   });
 
-  app.post('/api/bot/control', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/market/select', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
-      const body = (req.body || {}) as { action?: unknown; engine?: unknown };
-      const action = String(body.action || '');
-      const engine: TradingEngineMode =
-        body.engine === 'FOREX_CFD'
-          ? 'FOREX_CFD'
-          : body.engine === 'BINARY'
-            ? 'BINARY'
-            : (req.runtime!.getSnapshot().config.tradingMode ?? 'BINARY');
+      const body = (req.body || {}) as { market?: unknown };
+      const controlNotice = req.runtime!.selectMarket(body.market);
+      res.json({
+        ...req.runtime!.getSnapshot(),
+        controlNotice,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+        snapshot: req.runtime!.getSnapshot(),
+      });
+    }
+  });
 
-      if (action === 'emergency_stop') {
-        req.runtime!.emergencyStop();
-      } else if (engine === 'FOREX_CFD') {
-        if (action === 'start') req.runtime!.startForexBot();
-        else if (action === 'pause') req.runtime!.pauseForexBot();
-        else if (action === 'stop') req.runtime!.stopForexBot();
-        else {
-          res.status(400).json({ error: 'Comando de controlo inválido.' });
-          return;
-        }
-      } else {
-        if (action === 'start') req.runtime!.startBot();
-        else if (action === 'pause') req.runtime!.pauseBot();
-        else if (action === 'stop') req.runtime!.stopBot();
-        else {
-          res.status(400).json({ error: 'Comando de controlo inválido.' });
-          return;
-        }
+  app.post('/api/bot/control', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { action?: unknown; market?: unknown; engine?: unknown };
+      const action = String(body.action || '');
+      if (
+        action !== 'start' &&
+        action !== 'pause' &&
+        action !== 'stop' &&
+        action !== 'emergency_stop'
+      ) {
+        res.status(400).json({
+          error: 'Comando de controlo inválido.',
+          snapshot: req.runtime!.getSnapshot(),
+        });
+        return;
       }
-      res.json(req.runtime!.getSnapshot());
+
+      const rawMarket = body.market !== undefined ? body.market : body.engine;
+      let requestedMarket: MarketType | undefined;
+      if (rawMarket !== undefined && rawMarket !== null && rawMarket !== '') {
+        if (rawMarket !== 'BINARY' && rawMarket !== 'FOREX' && rawMarket !== 'FOREX_CFD') {
+          res.status(400).json({
+            error: 'Mercado inválido. Apenas BINARY e FOREX são permitidos.',
+            snapshot: req.runtime!.getSnapshot(),
+          });
+          return;
+        }
+        requestedMarket = normalizeMarketType(rawMarket);
+      }
+
+      const controlNotice = await req.runtime!.controlExecution(action, requestedMarket);
+      const snapshot = {
+        ...req.runtime!.getSnapshot(),
+        controlNotice,
+      };
+
+      if (controlNotice.outcome === 'ERROR') {
+        res.status(400).json({
+          error: controlNotice.message,
+          snapshot,
+        });
+        return;
+      }
+
+      res.json(snapshot);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes('MOTOR JÁ EM EXECUÇÃO') ? 409 : 400;
-      res.status(status).json({ error: msg });
+      res.status(400).json({
+        error: msg,
+        snapshot: req.runtime!.getSnapshot(),
+      });
     }
   });
 
@@ -440,20 +547,18 @@ async function bootstrapServer() {
 
   app.post('/api/market/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const body = (req.body || {}) as { asset?: unknown; engine?: unknown };
-      const engine: TradingEngineMode =
-        body.engine === 'FOREX_CFD'
-          ? 'FOREX_CFD'
-          : body.engine === 'BINARY'
-            ? 'BINARY'
-            : (req.runtime!.getSnapshot().config.tradingMode ?? 'BINARY');
+      const body = (req.body || {}) as { asset?: unknown; market?: unknown; engine?: unknown };
       const snap = req.runtime!.getSnapshot();
+      const engine: MarketType = normalizeMarketType(
+        body.market ?? body.engine,
+        snap.selectedMarket ?? 'BINARY',
+      );
       const asset = typeof body.asset === 'string' && body.asset.trim()
         ? body.asset.trim()
-        : engine === 'FOREX_CFD'
+        : engine === 'FOREX'
           ? (snap.config.forexConfig?.activeForexAsset || 'EURUSD')
           : snap.config.activeChartAsset;
-      if (engine === 'FOREX_CFD') {
+      if (engine === 'FOREX') {
         await req.runtime!.primeForexCandles(asset);
       } else {
         await req.runtime!.primeChartCandles(asset);
@@ -470,6 +575,44 @@ async function bootstrapServer() {
 
   app.get('/api/logic/stats', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ stats: getPatternPerformanceStats(req.runtime!.userKey) });
+  });
+
+  app.get('/api/catalog', requireAuth, (req: AuthenticatedRequest, res) => {
+    const strategyId =
+      typeof req.query.strategyId === 'string' && req.query.strategyId.trim()
+        ? req.query.strategyId.trim()
+        : undefined;
+    const asset =
+      typeof req.query.asset === 'string' && req.query.asset.trim()
+        ? req.query.asset.trim()
+        : undefined;
+    const marketCategory =
+      req.query.marketCategory === 'MERCADO_ABERTO' || req.query.marketCategory === 'OTC'
+        ? (req.query.marketCategory as MarketCategory)
+        : undefined;
+    const timeframeSeconds =
+      req.query.timeframeSeconds !== undefined && Number.isFinite(Number(req.query.timeframeSeconds))
+        ? Number(req.query.timeframeSeconds)
+        : undefined;
+    const category =
+      typeof req.query.category === 'string' && req.query.category.trim()
+        ? (req.query.category.trim() as CatalogCategory)
+        : undefined;
+    const limit =
+      req.query.limit !== undefined && Number.isFinite(Number(req.query.limit))
+        ? Number(req.query.limit)
+        : undefined;
+
+    res.json(
+      req.runtime!.getCatalogData({
+        strategyId,
+        asset,
+        marketCategory,
+        timeframeSeconds,
+        category,
+        limit,
+      }),
+    );
   });
 
   app.post('/api/backtest/run', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -584,11 +727,47 @@ async function bootstrapServer() {
       return;
     }
 
+    let isAlive = true;
+    ws.on('pong', () => {
+      isAlive = true;
+    });
+
     const sendPayload = (type: string, data: unknown) => {
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type, data }));
       }
     };
+
+    ws.on('message', (raw) => {
+      isAlive = true;
+      try {
+        const parsed = JSON.parse(String(raw)) as { type?: string };
+        if (parsed.type === 'ping') {
+          sendPayload('pong', {
+            serverTimestampMs: Date.now(),
+            stateVersion: runtime.executionManager.getStateVersion(),
+            operationalState: runtime.executionManager.getOperationalState(),
+            selectedMarket: runtime.executionManager.getSelectedMarket(),
+          });
+        }
+      } catch {
+        // ignore non-json client frames
+      }
+    });
+
+    const heartbeatTimer = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return;
+      if (!isAlive) {
+        ws.terminate();
+        return;
+      }
+      isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }, 15_000);
 
     sendPayload('snapshot', runtime.getSnapshot());
     if (runtime.client.getConnectionStatus() === 'CONNECTED') {
@@ -602,6 +781,7 @@ async function bootstrapServer() {
     runtime.on('candleUpdate', onCandle);
 
     ws.on('close', () => {
+      clearInterval(heartbeatTimer);
       runtime.off('stateUpdate', onState);
       runtime.off('candleUpdate', onCandle);
     });

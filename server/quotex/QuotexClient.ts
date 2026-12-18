@@ -202,7 +202,7 @@ function inferCategory(assetName: string): AssetMarketInfo['category'] {
 
 export class QuotexClient extends EventEmitter implements BrokerClient {
   readonly brokerId: BrokerId = 'QUOTEX';
-  readonly brokerLabel = 'Quotex';
+  readonly brokerLabel: string = 'Quotex';
 
   private ws: WebSocket | null = null;
   private sessionToken: string | null = null;

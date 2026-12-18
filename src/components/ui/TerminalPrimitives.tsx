@@ -40,16 +40,16 @@ export function KpiCard({
       ? 'text-[#FF4655]'
       : tone === 'warning'
       ? 'text-[#F5C451]'
-      : 'text-[#EAF7F0]';
+      : 'text-[var(--theme-text-primary)]';
 
   return (
     <div className="terminal-panel p-3.5 sm:p-4 flex flex-col justify-between min-w-0">
-      <p className="text-xs text-[#82958B] truncate">{label}</p>
+      <p className="text-xs text-[var(--theme-text-secondary)] truncate">{label}</p>
       <p className={`font-mono text-lg sm:text-xl font-bold mt-1.5 tabular-nums truncate ${valueColor}`}>
         {value}
       </p>
       {detail && (
-        <p className="font-mono text-[11px] text-[#82958B] mt-1 tabular-nums truncate" title={detail}>
+        <p className="font-mono text-[11px] text-[var(--theme-text-secondary)] mt-1 tabular-nums truncate" title={detail}>
           {detail}
         </p>
       )}
@@ -106,7 +106,7 @@ export function StatusIndicator({
       ? 'text-[#FF4655]'
       : tone === 'yellow'
       ? 'text-[#F5C451]'
-      : 'text-[#82958B]';
+      : 'text-[var(--theme-text-secondary)]';
 
   const dotColor =
     tone === 'green'
@@ -115,7 +115,7 @@ export function StatusIndicator({
       ? 'bg-[#FF4655]'
       : tone === 'yellow'
       ? 'bg-[#F5C451]'
-      : 'bg-[#82958B]';
+      : 'bg-[var(--theme-text-muted)]';
 
   return (
     <span className={`inline-flex items-center gap-2 text-xs font-medium whitespace-nowrap ${textColor}`}>
@@ -140,9 +140,9 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="bg-[#0B1510]/70 border border-[rgba(105,155,125,0.2)] rounded-xl px-5 py-7 text-center space-y-2">
-      <p className="font-display text-sm font-semibold text-[#EAF7F0]">{title}</p>
-      <p className="text-xs text-[#82958B] max-w-md mx-auto leading-relaxed">{description}</p>
+    <div className="bg-[var(--theme-bg-surface)]/80 border border-[var(--theme-border-muted)] rounded-xl px-5 py-7 text-center space-y-2">
+      <p className="font-display text-sm font-semibold text-[var(--theme-text-primary)]">{title}</p>
+      <p className="text-xs text-[var(--theme-text-secondary)] max-w-md mx-auto leading-relaxed">{description}</p>
       {action && <div className="pt-2">{action}</div>}
     </div>
   );
@@ -165,7 +165,7 @@ export function CollapsiblePanel({
 
   return (
     <section className="terminal-panel overflow-hidden">
-      <div className="px-4 py-3 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-b border-[rgba(85,125,105,0.2)]">
+      <div className="px-4 py-3 sm:px-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)]">
         <button
           type="button"
           onClick={() => setOpen((prev) => !prev)}
@@ -173,16 +173,16 @@ export function CollapsiblePanel({
           className="flex items-center gap-2.5 text-left min-w-0 flex-1 min-h-[38px]"
         >
           {open ? (
-            <ChevronUp className="w-4 h-4 text-[#00F5A0] shrink-0" />
+            <ChevronUp className="w-4 h-4 text-[var(--theme-accent-neon)] shrink-0" />
           ) : (
-            <ChevronDown className="w-4 h-4 text-[#82958B] shrink-0" />
+            <ChevronDown className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
           )}
           <div className="min-w-0">
-            <h3 className="font-display text-sm font-semibold text-[#EAF7F0] truncate">
+            <h3 className="font-display text-sm font-semibold text-[var(--theme-text-primary)] truncate">
               {title}
             </h3>
             {subtitle && (
-              <p className="text-xs text-[#82958B] truncate mt-0.5">{subtitle}</p>
+              <p className="text-xs text-[var(--theme-text-secondary)] truncate mt-0.5">{subtitle}</p>
             )}
           </div>
         </button>

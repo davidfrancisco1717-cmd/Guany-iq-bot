@@ -10,156 +10,8 @@ import type {
   StrategyCandidateResult,
   StrategyId,
   TradeDirection,
-  WyckoffEvent,
-  WyckoffPhase,
-  WyckoffSnapshot,
 } from '../../shared/types.ts';
 import { formatTimeframeLabel } from './MhiStrategy.ts';
-
-export function evaluateWyckoff(params: {
-  candles: Candle[];
-  priceAction: PriceActionSnapshot;
-  atr: number;
-}): WyckoffSnapshot {
-  const { candles, priceAction, atr } = params;
-  if (candles.length < 25) {
-    return {
-      phase: 'INDEFINIDO',
-      phaseLabel: 'Indefinido',
-      event: 'NENHUM',
-      eventLabel: 'Sem evento Wyckoff claro',
-      rangeHigh: null,
-      rangeLow: null,
-      bias: 'NEUTRO',
-      volumeConfirmed: false,
-      summary: 'Velas insuficientes para classificação de fases Wyckoff.',
-    };
-  }
-
-  const recent = candles.slice(-24);
-  const prior = candles.slice(-45, -18);
-  const last = recent[recent.length - 1];
-  const prev = recent[recent.length - 2];
-
-  const baseWindow = recent.slice(0, -3);
-  const rangeHigh = Math.max(...baseWindow.map((c) => c.max));
-  const rangeLow = Math.min(...baseWindow.map((c) => c.min));
-  const rangeSpan = Math.max(rangeHigh - rangeLow, atr * 0.5, 1e-9);
-
-  const priorMean =
-    prior.length > 0 ? prior.reduce((s, c) => s + c.close, 0) / prior.length : rangeLow;
-  const recentMean = baseWindow.reduce((s, c) => s + c.close, 0) / Math.max(1, baseWindow.length);
-  const cameFromDowntrend = priorMean > recentMean + atr * 0.4;
-  const cameFromUptrend = priorMean < recentMean - atr * 0.4;
-
-  const avgVol =
-    recent.slice(0, -1).reduce((s, c) => s + (c.volume > 0 ? c.volume : 0), 0) /
-    Math.max(1, recent.length - 1);
-  const volumeConfirmed = avgVol > 0 && last.volume >= avgVol * 1.15;
-
-  const body = Math.abs(last.close - last.open);
-  const candleSpan = Math.max(last.max - last.min, 1e-9);
-  const bullCandle = last.close > last.open && body / candleSpan >= 0.42;
-  const bearCandle = last.close < last.open && body / candleSpan >= 0.42;
-
-  let phase: WyckoffPhase = 'INDEFINIDO';
-  if (priceAction.marketState === 'TENDÊNCIA DE ALTA') {
-    phase = 'TENDENCIA_MARKUP';
-  } else if (priceAction.marketState === 'TENDÊNCIA DE BAIXA') {
-    phase = 'TENDENCIA_MARKDOWN';
-  } else if (cameFromDowntrend) {
-    phase = 'ACUMULACAO';
-  } else if (cameFromUptrend) {
-    phase = 'DISTRIBUICAO';
-  } else {
-    phase = priceAction.rangePositionPercent <= 50 ? 'ACUMULACAO' : 'DISTRIBUICAO';
-  }
-
-  let event: WyckoffEvent = 'NENHUM';
-  let bias: WyckoffSnapshot['bias'] = 'NEUTRO';
-
-  // Spring: wick sweeps below rangeLow & closes back inside/above
-  if (
-    (last.min < rangeLow - atr * 0.05 || prev.min < rangeLow - atr * 0.05) &&
-    last.close > rangeLow &&
-    bullCandle
-  ) {
-    event = 'SPRING';
-    bias = 'ALTA';
-    if (phase !== 'TENDENCIA_MARKUP') phase = 'ACUMULACAO';
-  } else if (
-    // Upthrust: wick sweeps above rangeHigh & closes back inside/below
-    (last.max > rangeHigh + atr * 0.05 || prev.max > rangeHigh + atr * 0.05) &&
-    last.close < rangeHigh &&
-    bearCandle
-  ) {
-    event = 'UPTHRUST';
-    bias = 'BAIXA';
-    if (phase !== 'TENDENCIA_MARKDOWN') phase = 'DISTRIBUICAO';
-  } else if (
-    // Sign of Strength (SOS): clean close above rangeHigh
-    last.close > rangeHigh &&
-    bullCandle &&
-    body >= atr * 0.5
-  ) {
-    event = 'SOS';
-    bias = 'ALTA';
-    phase = 'TENDENCIA_MARKUP';
-  } else if (
-    // Sign of Weakness (SOW): clean close below rangeLow
-    last.close < rangeLow &&
-    bearCandle &&
-    body >= atr * 0.5
-  ) {
-    event = 'SOW';
-    bias = 'BAIXA';
-    phase = 'TENDENCIA_MARKDOWN';
-  } else if (
-    // Secondary Test near range extreme
-    Math.abs(last.min - rangeLow) <= rangeSpan * 0.18 &&
-    bullCandle &&
-    phase === 'ACUMULACAO'
-  ) {
-    event = 'TEST';
-    bias = 'ALTA';
-  } else if (
-    Math.abs(last.max - rangeHigh) <= rangeSpan * 0.18 &&
-    bearCandle &&
-    phase === 'DISTRIBUICAO'
-  ) {
-    event = 'TEST';
-    bias = 'BAIXA';
-  }
-
-  const phaseLabels: Record<WyckoffPhase, string> = {
-    ACUMULACAO: 'Fase de Acumulação (Wyckoff)',
-    DISTRIBUICAO: 'Fase de Distribuição (Wyckoff)',
-    TENDENCIA_MARKUP: 'Fase de Alta / Markup (Wyckoff)',
-    TENDENCIA_MARKDOWN: 'Fase de Baixa / Markdown (Wyckoff)',
-    INDEFINIDO: 'Transição / Sem fase Wyckoff definida',
-  };
-
-  const eventLabels: Record<WyckoffEvent, string> = {
-    SPRING: 'Spring (captura de liquidez inferior e rejeição)',
-    UPTHRUST: 'Upthrust (captura de liquidez superior e rejeição)',
-    SOS: 'SOS — Sign of Strength (rompimento comprador)',
-    SOW: 'SOW — Sign of Weakness (rompimento vendedor)',
-    TEST: 'Teste secundário na extremidade da estrutura',
-    NENHUM: 'Sem evento de gatilho Wyckoff no fecho atual',
-  };
-
-  return {
-    phase,
-    phaseLabel: phaseLabels[phase],
-    event,
-    eventLabel: eventLabels[event],
-    rangeHigh,
-    rangeLow,
-    bias,
-    volumeConfirmed,
-    summary: `${phaseLabels[phase]} · ${eventLabels[event]}${volumeConfirmed ? ' · Volume confirmado' : ''}`,
-  };
-}
 
 export function evaluateAllStrategies(params: {
   candles: Candle[];
@@ -169,7 +21,6 @@ export function evaluateAllStrategies(params: {
   indicators: IndicatorSnapshot;
   commandCandle: CommandCandleAnalysis;
   logicaDoPreco: LogicaDoPrecoSnapshot;
-  wyckoff: WyckoffSnapshot;
   mhi: MhiSnapshot;
   dataFresh: boolean;
   minConfidence: number;
@@ -195,7 +46,6 @@ export function evaluateAllStrategies(params: {
     indicators,
     commandCandle,
     logicaDoPreco,
-    wyckoff,
     mhi,
     dataFresh,
     minConfidence,
@@ -379,206 +229,37 @@ export function evaluateAllStrategies(params: {
     });
   }
 
-  // 5. SMC_ESTRUTURA_LIQUIDEZ (inclui módulo avançado de Price Action)
+  // 5. PRICE_ACTION (módulo Price Action puro em velas fechadas e S&R — sem SMC ou Wyckoff)
   {
-    const smcExpOk = longHorizonModuleCompatible && (paReport ? paReport.expirationCompatible : true);
-    const smcValid =
+    const paExpOk = longHorizonModuleCompatible && (paReport ? paReport.expirationCompatible : true);
+    const paValid =
       dataFresh &&
       volOk &&
       !marketHazardBlocked &&
-      smcExpOk &&
+      paExpOk &&
       (priceActionDirection === 'CALL' || priceActionDirection === 'PUT') &&
       (paReport ? paReport.approved : priceActionScore >= minConfidence);
-    const bullSignals =
-      (priceAction.bosDirection === 'ALTA' || priceAction.chochDirection === 'ALTA') &&
-      priceAction.candleReading.bias === 'ALTA';
-    const bearSignals =
-      (priceAction.bosDirection === 'BAIXA' || priceAction.chochDirection === 'BAIXA') &&
-      priceAction.candleReading.bias === 'BAIXA';
-    const dir: TradeDirection | 'AGUARDAR' = smcValid
-      ? priceActionDirection
-      : bullSignals && !bearSignals
-        ? 'CALL'
-        : bearSignals && !bullSignals
-          ? 'PUT'
-          : 'AGUARDAR';
     candidates.push({
-      strategyId: 'SMC_ESTRUTURA_LIQUIDEZ',
-      strategyName: 'Price Action & Estrutura SMC',
-      direction: smcValid ? dir : 'AGUARDAR',
+      strategyId: 'PRICE_ACTION',
+      strategyName: 'Price Action',
+      direction: paValid ? priceActionDirection : 'AGUARDAR',
       confidenceScore: priceActionScore,
-      valid: smcValid,
-      expirationCompatible: smcExpOk,
+      valid: paValid,
+      expirationCompatible: paExpOk,
       suggestedDurationMinutes: durationMinutes,
       identification: paReport
         ? `${paReport.triggerGroup} · ${paReport.patternIdentified}`
-        : `${priceAction.marketState} (${priceAction.structureTag}) · Sweep: ${priceAction.liquiditySweepDetected}`,
+        : `${priceAction.marketState} (${priceAction.structureTag})`,
       confirmation: paReport ? paReport.zoneAnalyzed : priceAction.explanation.testedZone,
-      entryCriteria: 'Filtros de mercado limpos + zona S&R/POI + gatilho fechado (Rejeição, Comando ou Rompimento).',
-      invalidationCriteria: paReport?.holdReason || 'Liquidez contrária imediata ou falso rompimento.',
-      riskNote: `Zona ${priceAction.premiumDiscountZone} (${priceAction.rangePositionPercent}%)`,
+      entryCriteria: 'Filtros de mercado limpos + zona S&R + gatilho fechado (Rejeição, Comando ou Rompimento).',
+      invalidationCriteria: paReport?.holdReason || 'Zona contrária imediata ou falso rompimento.',
+      riskNote: `Posição no range (${priceAction.rangePositionPercent}%)`,
       reason: paReport ? paReport.technicalReason : priceAction.explanation.decisionSummary,
       confirmCount: priceAction.decisionChecks.filter((c) => c.passed).length,
     });
   }
 
-  // 6. ROMPIMENTO_RETESTE
-  {
-    const breakoutTriggerConfirmed =
-      paReport?.triggerGroup === 'ROMPIMENTO_CONTINUIDADE' ||
-      (priceAction.retestDetected &&
-        !priceAction.fakeoutDetected &&
-        (priceAction.bosDirection !== 'NENHUM' || priceAction.trendlineState !== 'SEM LINHA CLARA') &&
-        priceAction.candleReading.bias !== 'NEUTRO');
-    const brDir: TradeDirection | 'AGUARDAR' = breakoutTriggerConfirmed
-      ? priceAction.candleReading.bias === 'ALTA'
-        ? 'CALL'
-        : priceAction.candleReading.bias === 'BAIXA'
-          ? 'PUT'
-          : 'AGUARDAR'
-      : 'AGUARDAR';
-    const alignedWithStruct =
-      (brDir === 'CALL' && priceAction.marketState !== 'TENDÊNCIA DE BAIXA') ||
-      (brDir === 'PUT' && priceAction.marketState !== 'TENDÊNCIA DE ALTA');
-    const score =
-      breakoutTriggerConfirmed && alignedWithStruct && !priceAction.fakeoutDetected
-        ? Math.min(94, Math.max(72, priceActionScore))
-        : 40;
-    const valid =
-      dataFresh &&
-      volOk &&
-      !marketHazardBlocked &&
-      !priceAction.fakeoutDetected &&
-      longHorizonModuleCompatible &&
-      breakoutTriggerConfirmed &&
-      brDir !== 'AGUARDAR' &&
-      alignedWithStruct &&
-      score >= Math.min(minConfidence, 72);
-    candidates.push({
-      strategyId: 'ROMPIMENTO_RETESTE',
-      strategyName: 'Rompimento & Reteste',
-      direction: valid ? brDir : 'AGUARDAR',
-      confidenceScore: score,
-      valid,
-      expirationCompatible: longHorizonModuleCompatible,
-      suggestedDurationMinutes: durationMinutes,
-      identification: `Reteste: ${priceAction.retestDetected ? 'Sim' : 'Não'} · BOS: ${priceAction.bosDirection}`,
-      confirmation: `${priceAction.candleReading.name} após rompimento confirmado`,
-      entryCriteria: 'Fechamento confirmado fora da zona S&R ou reteste limpo com continuidade.',
-      invalidationCriteria: 'Falso rompimento com retorno fechado para dentro da zona anterior.',
-      riskNote: `Espaço livre e volatilidade ${indicators.volatilityState}`,
-      reason: priceAction.fakeoutDetected
-        ? 'Falso rompimento detetado — entrada em rompimento bloqueada por segurança.'
-        : valid
-          ? `Rompimento e continuidade validado em ${brDir} (${priceAction.candleReading.name}).`
-          : 'Sem sequência completa de rompimento fechado + reteste/continuidade.',
-      confirmCount: valid ? 4 : 1,
-    });
-  }
-
-  // 7. TENDENCIA_CONFIRMACAO
-  {
-    const upTrend =
-      priceAction.marketState === 'TENDÊNCIA DE ALTA' &&
-      indicators.ema9 > indicators.ema21 &&
-      indicators.macdHistogram > 0 &&
-      indicators.rsi14 >= 45 &&
-      indicators.rsi14 <= 72 &&
-      priceAction.candleReading.bias === 'ALTA' &&
-      !priceAction.candleReading.momentumNote.includes('exaustão');
-    const downTrend =
-      priceAction.marketState === 'TENDÊNCIA DE BAIXA' &&
-      indicators.ema9 < indicators.ema21 &&
-      indicators.macdHistogram < 0 &&
-      indicators.rsi14 <= 55 &&
-      indicators.rsi14 >= 28 &&
-      priceAction.candleReading.bias === 'BAIXA' &&
-      !priceAction.candleReading.momentumNote.includes('exaustão');
-
-    const tDir: TradeDirection | 'AGUARDAR' = upTrend ? 'CALL' : downTrend ? 'PUT' : 'AGUARDAR';
-    let tScore = 35;
-    let tConfirmCount = 0;
-    if (upTrend || downTrend) {
-      tConfirmCount = 4;
-      tScore = 76;
-      if (priceAction.bosDirection !== 'NENHUM') {
-        tScore += 8;
-        tConfirmCount += 1;
-      }
-      if (priceAction.candleReading.bodyPercent >= 58) {
-        tScore += 6;
-        tConfirmCount += 1;
-      }
-      if (commandCandle.commandCandleDetected && commandCandle.identifiedDirection === tDir) {
-        tScore += 6;
-      }
-      tScore = Math.min(95, tScore);
-    }
-    const valid =
-      dataFresh &&
-      volOk &&
-      longHorizonModuleCompatible &&
-      !finalRateBlocking &&
-      tDir !== 'AGUARDAR' &&
-      tScore >= minConfidence;
-    candidates.push({
-      strategyId: 'TENDENCIA_CONFIRMACAO',
-      strategyName: 'Tendência & Confirmação',
-      direction: valid ? tDir : 'AGUARDAR',
-      confidenceScore: tScore,
-      valid,
-      expirationCompatible: longHorizonModuleCompatible,
-      suggestedDurationMinutes: durationMinutes,
-      identification: `${priceAction.marketState} (${priceAction.structureTag}) · EMA9/21 + MACD + RSI(${indicators.rsi14.toFixed(1)})`,
-      confirmation: `${priceAction.candleReading.name} (${priceAction.candleReading.bodyPercent}% corpo)`,
-      entryCriteria: 'Tendência estrutural alinhada a EMA9>EMA21 (ou <), MACD favorável e vela impulsiva sem exaustão.',
-      invalidationCriteria: 'Sobrecompra/sobrevenda extrema, exaustão de pavio ou vela contra a tendência.',
-      riskNote: `RSI ${indicators.rsi14.toFixed(1)} · Volatilidade ${indicators.volatilityState}`,
-      reason: valid
-        ? `Tendência ${indicators.trend} confirmada por estrutura (${priceAction.structureTag}), EMAs, MACD e fecho de vela em ${tDir}.`
-        : 'Tendência ou indicadores auxiliares sem alinhamento completo para entrada.',
-      confirmCount: tConfirmCount,
-    });
-  }
-
-  // 8. WYCKOFF
-  {
-    const wBiasDir: TradeDirection | 'AGUARDAR' =
-      wyckoff.bias === 'ALTA' ? 'CALL' : wyckoff.bias === 'BAIXA' ? 'PUT' : 'AGUARDAR';
-    const wAligned =
-      wyckoff.event !== 'NENHUM' &&
-      wBiasDir !== 'AGUARDAR' &&
-      ((wBiasDir === 'CALL' && priceAction.candleReading.bias === 'ALTA') ||
-        (wBiasDir === 'PUT' && priceAction.candleReading.bias === 'BAIXA'));
-    let wScore = wAligned ? 74 : wyckoff.event !== 'NENHUM' ? 56 : 25;
-    if (wAligned && (wyckoff.event === 'SPRING' || wyckoff.event === 'UPTHRUST')) wScore += 10;
-    if (wAligned && wyckoff.volumeConfirmed) wScore += 8;
-    wScore = Math.min(96, wScore);
-    const valid =
-      dataFresh &&
-      volOk &&
-      longHorizonModuleCompatible &&
-      wAligned &&
-      wScore >= minConfidence;
-    candidates.push({
-      strategyId: 'WYCKOFF',
-      strategyName: 'Leitura Wyckoff',
-      direction: valid ? wBiasDir : 'AGUARDAR',
-      confidenceScore: wScore,
-      valid,
-      expirationCompatible: longHorizonModuleCompatible,
-      suggestedDurationMinutes: durationMinutes,
-      identification: wyckoff.summary,
-      confirmation: `${wyckoff.eventLabel} + ${priceAction.candleReading.name}`,
-      entryCriteria: 'Spring/Test em Acumulação (CALL) ou Upthrust/Test em Distribuição (PUT) ou SOS/SOW com força.',
-      invalidationCriteria: 'Retorno sem rejeição ou volume ausente contra estrutura dominante.',
-      riskNote: `Range Wyckoff: ${wyckoff.rangeLow?.toFixed(5) ?? '—'} a ${wyckoff.rangeHigh?.toFixed(5) ?? '—'}`,
-      reason: valid ? `${wyckoff.summary} confirmado em ${wBiasDir}.` : wyckoff.summary,
-      confirmCount: valid ? (wyckoff.volumeConfirmed ? 4 : 3) : 1,
-    });
-  }
-
-  // 9. MHI — Método da Hora de Início (integrado dentro de A Lógica do Preço e validado contra a expiração fixa)
+  // 6. MHI — Método da Hora de Início (integrado dentro de A Lógica do Preço e validado contra a expiração fixa)
   {
     const mhiExpOk = shortTermModuleCompatible;
     const mhiValid =
@@ -666,7 +347,7 @@ export function evaluateAllStrategies(params: {
 
     const moduleConfirmations: string[] = [];
     for (const mod of candidates) {
-      if (mod.strategyId === 'SMC_ESTRUTURA_LIQUIDEZ') continue;
+      if (mod.strategyId === 'PRICE_ACTION') continue;
       if (mod.valid && (!refDir || mod.direction === refDir)) {
         moduleConfirmations.push(`${mod.strategyName} (${mod.direction} · ${mod.confidenceScore}/100)`);
       }
@@ -739,36 +420,32 @@ export function evaluateAllStrategies(params: {
     },
     {
       step: 2,
-      question: '2. A estrutura do mercado e fase Wyckoff estão definidas?',
-      answer: `${priceAction.marketState} (${priceAction.structureTag}) · ${wyckoff.phaseLabel}`,
+      question: '2. O ciclo de A Lógica do Preço e a tendência estão definidos?',
+      answer: `${priceAction.marketState} (${priceAction.structureTag}) · ${logicaDoPreco.marketCycleLabel}`,
       passed:
         priceAction.marketState !== 'CONSOLIDAÇÃO' ||
-        wyckoff.event !== 'NENHUM' ||
         logicaDoPreco.marketCycle !== 'ACUMULADO_DOJI',
     },
     {
       step: 3,
-      question: '3. O preço está numa zona estratégica (POI/OB/FVG/Lote)?',
+      question: '3. O preço está numa zona de Suporte/Resistência ou Lote?',
       answer: priceAction.explanation.testedZone,
       passed:
-        priceAction.orderBlocks.length > 0 ||
-        priceAction.fairValueGaps.length > 0 ||
         priceAction.keyZones.length > 0 ||
         logicaDoPreco.activeLots.length > 0,
     },
     {
       step: 4,
-      question: '4. Há leitura ou captura de liquidez (Sweep / Spring / Upthrust / Pavios)?',
-      answer:
-        wyckoff.event !== 'NENHUM'
-          ? wyckoff.eventLabel
-          : priceAction.liquiditySweepDetected !== 'NENHUM'
-            ? `Sweep ${priceAction.liquiditySweepDetected}`
-            : `BSL ${priceAction.nearestBSL?.toFixed(5) ?? 'N/D'} / SSL ${priceAction.nearestSSL?.toFixed(5) ?? 'N/D'}`,
+      question: '4. Há rejeição de pavios, defesas ou falso rompimento?',
+      answer: priceAction.fakeoutDetected
+        ? 'Falso rompimento com rejeição em S&R'
+        : logicaDoPreco.pendingWickLiquidity.length > 0
+          ? `${logicaDoPreco.pendingWickLiquidity.length} pavio(s) e defesas em análise`
+          : `Resistência ${priceAction.nearestBSL?.toFixed(5) ?? 'N/D'} / Suporte ${priceAction.nearestSSL?.toFixed(5) ?? 'N/D'}`,
       passed:
-        priceAction.liquiditySweepDetected !== 'NENHUM' ||
-        wyckoff.event !== 'NENHUM' ||
-        logicaDoPreco.pendingWickLiquidity.length > 0,
+        priceAction.fakeoutDetected ||
+        logicaDoPreco.pendingWickLiquidity.length > 0 ||
+        logicaDoPreco.buyerDefenses.length + logicaDoPreco.sellerDefenses.length > 0,
     },
     {
       step: 5,
