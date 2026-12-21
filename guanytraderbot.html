@@ -1,0 +1,2599 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GUANY IQ BOT — Robô de Operações com Inteligência Artificial</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
+    :root {
+      --bg: #030712;
+      --card-bg: linear-gradient(145deg, rgba(13, 28, 58, 0.8), rgba(6, 13, 28, 0.94));
+      --card-bg-solid: linear-gradient(160deg, rgba(12, 28, 60, 0.88), rgba(4, 10, 24, 0.96));
+      --border: rgba(56, 139, 253, 0.28);
+      --border-hover: rgba(59, 130, 246, 0.85);
+      --blue: #2563eb;
+      --blue-bright: #1d8cf8;
+      --cyan: #38bdf8;
+      --grad: linear-gradient(135deg, #1e90ff 0%, #0051ff 100%);
+      --grad-text: linear-gradient(90deg, #60a5fa 0%, #1d8cf8 55%, #2563eb 100%);
+      --white: #ffffff;
+      --soft: #cbd5e1;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+
+    body {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      background: var(--bg);
+      color: var(--white);
+      min-height: 100vh;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .bg-grid {
+      position: fixed; inset: 0; z-index: -1; pointer-events: none;
+      background-image:
+        radial-gradient(circle at 50% 0%, rgba(29, 140, 248, 0.18), transparent 45%),
+        radial-gradient(circle at 85% 55%, rgba(37, 99, 235, 0.14), transparent 40%),
+        linear-gradient(to right, rgba(56, 189, 248, 0.05) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(56, 189, 248, 0.05) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 80px 80px, 80px 80px;
+    }
+
+    .container { width: 100%; max-width: 620px; margin: 0 auto; padding: 0 18px; }
+    .hidden { display: none !important; }
+
+    /* ============ NAVBAR ============ */
+    .navbar {
+      position: sticky; top: 0; z-index: 1000;
+      background: rgba(3, 7, 18, 0.85);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid rgba(56, 139, 253, 0.2);
+    }
+    .nav-inner {
+      max-width: 980px; margin: 0 auto;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 18px; gap: 12px;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; cursor: pointer; }
+    .brand-logo { display: flex; filter: drop-shadow(0 0 10px rgba(29, 140, 248, 0.75)); }
+    .brand-text { font-size: 1.1rem; font-weight: 700; color: #fff; letter-spacing: -0.3px; }
+    .brand-text strong { color: var(--blue-bright); font-weight: 800; }
+
+    .desktop-nav { display: none; gap: 18px; align-items: center; }
+    .desktop-nav a { color: var(--soft); text-decoration: none; font-size: 0.86rem; font-weight: 600; transition: 0.2s; }
+    .desktop-nav a:hover { color: var(--cyan); }
+
+    .nav-actions { display: flex; align-items: center; gap: 8px; }
+
+    .btn-ghost {
+      color: var(--soft); font-size: 0.8rem; font-weight: 700;
+      padding: 9px 12px; border-radius: 12px; border: 1px solid rgba(56, 139, 253, 0.25);
+      background: rgba(10, 20, 42, 0.6); transition: 0.2s; cursor: pointer;
+      font-family: inherit;
+    }
+    .btn-ghost:hover { border-color: var(--cyan); color: #fff; }
+
+    .btn-nav-cta {
+      font-size: 0.8rem; font-weight: 800; color: #fff;
+      padding: 10px 14px; border-radius: 12px; background: var(--grad);
+      box-shadow: 0 0 18px rgba(29, 140, 248, 0.45); transition: 0.2s;
+      border: none; cursor: pointer; font-family: inherit;
+    }
+    .btn-nav-cta:hover { filter: brightness(1.1); transform: translateY(-1px); }
+
+    .menu-btn {
+      width: 42px; height: 42px; border-radius: 13px;
+      border: 1px solid rgba(56, 139, 253, 0.35);
+      background: rgba(10, 20, 42, 0.7);
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+      cursor: pointer;
+    }
+    .menu-btn span { width: 19px; height: 2px; background: #fff; border-radius: 2px; }
+
+    .mobile-menu {
+      display: none; flex-direction: column; gap: 2px;
+      padding: 12px 18px 18px; border-top: 1px solid rgba(56, 139, 253, 0.18);
+      background: rgba(4, 9, 22, 0.98);
+    }
+    .mobile-menu.open { display: flex; }
+    .mobile-menu a {
+      color: var(--soft); text-decoration: none; padding: 10px 4px;
+      font-size: 0.94rem; font-weight: 600;
+      border-bottom: 1px solid rgba(56, 139, 253, 0.08);
+    }
+    .mobile-menu-actions { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
+
+    .user-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; border-radius: 999px;
+      background: rgba(10, 22, 46, 0.72);
+      border: 1px solid rgba(56, 139, 253, 0.25);
+      font-size: 0.72rem; font-weight: 600; color: var(--soft);
+      max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .btn-logout {
+      padding: 8px 12px; border-radius: 11px;
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      background: rgba(239, 68, 68, 0.12);
+      color: #fca5a5; font-family: inherit;
+      font-size: 0.74rem; font-weight: 800; cursor: pointer;
+      transition: 0.2s;
+    }
+    .btn-logout:hover { background: rgba(239, 68, 68, 0.22); border-color: var(--red); }
+
+    /* ============ GERAL ============ */
+    .section { padding: 30px 0; }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 9px;
+      padding: 8px 15px; border-radius: 999px;
+      background: rgba(12, 25, 52, 0.75);
+      border: 1px solid rgba(56, 139, 253, 0.3);
+      font-size: 0.66rem; font-weight: 700; letter-spacing: 0.6px;
+      text-transform: uppercase; color: var(--soft);
+      box-shadow: inset 0 0 12px rgba(37, 99, 235, 0.15);
+      margin-bottom: 14px;
+    }
+    .badge .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--blue-bright);
+      box-shadow: 0 0 10px var(--blue-bright), 0 0 20px var(--blue-bright);
+    }
+    .badge .dot.green {
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green), 0 0 18px var(--green);
+      animation: pulseDot 1.4s infinite ease-in-out;
+    }
+    @keyframes pulseDot {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.3); opacity: 0.65; }
+    }
+
+    h1, .section-title {
+      font-size: clamp(1.85rem, 6vw, 2.4rem);
+      font-weight: 800; line-height: 1.14; letter-spacing: -0.9px;
+      margin-bottom: 14px;
+    }
+    h1 span, .section-title span {
+      background: var(--grad-text);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .section-title.center { text-align: center; }
+
+    .sub { color: var(--muted); font-size: 0.97rem; line-height: 1.65; margin-bottom: 18px; }
+    .sub.center { text-align: center; }
+
+    /* ============ BOTÕES ============ */
+    .btn-primary {
+      display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+      width: 100%; padding: 17px 24px; border-radius: 15px;
+      border: 1px solid rgba(147, 197, 253, 0.45);
+      background: var(--grad); color: #fff;
+      font-weight: 800; font-size: 1rem; text-decoration: none; cursor: pointer;
+      box-shadow: 0 8px 28px rgba(29, 140, 248, 0.5), inset 0 1px 1px rgba(255, 255, 255, 0.35);
+      transition: 0.25s ease; font-family: inherit;
+    }
+    .btn-primary:hover { transform: translateY(-2px); filter: brightness(1.08); }
+    .btn-primary:disabled { opacity: 0.65; cursor: wait; transform: none; }
+    .btn-primary .arrow { font-size: 1.15rem; }
+
+    .btn-secondary {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 100%; padding: 16px 22px; border-radius: 15px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(12, 25, 52, 0.78);
+      color: #fff; font-weight: 700; font-size: 0.95rem; text-decoration: none;
+      transition: 0.25s ease; cursor: pointer; font-family: inherit;
+    }
+    .btn-secondary:hover { border-color: var(--cyan); box-shadow: 0 0 24px rgba(37, 99, 235, 0.45); }
+
+    .hero-buttons { display: flex; flex-direction: column; gap: 11px; margin: 22px 0 26px; }
+
+    /* ============ HERO ============ */
+    .hero { padding-top: 28px; }
+    .trust-list { display: flex; flex-direction: column; gap: 12px; }
+    .trust-item { display: flex; align-items: center; gap: 12px; color: var(--soft); font-size: 0.94rem; font-weight: 500; }
+    .trust-icon { font-size: 1rem; filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.7)); }
+
+    /* ============ CORRETORAS ============ */
+    .brokers-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 18px; }
+    .broker-card {
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 18px; padding: 16px 14px; min-height: 118px;
+      display: flex; flex-direction: column; justify-content: space-between;
+      box-shadow: var(--shadow); transition: 0.25s ease;
+      position: relative; overflow: hidden; cursor: pointer;
+    }
+    .broker-card::before {
+      content: ""; position: absolute; inset: 0;
+      background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.13), transparent 65%);
+      pointer-events: none;
+    }
+    .broker-card:hover {
+      transform: translateY(-3px); border-color: var(--border-hover);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 22px rgba(37, 99, 235, 0.35);
+    }
+    .status {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 0.64rem; font-weight: 800; color: var(--green); letter-spacing: 0.5px;
+    }
+    .status::before {
+      content: ""; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 10px var(--green);
+    }
+    .broker-name { font-size: 1.06rem; font-weight: 800; color: #fff; margin: 8px 0; }
+    .broker-name small { display: block; font-size: 0.52rem; letter-spacing: 2px; color: var(--muted); font-weight: 700; }
+    .broker-name.cyan { color: #2dd4bf; }
+    .broker-name.orange { color: #fb923c; }
+    .broker-name.red { color: #f87171; }
+    .broker-name.yellow { color: #facc15; }
+    .broker-name.crimson { color: #fb7185; }
+    .broker-name.green { color: #4ade80; }
+    .broker-tag { color: var(--muted); font-size: 0.74rem; font-weight: 600; }
+
+    /* ============ ESTATÍSTICAS ============ */
+    .stats-card {
+      display: grid; grid-template-columns: repeat(2, 1fr);
+      gap: 22px 14px; padding: 24px 18px;
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 22px; box-shadow: var(--shadow);
+    }
+    .stat-item { text-align: center; }
+    .stat-icon { display: block; font-size: 1.45rem; margin-bottom: 6px; filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.75)); }
+    .stat-item strong { display: block; font-size: 1.35rem; font-weight: 800; color: #fff; }
+    .stat-item small { font-size: 0.76rem; color: var(--muted); }
+
+    /* ============ BENEFÍCIOS ============ */
+    .check-list { list-style: none; display: flex; flex-direction: column; gap: 15px; margin: 20px 0 24px; }
+    .check-list li { display: flex; align-items: center; gap: 14px; font-size: 0.96rem; font-weight: 600; color: var(--soft); }
+    .check-list li::before {
+      content: "✓"; width: 36px; height: 36px; min-width: 36px; border-radius: 50%;
+      background: var(--grad); color: #fff; font-weight: 800; font-size: 0.95rem;
+      display: flex; align-items: center; justify-content: center;
+      box-shadow: 0 0 18px rgba(29, 140, 248, 0.65);
+      border: 1px solid rgba(147, 197, 253, 0.5);
+    }
+
+    /* ============ CTA FINAL ============ */
+    .cta-final .strong-line { color: #f8fafc; font-weight: 700; font-size: 1.08rem; line-height: 1.45; margin-bottom: 12px; }
+    .cta-final .btn-primary { margin-top: 6px; }
+
+    /* ============ PLANOS ============ */
+    .plans-grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-top: 18px; }
+    .plan-card {
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 20px; padding: 22px 18px; box-shadow: var(--shadow);
+      display: flex; flex-direction: column; position: relative;
+    }
+    .plan-card.featured {
+      border-color: rgba(56, 189, 248, 0.7);
+      box-shadow: 0 0 30px rgba(37, 99, 235, 0.35);
+    }
+    .plan-tag {
+      position: absolute; top: -11px; right: 16px;
+      padding: 4px 12px; border-radius: 999px;
+      background: var(--grad); font-size: 0.62rem; font-weight: 800;
+      box-shadow: 0 0 14px rgba(29, 140, 248, 0.6);
+    }
+    .plan-card h3 { font-size: 1.18rem; margin-bottom: 6px; }
+    .plan-price { font-size: 1.5rem; font-weight: 800; margin-bottom: 10px; }
+    .plan-price small { font-size: 0.72rem; font-weight: 600; color: var(--muted); }
+    .plan-desc { color: var(--muted); font-size: 0.85rem; line-height: 1.5; margin-bottom: 14px; }
+    .plan-card ul { list-style: none; display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; flex: 1; }
+    .plan-card ul li { font-size: 0.85rem; color: var(--soft); padding-left: 20px; position: relative; }
+    .plan-card ul li::before { content: "✓"; position: absolute; left: 0; color: var(--cyan); font-weight: 800; }
+
+    .btn-plan-primary, .btn-plan-outline {
+      width: 100%; padding: 13px; border-radius: 12px;
+      font-family: inherit; font-weight: 800; font-size: 0.88rem; cursor: pointer; transition: 0.2s;
+    }
+    .btn-plan-primary {
+      border: 1px solid rgba(147, 197, 253, 0.5);
+      background: var(--grad); color: #fff;
+      box-shadow: 0 6px 22px rgba(29, 140, 248, 0.45);
+    }
+    .btn-plan-outline {
+      border: 1px solid rgba(56, 139, 253, 0.4);
+      background: rgba(10, 22, 46, 0.75); color: #fff;
+    }
+    .btn-plan-outline:hover, .btn-plan-primary:hover { transform: translateY(-2px); filter: brightness(1.08); }
+
+    /* ============ FAQ ============ */
+    .faq-list { display: flex; flex-direction: column; gap: 12px; margin-top: 18px; }
+    .faq-item {
+      background: var(--card-bg); border: 1px solid var(--border);
+      border-radius: 18px; box-shadow: var(--shadow);
+      overflow: hidden; transition: 0.25s ease;
+    }
+    .faq-item[open] { border-color: var(--border-hover); box-shadow: 0 0 22px rgba(37, 99, 235, 0.3); }
+    .faq-item summary {
+      list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 14px;
+      padding: 17px 18px; cursor: pointer; font-weight: 700; font-size: 0.94rem; color: #fff;
+    }
+    .faq-item summary::-webkit-details-marker { display: none; }
+    .faq-icon {
+      width: 32px; height: 32px; min-width: 32px; border-radius: 50%;
+      border: 1px solid rgba(56, 139, 253, 0.45);
+      background: rgba(15, 30, 62, 0.6); color: var(--cyan);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 1.1rem; transition: 0.25s ease;
+    }
+    .faq-item[open] .faq-icon { transform: rotate(45deg); background: var(--blue); color: #fff; box-shadow: 0 0 24px rgba(37, 99, 235, 0.45); }
+    .faq-answer { padding: 0 18px 16px; color: var(--muted); font-size: 0.88rem; line-height: 1.6; }
+
+    /* ============ AVISO ============ */
+    .warning-box {
+      background: linear-gradient(145deg, rgba(30, 20, 8, 0.65), rgba(8, 12, 24, 0.92));
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      border-radius: 20px; padding: 20px 18px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    }
+    .warning-box h3 { color: #fcd34d; font-size: 1rem; margin-bottom: 10px; }
+    .warning-box p { color: var(--muted); font-size: 0.83rem; line-height: 1.6; margin-bottom: 8px; }
+    .warning-box p:last-child { margin-bottom: 0; }
+
+    /* ============ FOOTER ============ */
+    .footer {
+      margin-top: 30px; padding: 32px 0 40px;
+      border-top: 1px solid rgba(56, 139, 253, 0.18);
+      background: rgba(2, 5, 12, 0.9);
+    }
+    .footer-brand p { color: var(--muted); font-size: 0.84rem; margin-top: 10px; line-height: 1.55; }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 12px 20px; margin: 20px 0; }
+    .footer-links a { color: var(--muted); text-decoration: none; font-size: 0.86rem; transition: 0.2s; }
+    .footer-links a:hover { color: var(--cyan); }
+    .footer-email { color: var(--soft); font-size: 0.88rem; margin-bottom: 14px; }
+    .footer-bottom { border-top: 1px solid rgba(56, 139, 253, 0.12); padding-top: 14px; font-size: 0.76rem; color: var(--muted); line-height: 1.55; }
+
+    /* ============ AUTH (LOGIN + CORRETORA) ============ */
+    .auth-wrapper {
+      min-height: calc(100vh - 72px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 34px 0 46px;
+    }
+
+    .steps-bar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 18px;
+      font-size: 0.68rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      flex-wrap: wrap;
+    }
+    .step-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; border-radius: 999px;
+      background: rgba(10, 22, 46, 0.78);
+      border: 1px solid rgba(56, 139, 253, 0.25);
+      color: var(--muted);
+    }
+    .step-chip.active {
+      background: rgba(37, 99, 235, 0.25);
+      border-color: var(--cyan);
+      color: #fff;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.3);
+    }
+    .step-chip.done {
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+    }
+    .step-sep { color: var(--muted); font-weight: 800; }
+
+    .login-header { text-align: center; margin-bottom: 20px; }
+
+    .login-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 24px 20px;
+      backdrop-filter: blur(14px);
+      box-shadow:
+        0 18px 45px rgba(0, 0, 0, 0.7),
+        0 0 30px rgba(37, 99, 235, 0.22),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      position: relative;
+      overflow: hidden;
+    }
+    .login-card::before {
+      content: ""; position: absolute; inset: 0;
+      background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.14), transparent 65%);
+      pointer-events: none;
+    }
+
+    .selected-plan-note {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: rgba(37, 99, 235, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 13px;
+      padding: 10px 13px;
+      margin-bottom: 16px;
+      font-size: 0.8rem;
+      color: var(--soft);
+      position: relative; z-index: 1;
+    }
+    .selected-plan-note strong { color: var(--cyan); font-weight: 800; }
+
+    .form-group {
+      display: flex; flex-direction: column; gap: 7px;
+      margin-bottom: 15px; position: relative; z-index: 1;
+    }
+    .form-group label { font-size: 0.78rem; font-weight: 700; color: var(--soft); }
+    .input-wrap { position: relative; display: flex; align-items: center; }
+    .input-icon {
+      position: absolute; left: 13px; font-size: 0.9rem; color: var(--cyan);
+      pointer-events: none; filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.6));
+    }
+    .form-input, .form-select {
+      width: 100%;
+      background: rgba(6, 13, 28, 0.9);
+      border: 1px solid rgba(56, 139, 253, 0.3);
+      border-radius: 13px;
+      padding: 13px 40px 13px 40px;
+      color: #fff; font-family: inherit; font-size: 0.92rem;
+      outline: none; transition: 0.22s ease;
+    }
+    .form-select { padding-left: 40px; cursor: pointer; }
+    .form-input::placeholder { color: #64748b; }
+    .form-input:focus, .form-select:focus { border-color: var(--cyan); box-shadow: 0 0 16px rgba(56, 189, 248, 0.28); }
+
+    .toggle-pass {
+      position: absolute; right: 10px; background: transparent; border: none;
+      color: var(--muted); cursor: pointer; font-size: 0.9rem; padding: 6px; transition: 0.2s;
+    }
+    .toggle-pass:hover { color: var(--cyan); }
+
+    .form-options {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      margin-bottom: 18px; font-size: 0.8rem; position: relative; z-index: 1;
+    }
+    .remember { display: inline-flex; align-items: center; gap: 8px; color: var(--soft); cursor: pointer; user-select: none; }
+    .remember input { accent-color: var(--blue-bright); width: 15px; height: 15px; cursor: pointer; }
+    .forgot-link { color: var(--cyan); text-decoration: none; font-weight: 600; }
+    .forgot-link:hover { color: #7dd3fc; }
+
+    .login-card .btn-primary { position: relative; z-index: 1; }
+
+    .back-link {
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      margin-top: 14px; color: var(--muted); font-size: 0.8rem; font-weight: 600;
+      text-decoration: none; cursor: pointer; transition: 0.2s;
+      background: none; border: none; width: 100%; font-family: inherit;
+    }
+    .back-link:hover { color: var(--cyan); }
+
+    .security-note {
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      margin-top: 15px; font-size: 0.74rem; color: var(--muted); text-align: center;
+      line-height: 1.4; position: relative; z-index: 1;
+    }
+
+    .account-toggle {
+      display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+      margin-bottom: 15px; position: relative; z-index: 1;
+    }
+    .acc-btn {
+      padding: 11px; border-radius: 12px;
+      border: 1px solid rgba(56, 139, 253, 0.3);
+      background: rgba(10, 22, 46, 0.75);
+      color: var(--muted); font-family: inherit;
+      font-weight: 800; font-size: 0.8rem; cursor: pointer; transition: 0.2s;
+    }
+    .acc-btn.active {
+      background: rgba(37, 99, 235, 0.3);
+      border-color: var(--cyan); color: #fff;
+      box-shadow: 0 0 16px rgba(37, 99, 235, 0.4);
+    }
+
+    /* ============ ROBOT PANEL ============ */
+    .robot-header-card {
+      margin-top: 22px;
+      background: var(--card-bg-solid);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 24px;
+      padding: 26px 20px 22px;
+      position: relative; overflow: hidden;
+      box-shadow:
+        0 18px 45px rgba(0, 0, 0, 0.7),
+        0 0 32px rgba(37, 99, 235, 0.28),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      text-align: center;
+    }
+    .robot-header-card::before {
+      content: ""; position: absolute; inset: 0;
+      background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.18), transparent 65%);
+      pointer-events: none;
+    }
+    .robot-header-card.running {
+      border-color: rgba(34, 197, 94, 0.55);
+      box-shadow:
+        0 18px 45px rgba(0, 0, 0, 0.7),
+        0 0 38px rgba(34, 197, 94, 0.32),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .robot-header-card.paused {
+      border-color: rgba(245, 158, 11, 0.55);
+      box-shadow:
+        0 18px 45px rgba(0, 0, 0, 0.7),
+        0 0 32px rgba(245, 158, 11, 0.28),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    .settings-btn {
+      position: absolute;
+      top: 16px; right: 16px;
+      width: 38px; height: 38px;
+      border-radius: 12px;
+      border: 1px solid rgba(56, 139, 253, 0.4);
+      background: rgba(10, 22, 46, 0.85);
+      color: var(--cyan);
+      font-size: 1rem;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      z-index: 5;
+      transition: 0.25s ease;
+      font-family: inherit;
+    }
+    .settings-btn:hover {
+      border-color: var(--cyan);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.5);
+      transform: rotate(45deg);
+    }
+
+    .robot-avatar {
+      width: 86px; height: 86px;
+      margin: 0 auto 14px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, rgba(56, 189, 248, 0.22), rgba(6, 14, 32, 0.9) 70%);
+      border: 1.5px solid rgba(56, 189, 248, 0.5);
+      display: flex; align-items: center; justify-content: center;
+      box-shadow:
+        0 0 32px rgba(56, 189, 248, 0.4),
+        inset 0 0 20px rgba(29, 140, 248, 0.25);
+      position: relative; z-index: 1;
+      transition: 0.3s ease;
+    }
+    .robot-header-card.running .robot-avatar {
+      border-color: rgba(34, 197, 94, 0.7);
+      box-shadow:
+        0 0 38px rgba(34, 197, 94, 0.55),
+        inset 0 0 20px rgba(34, 197, 94, 0.25);
+      animation: pulseAvatar 2s infinite ease-in-out;
+    }
+    .robot-header-card.paused .robot-avatar {
+      border-color: rgba(245, 158, 11, 0.7);
+      box-shadow:
+        0 0 32px rgba(245, 158, 11, 0.5),
+        inset 0 0 20px rgba(245, 158, 11, 0.22);
+    }
+    @keyframes pulseAvatar {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.04); }
+    }
+
+    .status-badge {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(12, 25, 52, 0.75);
+      border: 1px solid rgba(56, 139, 253, 0.3);
+      font-size: 0.68rem; font-weight: 800;
+      letter-spacing: 0.6px; text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 12px;
+      position: relative; z-index: 1;
+    }
+    .status-badge::before {
+      content: ""; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--muted); box-shadow: 0 0 8px var(--muted);
+    }
+    .status-badge.running {
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.12);
+    }
+    .status-badge.running::before {
+      background: var(--green);
+      box-shadow: 0 0 10px var(--green), 0 0 20px var(--green);
+      animation: pulseDot 1.2s infinite ease-in-out;
+    }
+    .status-badge.paused {
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+      background: rgba(245, 158, 11, 0.12);
+    }
+    .status-badge.paused::before {
+      background: var(--amber);
+      box-shadow: 0 0 10px var(--amber);
+    }
+
+    .robot-title {
+      font-size: clamp(1.4rem, 5vw, 1.7rem);
+      font-weight: 800;
+      letter-spacing: -0.6px;
+      margin-bottom: 6px;
+      position: relative; z-index: 1;
+    }
+    .robot-title span {
+      background: var(--grad-text);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .robot-subtitle {
+      font-size: 0.86rem;
+      color: var(--muted);
+      margin-bottom: 16px;
+      position: relative; z-index: 1;
+    }
+
+    .broker-chip {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 8px 15px;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.18);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      font-size: 0.78rem; font-weight: 700; color: var(--soft);
+      position: relative; z-index: 1;
+    }
+    .broker-chip strong { color: var(--cyan); font-weight: 800; }
+
+    /* ===== SALDO + ABAS DE CONTAS ===== */
+    .balance-card {
+      margin-top: 16px;
+      background: var(--card-bg-solid);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 22px;
+      padding: 20px 18px;
+      position: relative;
+      overflow: hidden;
+      box-shadow:
+        0 16px 40px rgba(0, 0, 0, 0.65),
+        0 0 26px rgba(37, 99, 235, 0.25),
+        inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .balance-card::before {
+      content: ""; position: absolute; inset: 0;
+      background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.16), transparent 65%);
+      pointer-events: none;
+    }
+    .balance-card > * { position: relative; z-index: 1; }
+
+    .balance-top {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 6px;
+    }
+    .balance-label {
+      font-size: 0.7rem; font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .balance-active-tag {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.14);
+      border: 1px solid rgba(34, 197, 94, 0.45);
+      font-size: 0.62rem; font-weight: 800;
+      color: #86efac;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .balance-active-tag::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    .balance-value {
+      font-size: clamp(1.9rem, 6.5vw, 2.3rem);
+      font-weight: 800;
+      letter-spacing: -1.2px;
+      color: #fff;
+      margin-bottom: 4px;
+      text-shadow: 0 0 22px rgba(56, 189, 248, 0.35);
+    }
+    .balance-sub {
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 16px;
+    }
+    .balance-sub strong { color: var(--cyan); font-weight: 700; }
+
+    .account-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .acc-tab {
+      background: rgba(6, 14, 32, 0.85);
+      border: 1px solid rgba(56, 139, 253, 0.28);
+      border-radius: 14px;
+      padding: 11px 8px;
+      cursor: pointer;
+      transition: 0.22s ease;
+      text-align: center;
+      font-family: inherit;
+    }
+    .acc-tab:hover { border-color: rgba(56, 189, 248, 0.55); }
+    .acc-tab.active {
+      background: linear-gradient(145deg, rgba(37, 99, 235, 0.28), rgba(15, 30, 62, 0.85));
+      border-color: var(--cyan);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.4);
+    }
+    .acc-tab .acc-name {
+      display: block;
+      font-size: 0.62rem; font-weight: 800;
+      letter-spacing: 0.5px;
+      color: var(--soft);
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .acc-tab.active .acc-name { color: #fff; }
+    .acc-tab .acc-balance {
+      display: block;
+      font-size: 0.78rem; font-weight: 800;
+      color: var(--cyan);
+    }
+    .acc-tab.real .acc-balance { color: #86efac; }
+    .acc-tab.tournament .acc-balance { color: #fcd34d; }
+
+    /* ===== PANEL CARDS ===== */
+    .panel-card {
+      margin-top: 16px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 20px 18px;
+      box-shadow: var(--shadow);
+      position: relative;
+      overflow: hidden;
+    }
+    .panel-card::before {
+      content: ""; position: absolute; inset: 0;
+      background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.1), transparent 65%);
+      pointer-events: none;
+    }
+    .panel-card > * { position: relative; z-index: 1; }
+
+    .panel-title {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 0.98rem; font-weight: 800;
+      margin-bottom: 16px;
+      letter-spacing: -0.2px;
+    }
+    .panel-title .icon { font-size: 1.05rem; }
+
+    /* ===== PROGRESSO DA META ===== */
+    .progress-card {
+      margin-top: 16px;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+    .progress-header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 10px;
+    }
+    .progress-label {
+      font-size: 0.78rem; font-weight: 700; color: var(--soft);
+      text-transform: uppercase; letter-spacing: 0.5px;
+    }
+    .progress-value {
+      font-size: 0.86rem; font-weight: 800; color: var(--cyan);
+    }
+    .progress-bar {
+      width: 100%; height: 10px;
+      border-radius: 999px;
+      background: rgba(15, 30, 62, 0.9);
+      overflow: hidden;
+      position: relative;
+    }
+    .progress-fill {
+      height: 100%; border-radius: 999px;
+      background: var(--grad);
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.55);
+      transition: width 0.5s ease;
+      width: 0%;
+    }
+
+    /* ===== PARÂMETROS ===== */
+    .params-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    /* ===== CONTROLES ===== */
+    .btn-start {
+      width: 100%;
+      display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+      padding: 17px 22px;
+      border-radius: 15px;
+      border: 1px solid rgba(147, 197, 253, 0.5);
+      background: var(--grad);
+      color: #fff;
+      font-family: inherit;
+      font-size: 1.02rem;
+      font-weight: 800;
+      letter-spacing: 0.3px;
+      cursor: pointer;
+      box-shadow:
+        0 8px 28px rgba(29, 140, 248, 0.55),
+        inset 0 1px 1px rgba(255, 255, 255, 0.4);
+      transition: 0.25s ease;
+      margin-bottom: 10px;
+    }
+    .btn-start:hover:not(:disabled) { transform: translateY(-2px); filter: brightness(1.08); }
+    .btn-start:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+
+    .control-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+    .btn-control {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 14px 16px; border-radius: 13px;
+      border: 1px solid rgba(56, 139, 253, 0.35);
+      background: rgba(10, 22, 46, 0.85);
+      color: #fff;
+      font-family: inherit;
+      font-size: 0.88rem;
+      font-weight: 800;
+      cursor: pointer;
+      transition: 0.22s ease;
+    }
+    .btn-control:hover:not(:disabled) {
+      border-color: var(--cyan);
+      box-shadow: 0 0 18px rgba(37, 99, 235, 0.4);
+      transform: translateY(-1px);
+    }
+    .btn-control:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-control.pause {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fcd34d;
+    }
+    .btn-control.pause:hover:not(:disabled) {
+      border-color: var(--amber);
+      box-shadow: 0 0 18px rgba(245, 158, 11, 0.4);
+    }
+    .btn-control.stop {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(239, 68, 68, 0.12);
+      color: #fca5a5;
+    }
+    .btn-control.stop:hover:not(:disabled) {
+      border-color: var(--red);
+      box-shadow: 0 0 18px rgba(239, 68, 68, 0.4);
+    }
+
+    /* ===== MÉTRICAS ===== */
+    .metrics-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .metric-item {
+      background: rgba(6, 14, 32, 0.82);
+      border: 1px solid rgba(56, 139, 253, 0.22);
+      border-radius: 14px;
+      padding: 12px 10px;
+      text-align: center;
+    }
+    .metric-item small {
+      display: block; font-size: 0.62rem;
+      color: var(--muted); font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.4px;
+      margin-bottom: 5px;
+    }
+    .metric-item strong { font-size: 1rem; font-weight: 800; color: #fff; }
+    .metric-item strong.positive { color: var(--green); }
+    .metric-item strong.negative { color: #f87171; }
+
+    /* ===== HISTÓRICO ===== */
+    .history-list {
+      display: flex; flex-direction: column; gap: 8px;
+      max-height: 340px; overflow-y: auto;
+    }
+    .history-list::-webkit-scrollbar { width: 5px; }
+    .history-list::-webkit-scrollbar-thumb {
+      background: rgba(56, 139, 253, 0.35); border-radius: 3px;
+    }
+    .history-empty { text-align: center; padding: 32px 12px 22px; }
+    .history-empty .empty-icon {
+      font-size: 2.1rem; margin-bottom: 10px; opacity: 0.6;
+      filter: drop-shadow(0 0 12px rgba(56, 189, 248, 0.5));
+    }
+    .history-empty p { color: var(--soft); font-size: 0.9rem; font-weight: 600; margin-bottom: 6px; }
+    .history-empty small { color: var(--muted); font-size: 0.76rem; line-height: 1.5; }
+
+    .history-item {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center; gap: 12px;
+      background: rgba(10, 22, 46, 0.78);
+      border: 1px solid rgba(56, 139, 253, 0.22);
+      border-radius: 13px;
+      padding: 12px 14px;
+      transition: 0.2s;
+      animation: fadeSlide 0.3s ease;
+    }
+    .history-item.win { border-left: 3px solid var(--green); }
+    .history-item.loss { border-left: 3px solid var(--red); }
+    .history-item:hover { border-color: rgba(56, 189, 253, 0.5); }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(-6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .h-time {
+      display: flex; flex-direction: column;
+      font-size: 0.68rem; color: var(--muted); font-weight: 700;
+    }
+    .h-time strong { color: var(--soft); font-size: 0.78rem; }
+    .h-info {
+      display: flex; flex-direction: column; gap: 3px; min-width: 0;
+    }
+    .h-info .h-asset {
+      font-size: 0.86rem; font-weight: 800; color: #fff;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .h-info .h-meta { font-size: 0.7rem; color: var(--muted); font-weight: 600; }
+    .h-info .h-dir {
+      display: inline-block;
+      padding: 2px 7px; border-radius: 6px;
+      font-size: 0.62rem; font-weight: 800;
+      margin-right: 6px;
+    }
+    .h-dir.call {
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+    }
+    .h-dir.put {
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 68, 68, 0.35);
+    }
+    .h-result { text-align: right; font-weight: 800; font-size: 0.86rem; }
+    .h-result.win { color: var(--green); }
+    .h-result.loss { color: #f87171; }
+    .h-result small {
+      display: block; font-size: 0.62rem;
+      color: var(--muted); font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.4px;
+      margin-top: 2px;
+    }
+
+    /* ============ MODAL DE CONFIGURAÇÕES ============ */
+    .modal-overlay {
+      position: fixed; inset: 0;
+      background: rgba(2, 5, 12, 0.82);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 5000;
+      display: flex; align-items: center; justify-content: center;
+      padding: 18px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    .modal-overlay.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-card {
+      width: 100%; max-width: 480px;
+      max-height: 90vh; overflow-y: auto;
+      background: var(--card-bg-solid);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 22px;
+      padding: 22px 20px;
+      box-shadow:
+        0 24px 60px rgba(0, 0, 0, 0.85),
+        0 0 34px rgba(37, 99, 235, 0.32);
+      position: relative;
+      transform: translateY(20px) scale(0.97);
+      transition: transform 0.3s ease;
+    }
+    .modal-overlay.open .modal-card { transform: translateY(0) scale(1); }
+
+    .modal-header {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      margin-bottom: 18px;
+      gap: 12px;
+    }
+    .modal-header h3 {
+      font-size: 1.18rem; font-weight: 800;
+      letter-spacing: -0.4px;
+    }
+    .modal-header h3 span {
+      background: var(--grad-text);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .modal-header small {
+      display: block;
+      font-size: 0.76rem; color: var(--muted);
+      margin-top: 4px;
+      font-weight: 600;
+    }
+    .modal-close {
+      width: 34px; height: 34px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 139, 253, 0.35);
+      background: rgba(10, 22, 46, 0.8);
+      color: var(--soft);
+      font-size: 1.15rem;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; transition: 0.2s;
+      font-family: inherit;
+      flex-shrink: 0;
+    }
+    .modal-close:hover { border-color: var(--red); color: #fca5a5; }
+
+    .modal-section-title {
+      font-size: 0.74rem; font-weight: 800;
+      color: var(--cyan);
+      text-transform: uppercase; letter-spacing: 0.6px;
+      margin: 16px 0 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid rgba(56, 139, 253, 0.18);
+    }
+
+    .modal-account-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+      margin-bottom: 6px;
+    }
+    .modal-acc {
+      background: rgba(6, 14, 32, 0.85);
+      border: 1px solid rgba(56, 139, 253, 0.28);
+      border-radius: 13px;
+      padding: 12px 8px;
+      cursor: pointer;
+      transition: 0.22s ease;
+      text-align: center;
+      font-family: inherit;
+    }
+    .modal-acc:hover { border-color: rgba(56, 189, 248, 0.55); }
+    .modal-acc.active {
+      background: linear-gradient(145deg, rgba(37, 99, 235, 0.3), rgba(15, 30, 62, 0.85));
+      border-color: var(--cyan);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.42);
+    }
+    .modal-acc strong {
+      display: block;
+      font-size: 0.72rem; font-weight: 800;
+      color: var(--soft);
+      text-transform: uppercase; letter-spacing: 0.4px;
+      margin-bottom: 4px;
+    }
+    .modal-acc.active strong { color: #fff; }
+    .modal-acc small {
+      font-size: 0.68rem; color: var(--cyan);
+      font-weight: 700;
+    }
+
+    .modal-actions {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+      margin-top: 22px;
+    }
+    .modal-btn {
+      padding: 13px; border-radius: 12px;
+      font-family: inherit; font-weight: 800; font-size: 0.88rem;
+      cursor: pointer; transition: 0.2s;
+    }
+    .modal-btn.cancel {
+      border: 1px solid rgba(56, 139, 253, 0.35);
+      background: rgba(10, 22, 46, 0.85);
+      color: var(--soft);
+    }
+    .modal-btn.cancel:hover { border-color: rgba(148, 163, 184, 0.5); color: #fff; }
+    .modal-btn.save {
+      border: 1px solid rgba(147, 197, 253, 0.5);
+      background: var(--grad); color: #fff;
+      box-shadow: 0 6px 22px rgba(29, 140, 248, 0.45);
+    }
+    .modal-btn.save:hover { transform: translateY(-2px); filter: brightness(1.08); }
+
+    /* ============ TOAST ============ */
+    .toast-container {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      z-index: 9999; width: 90%; max-width: 400px;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    }
+    .toast {
+      background: linear-gradient(135deg, rgba(16, 36, 74, 0.96), rgba(6, 14, 32, 0.98));
+      border: 1px solid var(--cyan); color: #fff;
+      padding: 13px 16px; border-radius: 14px;
+      font-size: 0.84rem; font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.7), 0 0 18px rgba(56, 189, 248, 0.35);
+      animation: toastIn 0.28s ease;
+    }
+    .toast.error { border-color: var(--red); box-shadow: 0 0 18px rgba(239, 68, 68, 0.4); }
+    .toast.success { border-color: var(--green); box-shadow: 0 0 18px rgba(34, 197, 94, 0.4); }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateY(12px) scale(0.97); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    /* ============ RESPONSIVO ============ */
+    @media (min-width: 900px) {
+      .container { max-width: 980px; }
+      .desktop-nav { display: flex; }
+      .menu-btn { display: none; }
+      .hero-buttons { flex-direction: row; }
+      .hero-buttons .btn-primary,
+      .hero-buttons .btn-secondary { width: auto; padding-left: 28px; padding-right: 28px; }
+      .brokers-grid { grid-template-columns: repeat(4, 1fr); }
+      .stats-card { grid-template-columns: repeat(4, 1fr); }
+      .plans-grid { grid-template-columns: repeat(3, 1fr); }
+      .check-list { max-width: 520px; }
+      .cta-final .btn-primary { width: auto; padding-left: 32px; padding-right: 32px; }
+      .login-card { padding: 28px 26px; }
+      .params-grid { grid-template-columns: repeat(3, 1fr); }
+      .metrics-grid { grid-template-columns: repeat(4, 1fr); }
+      .robot-header-card { padding: 30px 26px; }
+    }
+  </style>
+</head>
+<body>
+
+  <div class="bg-grid"></div>
+
+  <!-- ================= NAVBAR ================= -->
+  <header class="navbar">
+    <div class="nav-inner">
+      <a class="brand" id="brandLink">
+        <span class="brand-logo">
+          <svg viewBox="0 0 36 28" width="32" height="24" fill="none">
+            <defs>
+              <linearGradient id="g" x1="0" y1="0" x2="36" y2="28" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="55%" stop-color="#1d8cf8"/>
+                <stop offset="100%" stop-color="#0051ff"/>
+              </linearGradient>
+            </defs>
+            <path d="M2 25L10 4L18 17L26 4L34 25H27L25.5 20L18 26L10.5 20L9 25H2Z" fill="url(#g)"/>
+          </svg>
+        </span>
+        <span class="brand-text">GUANY <strong>IQ BOT</strong></span>
+      </a>
+
+      <nav class="desktop-nav" id="salesNav">
+        <a href="#inicio">Início</a>
+        <a href="#corretoras">Corretoras</a>
+        <a href="#beneficios">O Robô</a>
+        <a href="#planos">Planos</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="nav-actions" id="salesNavActions">
+        <button class="btn-ghost" onclick="openLogin('Acesso')">Entrar</button>
+        <button class="btn-nav-cta" onclick="openLogin('Criar Conta')">Criar conta</button>
+        <button class="menu-btn" id="menuToggle" aria-label="Menu">
+          <span></span><span></span><span></span>
+        </button>
+      </div>
+
+      <div class="nav-actions hidden" id="loginNavActions">
+        <button class="btn-ghost" onclick="showSalesPage()">← Voltar</button>
+      </div>
+
+      <div class="nav-actions hidden" id="brokerNavActions">
+        <button class="btn-ghost" onclick="openLogin(currentPlan)">← Voltar ao Login</button>
+      </div>
+
+      <div class="nav-actions hidden" id="robotNavActions">
+        <span class="user-chip" id="userChip">user@email.com</span>
+        <button class="btn-logout" onclick="logout()">Sair</button>
+      </div>
+    </div>
+
+    <div class="mobile-menu" id="mobileMenu">
+      <a href="#inicio">Início</a>
+      <a href="#corretoras">Corretoras</a>
+      <a href="#beneficios">O Robô</a>
+      <a href="#planos">Planos</a>
+      <a href="#faq">Perguntas frequentes</a>
+      <div class="mobile-menu-actions">
+        <button class="btn-ghost" onclick="openLogin('Acesso')">Entrar</button>
+        <button class="btn-nav-cta" onclick="openLogin('Criar Conta')">Criar conta</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- =====================================================
+       PASSO 1: PÁGINA DE VENDAS
+  ====================================================== -->
+  <main id="salesPage">
+
+    <section class="container section hero" id="inicio">
+      <div class="badge">
+        <span class="dot"></span>
+        AUTOMAÇÃO INTELIGENTE PARA TRADING
+      </div>
+
+      <h1>
+        Execute operações com <span>automação e inteligência artificial.</span>
+      </h1>
+
+      <p class="sub">
+        O GUANY IQ BOT é um robô de operações que analisa o comportamento do preço, aplica estratégias configuradas e automatiza a execução conforme os parâmetros definidos por você.
+      </p>
+
+      <p class="sub">
+        Uma ferramenta tecnológica de apoio à operação — com controlo de sessão, gestão de risco e acompanhamento em tempo real.
+      </p>
+
+      <div class="hero-buttons">
+        <button class="btn-primary" onclick="openLogin('Plano Selecionado')">
+          Começar agora <span class="arrow">→</span>
+        </button>
+        <a href="#corretoras" class="btn-secondary">
+          Ver corretoras compatíveis
+        </a>
+      </div>
+
+      <div class="trust-list">
+        <div class="trust-item"><span class="trust-icon">🤖</span><span>Execução automatizada 24h</span></div>
+        <div class="trust-item"><span class="trust-icon">🛡️</span><span>Gestão de risco configurável</span></div>
+        <div class="trust-item"><span class="trust-icon">⚡</span><span>Controlo total da sessão</span></div>
+      </div>
+    </section>
+
+    <section class="container section" id="corretoras">
+      <div class="badge">
+        <span class="dot"></span>
+        INTEGRAÇÕES DISPONÍVEIS
+      </div>
+
+      <h2 class="section-title">
+        Corretoras <span>compatíveis</span>
+      </h2>
+
+      <p class="sub">
+        O robô foi concebido para operar através de integrações com corretoras suportadas, quando a ligação técnica estiver disponível. Clique numa corretora para a pré-selecionar.
+      </p>
+
+      <div class="brokers-grid">
+        <div class="broker-card" onclick="preselectBroker('Zafirion')"><span class="status">ONLINE</span><h3 class="broker-name cyan">Zafirion</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('AVALON')"><span class="status">ONLINE</span><h3 class="broker-name">AVALON</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Bullex')"><span class="status">ONLINE</span><h3 class="broker-name">Bullex</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Polarium')"><span class="status">ONLINE</span><h3 class="broker-name">POLARIUM <small>BROKER</small></h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Exnova')"><span class="status">ONLINE</span><h3 class="broker-name">Exnova</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('IQ Option')"><span class="status">ONLINE</span><h3 class="broker-name orange">iq option</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Quotex')"><span class="status">ONLINE</span><h3 class="broker-name red">QUOTEX</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Pocket Option')"><span class="status">ONLINE</span><h3 class="broker-name">Pocket Option</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Binomo')"><span class="status">ONLINE</span><h3 class="broker-name yellow">BINOMO</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Deriv')"><span class="status">ONLINE</span><h3 class="broker-name crimson">deriv</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card" onclick="preselectBroker('Olymp Trade')"><span class="status">ONLINE</span><h3 class="broker-name green">OLYMP TRADE</h3><span class="broker-tag">Integração ativa</span></div>
+        <div class="broker-card"><span class="status">ONLINE</span><h3 class="broker-name">+10 <small>OUTRAS</small></h3><span class="broker-tag">Em expansão</span></div>
+      </div>
+
+      <p class="sub" style="margin-top:16px; font-size:0.82rem;">
+        O GUANY IQ BOT é uma plataforma tecnológica independente e não substitui a corretora.
+      </p>
+    </section>
+
+    <section class="container section">
+      <div class="stats-card">
+        <div class="stat-item">
+          <span class="stat-icon">⚡</span>
+          <strong>Operação 24h</strong>
+          <small>Execução automática contínua</small>
+        </div>
+        <div class="stat-item">
+          <span class="stat-icon">🛡️</span>
+          <strong>Controlo Total</strong>
+          <small>Iniciar, pausar ou parar</small>
+        </div>
+        <div class="stat-item">
+          <span class="stat-icon">🌐</span>
+          <strong>+15</strong>
+          <small>Integrações previstas</small>
+        </div>
+        <div class="stat-item">
+          <span class="stat-icon">🎧</span>
+          <strong>24/7</strong>
+          <small>Suporte em português</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="container section" id="beneficios">
+      <div class="badge">
+        <span class="dot"></span>
+        CONTROLO DA OPERAÇÃO
+      </div>
+
+      <h2 class="section-title">
+        O robô trabalha, <span>você controla.</span>
+      </h2>
+
+      <p class="sub">
+        Configure os parâmetros da sessão, escolha o ativo e o período gráfico, e deixe os motores de análise acompanharem o mercado. Você decide quando iniciar, pausar ou parar.
+      </p>
+
+      <ul class="check-list">
+        <li>Parâmetros de entrada, meta e limite de perda</li>
+        <li>Seleção de ativo, período e expiração</li>
+        <li>Análise contínua com múltiplas estratégias</li>
+        <li>Apoio de inteligência artificial na leitura do contexto</li>
+        <li>Painel moderno com estado da sessão em tempo real</li>
+      </ul>
+    </section>
+
+    <section class="container section cta-final">
+      <div class="badge">
+        <span class="dot"></span>
+        TECNOLOGIA, ANÁLISE E AUTOMAÇÃO
+      </div>
+
+      <h2 class="section-title">
+        Centralize a sua <span>operação automatizada.</span>
+      </h2>
+
+      <p class="strong-line">
+        Um único painel para configurar, acompanhar e controlar a execução das suas estratégias.
+      </p>
+
+      <p class="sub">
+        O GUANY IQ BOT organiza a análise e executa conforme as suas regras. Sem promessas — apenas tecnologia ao serviço da sua disciplina operacional.
+      </p>
+
+      <button class="btn-primary" onclick="openLogin('Criar Conta')">
+        Criar minha conta agora <span class="arrow">→</span>
+      </button>
+    </section>
+
+    <section class="container section" id="planos">
+      <div class="badge">
+        <span class="dot"></span>
+        MODALIDADES DE ACESSO
+      </div>
+
+      <h2 class="section-title center">
+        Planos e <span>acesso</span>
+      </h2>
+
+      <p class="sub center">
+        Escolha a modalidade adequada ao seu perfil para aceder às ferramentas de automação e análise do robô.
+      </p>
+
+      <div class="plans-grid">
+        <div class="plan-card">
+          <h3>Gratuito</h3>
+          <div class="plan-price">R$ 0 <small>/mês</small></div>
+          <p class="plan-desc">Acesso inicial para conhecer o painel e as ferramentas básicas do robô.</p>
+          <ul>
+            <li>Acesso ao painel</li>
+            <li>1 integração ativa</li>
+            <li>Suporte padrão</li>
+          </ul>
+          <button class="btn-plan-outline" onclick="openLogin('Plano Gratuito')">Começar grátis</button>
+        </div>
+
+        <div class="plan-card featured">
+          <span class="plan-tag">MAIS POPULAR</span>
+          <h3>Pro</h3>
+          <div class="plan-price">R$ 97 <small>/mês</small></div>
+          <p class="plan-desc">Acesso ampliado às ferramentas de automação e aos motores de análise.</p>
+          <ul>
+            <li>Robô em execução automática</li>
+            <li>Todas as corretoras compatíveis</li>
+            <li>Gestão de risco configurável</li>
+            <li>Suporte prioritário</li>
+          </ul>
+          <button class="btn-plan-primary" onclick="openLogin('Plano Pro')">Escolher Pro</button>
+        </div>
+
+        <div class="plan-card">
+          <h3>Premium</h3>
+          <div class="plan-price">R$ 197 <small>/mês</small></div>
+          <p class="plan-desc">Funcionalidades avançadas e acesso total ao ecossistema inteligente.</p>
+          <ul>
+            <li>Tudo do Pro</li>
+            <li>Múltiplas sessões simultâneas</li>
+            <li>Ferramentas exclusivas de IA</li>
+            <li>Suporte dedicado 24/7</li>
+          </ul>
+          <button class="btn-plan-outline" onclick="openLogin('Plano Premium')">Escolher Premium</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="container section" id="faq">
+      <div class="badge">
+        <span class="dot"></span>
+        PERGUNTAS FREQUENTES
+      </div>
+
+      <h2 class="section-title center">
+        Tire suas <span>dúvidas</span>
+      </h2>
+
+      <div class="faq-list">
+        <details class="faq-item">
+          <summary><span>O que é o GUANY IQ BOT?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">É um robô de operações com inteligência artificial que analisa o mercado, aplica estratégias configuradas e automatiza a execução conforme os parâmetros definidos pelo utilizador.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>O GUANY é uma corretora?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">Não. O GUANY IQ BOT é uma plataforma tecnológica independente de automação e análise. Não gere depósitos nem saques e não substitui a corretora.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>Preciso entender de trading?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">O robô automatiza a análise e a execução conforme as regras configuradas, mas recomenda-se compreender os riscos e os parâmetros utilizados.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>Funciona com conta DEMO?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">Sim, quando a corretora integrada disponibilizar esse tipo de conta e a ligação técnica estiver ativa.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>Quais corretoras são compatíveis?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">Quotex, IQ Option, Binomo, Pocket Option, Deriv, Exnova, Polarium, Bullex, Olymp Trade, Zafirion, Avalon e outras em expansão.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>Posso parar o robô quando quiser?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">Sim. Pode iniciar, pausar ou parar a execução a qualquer momento pelo painel de controlo.</p>
+        </details>
+
+        <details class="faq-item">
+          <summary><span>O robô garante lucros?</span><span class="faq-icon">+</span></summary>
+          <p class="faq-answer">Não. Nenhum sistema de análise ou automação garante resultados positivos. O trading envolve riscos e pode resultar em perdas financeiras.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="container section">
+      <div class="warning-box">
+        <h3>⚠️ Aviso de Risco</h3>
+        <p>O GUANY IQ BOT é uma ferramenta tecnológica de análise e automação. Não constitui garantia de lucro, aconselhamento financeiro personalizado ou promessa de rentabilidade.</p>
+        <p>O trading envolve riscos e pode resultar na perda parcial ou total do capital utilizado. Resultados anteriores não garantem resultados futuros.</p>
+        <p>A disponibilidade de operações, ativos e funcionalidades depende das corretoras e dos serviços externos integrados.</p>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- =====================================================
+       PASSO 2: LOGIN GUANY
+  ====================================================== -->
+  <main id="loginPage" class="hidden">
+    <div class="container auth-wrapper">
+      <div style="width:100%;">
+
+        <div class="steps-bar">
+          <span class="step-chip done">✓ Plano</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip active">2. Acesso GUANY</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip">3. Corretora</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip">4. Robô</span>
+        </div>
+
+        <div class="login-header">
+          <div class="badge">
+            <span class="dot green"></span>
+            PAINEL DE ACESSO AO ROBÔ
+          </div>
+
+          <h1 class="section-title">
+            Entrar no <span>GUANY IQ BOT</span>
+          </h1>
+
+          <p class="sub center" style="margin-bottom:0;">
+            Introduza as suas credenciais para aceder ao painel de controlo do robô.
+          </p>
+        </div>
+
+        <div class="login-card">
+          <div class="selected-plan-note">
+            <span>Modalidade escolhida:</span>
+            <strong id="selectedPlanLabel">Plano Pro</strong>
+          </div>
+
+          <form id="loginForm" novalidate>
+            <div class="form-group">
+              <label for="email">E-mail</label>
+              <div class="input-wrap">
+                <span class="input-icon">✉</span>
+                <input type="email" id="email" class="form-input" placeholder="seu@email.com" autocomplete="email" required />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="password">Palavra-passe</label>
+              <div class="input-wrap">
+                <span class="input-icon">🔒</span>
+                <input type="password" id="password" class="form-input" placeholder="••••••••" autocomplete="current-password" required />
+                <button type="button" class="toggle-pass" id="togglePass" aria-label="Mostrar palavra-passe">👁</button>
+              </div>
+            </div>
+
+            <div class="form-options">
+              <label class="remember">
+                <input type="checkbox" id="remember" />
+                Lembrar-me
+              </label>
+              <a href="#" class="forgot-link" id="forgotLink">Esqueceu-se da palavra-passe?</a>
+            </div>
+
+            <button type="submit" class="btn-primary" id="submitBtn">
+              <span id="submitText">Entrar e continuar</span>
+              <span class="arrow">→</span>
+            </button>
+          </form>
+
+          <button type="button" class="back-link" onclick="showSalesPage()">
+            ← Voltar à página de vendas
+          </button>
+
+          <div class="security-note">
+            🔒 Ligação segura e criptografada. Os seus dados estão protegidos.
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </main>
+
+  <!-- =====================================================
+       PASSO 3: LOGIN CORRETORA
+  ====================================================== -->
+  <main id="brokerPage" class="hidden">
+    <div class="container auth-wrapper">
+      <div style="width:100%;">
+
+        <div class="steps-bar">
+          <span class="step-chip done">✓ Plano</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip done">✓ GUANY</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip active">3. Ligar Corretora</span>
+          <span class="step-sep">→</span>
+          <span class="step-chip">4. Robô</span>
+        </div>
+
+        <div class="login-header">
+          <div class="badge">
+            <span class="dot green"></span>
+            CONEXÃO COM A CORRETORA
+          </div>
+
+          <h1 class="section-title">
+            Ligue a sua <span>conta de operação</span>
+          </h1>
+
+          <p class="sub center" style="margin-bottom:0;">
+            Escolha a corretora e introduza os dados da conta para o robô receber permissão de operação.
+          </p>
+        </div>
+
+        <div class="login-card">
+          <div class="selected-plan-note">
+            <span>Sessão GUANY autenticada:</span>
+            <strong id="loggedUserLabel">seu@email.com</strong>
+          </div>
+
+          <form id="brokerForm" novalidate>
+            <div class="form-group">
+              <label for="brokerSelect">Corretora escolhida</label>
+              <div class="input-wrap">
+                <span class="input-icon">🏦</span>
+                <select id="brokerSelect" class="form-select" required>
+                  <option value="Zafirion">Zafirion</option>
+                  <option value="AVALON">AVALON</option>
+                  <option value="Bullex">Bullex</option>
+                  <option value="Polarium">Polarium Broker</option>
+                  <option value="Exnova">Exnova</option>
+                  <option value="IQ Option">IQ Option</option>
+                  <option value="Quotex">Quotex</option>
+                  <option value="Pocket Option">Pocket Option</option>
+                  <option value="Binomo">Binomo</option>
+                  <option value="Deriv">Deriv</option>
+                  <option value="Olymp Trade">Olymp Trade</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom:10px;">
+              <label>Tipo de conta na corretora</label>
+            </div>
+            <div class="account-toggle" id="accountToggle">
+              <button type="button" class="acc-btn active" data-acc="DEMO">Conta DEMO</button>
+              <button type="button" class="acc-btn" data-acc="REAL">Conta REAL</button>
+            </div>
+
+            <div class="form-group">
+              <label for="brokerEmail" id="brokerEmailLabel">E-mail / ID da conta DEMO</label>
+              <div class="input-wrap">
+                <span class="input-icon">✉</span>
+                <input type="text" id="brokerEmail" class="form-input" placeholder="email@corretora.com ou ID" required />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="brokerPassword">Palavra-passe da corretora</label>
+              <div class="input-wrap">
+                <span class="input-icon">🔑</span>
+                <input type="password" id="brokerPassword" class="form-input" placeholder="••••••••" required />
+                <button type="button" class="toggle-pass" id="toggleBrokerPass" aria-label="Mostrar palavra-passe">👁</button>
+              </div>
+            </div>
+
+            <button type="submit" class="btn-primary" id="brokerSubmitBtn">
+              <span id="brokerSubmitText">Conectar Conta e Aceder ao Robô</span>
+              <span class="arrow">→</span>
+            </button>
+          </form>
+
+          <button type="button" class="back-link" onclick="openLogin(currentPlan)">
+            ← Voltar ao login GUANY
+          </button>
+
+          <div class="security-note">
+            🔒 As credenciais são usadas apenas para estabelecer a ligação de operação com a corretora selecionada.
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </main>
+
+  <!-- =====================================================
+       PASSO 4: PAINEL DO ROBÔ
+  ====================================================== -->
+  <main id="robotPage" class="hidden">
+    <div class="container">
+
+      <!-- ===== CABEÇALHO DO ROBÔ ===== -->
+      <section class="robot-header-card" id="robotHeader">
+        <button class="settings-btn" id="openSettingsBtn" title="Configurações da conta e da sessão" aria-label="Configurações">
+          ⚙️
+        </button>
+
+        <div class="robot-avatar">
+          <svg viewBox="0 0 64 64" width="50" height="50" fill="none">
+            <defs>
+              <linearGradient id="rbGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38bdf8"/>
+                <stop offset="100%" stop-color="#0051ff"/>
+              </linearGradient>
+            </defs>
+            <line x1="32" y1="6" x2="32" y2="14" stroke="url(#rbGrad)" stroke-width="3" stroke-linecap="round"/>
+            <circle cx="32" cy="6" r="3.5" fill="url(#rbGrad)"/>
+            <rect x="10" y="16" width="44" height="34" rx="10" fill="none" stroke="url(#rbGrad)" stroke-width="3"/>
+            <circle cx="22" cy="32" r="4" fill="url(#rbGrad)"/>
+            <circle cx="42" cy="32" r="4" fill="url(#rbGrad)"/>
+            <path d="M22 42 Q32 48 42 42" stroke="url(#rbGrad)" stroke-width="3" stroke-linecap="round" fill="none"/>
+            <rect x="3" y="27" width="6" height="12" rx="3" fill="url(#rbGrad)"/>
+            <rect x="55" y="27" width="6" height="12" rx="3" fill="url(#rbGrad)"/>
+          </svg>
+        </div>
+
+        <span class="status-badge" id="statusBadge">EM ESPERA</span>
+
+        <h1 class="robot-title">GUANY <span>AI AGENT</span></h1>
+        <p class="robot-subtitle">Robô de operações automáticas</p>
+
+        <div class="broker-chip">
+          <span>🔌</span>
+          <span>Ligado a <strong id="brokerLabel">Zafirion</strong></span>
+        </div>
+      </section>
+
+      <!-- ===== SALDO + CONTAS ===== -->
+      <section class="balance-card">
+        <div class="balance-top">
+          <span class="balance-label">Saldo da Conta Ativa</span>
+          <span class="balance-active-tag" id="activeAccountTag">DEMO</span>
+        </div>
+        <div class="balance-value" id="balanceValue">R$ 10.000,00</div>
+        <div class="balance-sub" id="balanceSub">
+          Conta <strong id="accountTypeLabel">DEMO</strong> • <span id="accountBrokerLabel">Zafirion</span>
+        </div>
+
+        <div class="account-tabs" id="accountTabs">
+          <button class="acc-tab" data-acc="DEMO">
+            <span class="acc-name">DEMO</span>
+            <span class="acc-balance" data-balance="demo">R$ 10.000,00</span>
+          </button>
+          <button class="acc-tab real" data-acc="REAL">
+            <span class="acc-name">REAL</span>
+            <span class="acc-balance" data-balance="real">R$ 1.254,80</span>
+          </button>
+          <button class="acc-tab tournament" data-acc="TOURNAMENT">
+            <span class="acc-name">TORNEIO</span>
+            <span class="acc-balance" data-balance="tournament">R$ 5.000,00</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ===== PROGRESSO DA META ===== -->
+      <section class="progress-card hidden" id="progressCard">
+        <div class="progress-header">
+          <span class="progress-label">Progresso da Meta</span>
+          <span class="progress-value" id="progressValue">R$ 0,00 / R$ 500,00</span>
+        </div>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+      </section>
+
+      <!-- ===== PARÂMETROS ===== -->
+      <section class="panel-card">
+        <h2 class="panel-title">
+          <span class="icon">⚙️</span>
+          Parâmetros da Sessão
+        </h2>
+
+        <div class="params-grid">
+          <div class="form-group">
+            <label for="pEntry">Valor de entrada (R$)</label>
+            <div class="input-wrap">
+              <span class="input-icon">💰</span>
+              <input type="number" id="pEntry" class="form-input" value="50" min="1" step="1" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="pGoal">Meta de lucro (R$)</label>
+            <div class="input-wrap">
+              <span class="input-icon">🎯</span>
+              <input type="number" id="pGoal" class="form-input" value="500" min="10" step="10" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="pStop">Stop Loss (R$)</label>
+            <div class="input-wrap">
+              <span class="input-icon">🛑</span>
+              <input type="number" id="pStop" class="form-input" value="200" min="10" step="10" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="pAsset">Ativo</label>
+            <div class="input-wrap">
+              <span class="input-icon">📈</span>
+              <select id="pAsset" class="form-select">
+                <option value="EUR/USD">EUR/USD</option>
+                <option value="GBP/USD">GBP/USD</option>
+                <option value="BTC/USD">BTC/USD</option>
+                <option value="ETH/USD">ETH/USD</option>
+                <option value="XAU/USD">XAU/USD (Ouro)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="pTimeframe">Timeframe</label>
+            <div class="input-wrap">
+              <span class="input-icon">⏱️</span>
+              <select id="pTimeframe" class="form-select">
+                <option value="M1">M1 (1 min)</option>
+                <option value="M5">M5 (5 min)</option>
+                <option value="M15">M15 (15 min)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="pExpiry">Expiração</label>
+            <div class="input-wrap">
+              <span class="input-icon">⌛</span>
+              <select id="pExpiry" class="form-select">
+                <option value="1 min">1 minuto</option>
+                <option value="2 min">2 minutos</option>
+                <option value="5 min">5 minutos</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== CONTROLES ===== -->
+      <section class="panel-card">
+        <button class="btn-start" id="btnStart">
+          <span class="icon">▶</span>
+          <span id="btnStartText">Iniciar Robô</span>
+        </button>
+
+        <div class="control-row">
+          <button class="btn-control pause" id="btnPause" disabled>
+            <span>⏸</span>
+            <span id="btnPauseText">Pausar</span>
+          </button>
+          <button class="btn-control stop" id="btnStop" disabled>
+            <span>⏹</span>
+            <span>Parar</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ===== MÉTRICAS ===== -->
+      <section class="panel-card">
+        <h2 class="panel-title">
+          <span class="icon">📊</span>
+          Resumo da Sessão
+        </h2>
+
+        <div class="metrics-grid">
+          <div class="metric-item">
+            <small>Resultado</small>
+            <strong id="mResult">R$ 0,00</strong>
+          </div>
+          <div class="metric-item">
+            <small>Operações</small>
+            <strong id="mTrades">0</strong>
+          </div>
+          <div class="metric-item">
+            <small>Acertos</small>
+            <strong id="mWins">—</strong>
+          </div>
+          <div class="metric-item">
+            <small>Taxa</small>
+            <strong id="mRate">—</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- ===== HISTÓRICO ===== -->
+      <section class="panel-card">
+        <h2 class="panel-title">
+          <span class="icon">📜</span>
+          Histórico de Operações
+        </h2>
+
+        <div class="history-list" id="historyList">
+          <div class="history-empty" id="historyEmpty">
+            <div class="empty-icon">📊</div>
+            <p>Sem operações registadas nesta sessão</p>
+            <small>As operações aparecerão aqui conforme forem executadas pela corretora.</small>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </main>
+
+  <!-- =====================================================
+       MODAL DE CONFIGURAÇÕES DA CONTA E SESSÃO
+  ====================================================== -->
+  <div class="modal-overlay" id="settingsModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>⚙️ Configurações da <span>Conta e Sessão</span></h3>
+          <small>Ajuste os limites, tipo de conta e horário de operação do robô.</small>
+        </div>
+        <button class="modal-close" id="closeSettingsBtn" aria-label="Fechar">✕</button>
+      </div>
+
+      <!-- Conta ativa -->
+      <div class="modal-section-title">Conta Ativa para Operação</div>
+      <div class="modal-account-grid" id="modalAccountGrid">
+        <button class="modal-acc" data-acc="DEMO">
+          <strong>DEMO</strong>
+          <small data-balance="demo">R$ 10.000,00</small>
+        </button>
+        <button class="modal-acc" data-acc="REAL">
+          <strong>REAL</strong>
+          <small data-balance="real">R$ 1.254,80</small>
+        </button>
+        <button class="modal-acc" data-acc="TOURNAMENT">
+          <strong>TORNEIO</strong>
+          <small data-balance="tournament">R$ 5.000,00</small>
+        </button>
+      </div>
+
+      <!-- Limites -->
+      <div class="modal-section-title">Limites de Operação</div>
+      <div class="form-group">
+        <label for="cfgMaxOps">Máximo de operações por sessão</label>
+        <div class="input-wrap">
+          <span class="input-icon">🔢</span>
+          <input type="number" id="cfgMaxOps" class="form-input" value="20" min="1" step="1" />
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="cfgMaxLosses">Máximo de perdas seguidas</label>
+        <div class="input-wrap">
+          <span class="input-icon">🛑</span>
+          <input type="number" id="cfgMaxLosses" class="form-input" value="3" min="1" step="1" />
+        </div>
+      </div>
+
+      <!-- Horário de operação -->
+      <div class="modal-section-title">Horário de Operação</div>
+      <div class="form-group">
+        <label for="cfgMarketHours">Janela de mercado do robô</label>
+        <div class="input-wrap">
+          <span class="input-icon">🕒</span>
+          <select id="cfgMarketHours" class="form-select">
+            <option value="UTC">UTC (Sessão contínua)</option>
+            <option value="OPEN">Apenas com mercado aberto</option>
+            <option value="BOTH">Ambos (UTC + mercado aberto)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button class="modal-btn cancel" id="cancelSettingsBtn">Cancelar</button>
+        <button class="modal-btn save" id="saveSettingsBtn">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= FOOTER ================= -->
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-brand">
+        <a class="brand" onclick="showSalesPage()">
+          <span class="brand-logo">
+            <svg viewBox="0 0 36 28" width="28" height="22" fill="none">
+              <path d="M2 25L10 4L18 17L26 4L34 25H27L25.5 20L18 26L10.5 20L9 25H2Z" fill="url(#g)"/>
+            </svg>
+          </span>
+          <span class="brand-text">GUANY <strong>IQ BOT</strong></span>
+        </a>
+        <p>Inteligência artificial, análise de mercado e tecnologia de automação de operações.</p>
+      </div>
+
+      <div class="footer-links">
+        <a href="#inicio">Início</a>
+        <a href="#corretoras">Corretoras</a>
+        <a href="#beneficios">O Robô</a>
+        <a href="#planos">Planos</a>
+        <a href="#faq">Ajuda</a>
+        <a href="#inicio">Termos e condições</a>
+        <a href="#inicio">Política de privacidade</a>
+        <a href="#inicio">Aviso de risco</a>
+      </div>
+
+      <p class="footer-email">support@guanyiqbot.com</p>
+
+      <div class="footer-bottom">
+        <p>© 2026 GUANY IQ BOT. Todos os direitos reservados.</p>
+        <p>GUANY IQ BOT é uma plataforma tecnológica independente. Não é uma corretora e não garante resultados financeiros. O trading envolve riscos.</p>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script>
+    /* =========================================================
+       ESTADO GLOBAL
+    ========================================================= */
+    const global = {
+      plan: 'Plano Pro',
+      broker: 'Zafirion',
+      brokerAccountType: 'DEMO',
+      guanyEmail: '',
+      // Saldos (serão atualizados pela corretora/backend no futuro)
+      balances: {
+        DEMO: 10000.00,
+        REAL: 1254.80,
+        TOURNAMENT: 5000.00
+      },
+      // Configurações da conta e sessão
+      config: {
+        account: 'DEMO',
+        maxOps: 20,
+        maxLosses: 3,
+        marketHours: 'UTC'
+      }
+    };
+
+    /* =========================================================
+       NAVBAR: AÇÕES POR VISTA
+    ========================================================= */
+    const salesNav = document.getElementById('salesNav');
+    const salesNavActions = document.getElementById('salesNavActions');
+    const loginNavActions = document.getElementById('loginNavActions');
+    const brokerNavActions = document.getElementById('brokerNavActions');
+    const robotNavActions = document.getElementById('robotNavActions');
+    const mobileMenu = document.getElementById('mobileMenu');
+    const brandLink = document.getElementById('brandLink');
+    const menuToggle = document.getElementById('menuToggle');
+    menuToggle.addEventListener('click', () => mobileMenu.classList.toggle('open'));
+    mobileMenu.querySelectorAll('a').forEach(l => l.addEventListener('click', () => mobileMenu.classList.remove('open')));
+
+    function updateNavbar(view) {
+      salesNav.classList.add('hidden');
+      salesNavActions.classList.add('hidden');
+      loginNavActions.classList.add('hidden');
+      brokerNavActions.classList.add('hidden');
+      robotNavActions.classList.add('hidden');
+      mobileMenu.classList.remove('open');
+
+      if (view === 'sales') {
+        salesNav.classList.remove('hidden');
+        salesNavActions.classList.remove('hidden');
+      } else if (view === 'login') {
+        loginNavActions.classList.remove('hidden');
+      } else if (view === 'broker') {
+        brokerNavActions.classList.remove('hidden');
+      } else if (view === 'robot') {
+        robotNavActions.classList.remove('hidden');
+      }
+    }
+
+    /* =========================================================
+       NAVEGAÇÃO ENTRE VISTAS
+    ========================================================= */
+    const salesPage = document.getElementById('salesPage');
+    const loginPage = document.getElementById('loginPage');
+    const brokerPage = document.getElementById('brokerPage');
+    const robotPage = document.getElementById('robotPage');
+
+    function hideAllPages() {
+      salesPage.classList.add('hidden');
+      loginPage.classList.add('hidden');
+      brokerPage.classList.add('hidden');
+      robotPage.classList.add('hidden');
+    }
+
+    function openLogin(planName = 'Plano Selecionado') {
+      global.plan = planName;
+      document.getElementById('selectedPlanLabel').textContent = planName;
+      hideAllPages();
+      loginPage.classList.remove('hidden');
+      updateNavbar('login');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function showSalesPage() {
+      hideAllPages();
+      salesPage.classList.remove('hidden');
+      updateNavbar('sales');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function openBrokerPage() {
+      hideAllPages();
+      brokerPage.classList.remove('hidden');
+      document.getElementById('loggedUserLabel').textContent = global.guanyEmail || 'Sessão autenticada';
+      document.getElementById('brokerSelect').value = global.broker;
+      updateNavbar('broker');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function openRobotPage() {
+      hideAllPages();
+      robotPage.classList.remove('hidden');
+      updateNavbar('robot');
+      document.getElementById('userChip').textContent = global.guanyEmail || 'user@email.com';
+      document.getElementById('brokerLabel').textContent = global.broker;
+      // aplicar saldo/config iniciais
+      global.config.account = global.brokerAccountType;
+      renderAccountState();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function preselectBroker(name) {
+      global.broker = name;
+      showToast(`Corretora ${name} selecionada.`, 'info');
+      openLogin(global.plan);
+    }
+
+    brandLink.addEventListener('click', showSalesPage);
+
+    /* =========================================================
+       TOAST
+    ========================================================= */
+    function showToast(message, type = 'info') {
+      const toast = document.createElement('div');
+      toast.className = `toast ${type}`;
+      toast.textContent = message;
+      document.getElementById('toastContainer').appendChild(toast);
+      setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transition = '0.3s ease';
+        setTimeout(() => toast.remove(), 320);
+      }, 2800);
+    }
+
+    /* =========================================================
+       LOGIN GUANY
+    ========================================================= */
+    const loginForm = document.getElementById('loginForm');
+    const emailInput = document.getElementById('email');
+    const passwordInput = document.getElementById('password');
+    const togglePass = document.getElementById('togglePass');
+    const submitBtn = document.getElementById('submitBtn');
+    const submitText = document.getElementById('submitText');
+    const forgotLink = document.getElementById('forgotLink');
+
+    togglePass.addEventListener('click', () => {
+      const isPass = passwordInput.type === 'password';
+      passwordInput.type = isPass ? 'text' : 'password';
+      togglePass.textContent = isPass ? '🙈' : '👁';
+    });
+
+    forgotLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      const email = emailInput.value.trim();
+      if (!email) {
+        showToast('Introduza o seu e-mail para recuperar a palavra-passe.', 'error');
+        emailInput.focus();
+        return;
+      }
+      showToast(`Instruções de recuperação enviadas para ${email}.`, 'success');
+    });
+
+    loginForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const email = emailInput.value.trim();
+      const password = passwordInput.value.trim();
+
+      if (!email || !email.includes('@')) {
+        showToast('Introduza um e-mail válido.', 'error');
+        emailInput.focus();
+        return;
+      }
+      if (password.length < 4) {
+        showToast('Introduza a sua palavra-passe.', 'error');
+        passwordInput.focus();
+        return;
+      }
+
+      global.guanyEmail = email;
+      submitBtn.disabled = true;
+      submitText.textContent = 'A validar credenciais...';
+
+      setTimeout(() => {
+        submitText.textContent = 'Acesso autorizado ✓';
+        showToast('Login GUANY concluído. Agora ligue a sua corretora.', 'success');
+
+        setTimeout(() => {
+          submitBtn.disabled = false;
+          submitText.textContent = 'Entrar e continuar';
+          openBrokerPage();
+        }, 700);
+      }, 900);
+    });
+
+    /* =========================================================
+       LOGIN CORRETORA
+    ========================================================= */
+    const brokerForm = document.getElementById('brokerForm');
+    const brokerSelect = document.getElementById('brokerSelect');
+    const brokerEmail = document.getElementById('brokerEmail');
+    const brokerPassword = document.getElementById('brokerPassword');
+    const toggleBrokerPass = document.getElementById('toggleBrokerPass');
+    const brokerSubmitBtn = document.getElementById('brokerSubmitBtn');
+    const brokerSubmitText = document.getElementById('brokerSubmitText');
+    const brokerEmailLabel = document.getElementById('brokerEmailLabel');
+    const accButtons = document.querySelectorAll('#accountToggle .acc-btn');
+
+    toggleBrokerPass.addEventListener('click', () => {
+      const isPass = brokerPassword.type === 'password';
+      brokerPassword.type = isPass ? 'text' : 'password';
+      toggleBrokerPass.textContent = isPass ? '🙈' : '👁';
+    });
+
+    accButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        accButtons.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        global.brokerAccountType = btn.dataset.acc;
+        brokerEmailLabel.textContent = global.brokerAccountType === 'DEMO'
+          ? 'E-mail / ID da conta DEMO'
+          : 'E-mail / ID da conta REAL';
+      });
+    });
+
+    brokerSelect.addEventListener('change', () => {
+      global.broker = brokerSelect.value;
+    });
+
+    brokerForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      global.broker = brokerSelect.value;
+      const acc = brokerEmail.value.trim();
+      const pass = brokerPassword.value.trim();
+
+      if (!acc) {
+        showToast('Introduza o e-mail ou ID da sua conta na corretora.', 'error');
+        brokerEmail.focus();
+        return;
+      }
+      if (pass.length < 4) {
+        showToast('Introduza a palavra-passe da corretora.', 'error');
+        brokerPassword.focus();
+        return;
+      }
+
+      brokerSubmitBtn.disabled = true;
+      brokerSubmitText.textContent = `A ligar à ${global.broker}...`;
+
+      setTimeout(() => {
+        brokerSubmitText.textContent = 'Conexão estabelecida ✓';
+        showToast(`Conta ${global.brokerAccountType} ligada à ${global.broker}. A abrir painel do robô...`, 'success');
+
+        setTimeout(() => {
+          brokerSubmitBtn.disabled = false;
+          brokerSubmitText.textContent = 'Conectar Conta e Aceder ao Robô';
+          openRobotPage();
+        }, 800);
+      }, 1100);
+    });
+
+    /* =========================================================
+       PAINEL DO ROBÔ — ESTADO E LÓGICA
+    ========================================================= */
+    const el = {
+      robotHeader: document.getElementById('robotHeader'),
+      statusBadge: document.getElementById('statusBadge'),
+      progressCard: document.getElementById('progressCard'),
+      progressValue: document.getElementById('progressValue'),
+      progressFill: document.getElementById('progressFill'),
+      btnStart: document.getElementById('btnStart'),
+      btnStartText: document.getElementById('btnStartText'),
+      btnPause: document.getElementById('btnPause'),
+      btnPauseText: document.getElementById('btnPauseText'),
+      btnStop: document.getElementById('btnStop'),
+      mResult: document.getElementById('mResult'),
+      mTrades: document.getElementById('mTrades'),
+      mWins: document.getElementById('mWins'),
+      mRate: document.getElementById('mRate'),
+      historyList: document.getElementById('historyList'),
+      historyEmpty: document.getElementById('historyEmpty'),
+      balanceValue: document.getElementById('balanceValue'),
+      activeAccountTag: document.getElementById('activeAccountTag'),
+      accountTypeLabel: document.getElementById('accountTypeLabel'),
+      accountBrokerLabel: document.getElementById('accountBrokerLabel'),
+      accountTabs: document.querySelectorAll('#accountTabs .acc-tab'),
+      paramsInputs: ['pEntry','pGoal','pStop','pAsset','pTimeframe','pExpiry'].map(id => document.getElementById(id))
+    };
+
+    const state = {
+      status: 'stopped',
+      result: 0,
+      trades: 0,
+      wins: 0,
+      consecutiveLosses: 0,
+      goal: 500
+    };
+
+    function formatBRL(v) {
+      return v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    }
+
+    /* ---------- RENDERIZAR CONTAS E SALDOS ---------- */
+    function renderAccountState() {
+      const acc = global.config.account;
+      const balance = global.balances[acc] || 0;
+
+      el.balanceValue.textContent = formatBRL(balance);
+      el.activeAccountTag.textContent = acc;
+      el.accountTypeLabel.textContent = acc;
+      el.accountBrokerLabel.textContent = global.broker;
+
+      // Aplicar aba ativa
+      el.accountTabs.forEach(tab => {
+        tab.classList.toggle('active', tab.dataset.acc === acc);
+      });
+
+      // Atualizar saldos nas abas
+      document.querySelectorAll('[data-balance]').forEach(node => {
+        const key = node.dataset.balance;
+        const mapKey = key === 'demo' ? 'DEMO' :
+                       key === 'real' ? 'REAL' :
+                       key === 'tournament' ? 'TOURNAMENT' : null;
+        if (mapKey && global.balances[mapKey] !== undefined) {
+          node.textContent = formatBRL(global.balances[mapKey]);
+        }
+      });
+
+      // Atualizar modal
+      document.querySelectorAll('#modalAccountGrid .modal-acc').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.acc === acc);
+      });
+    }
+
+    /* ---------- ABAS DE CONTA (ALTERAR CONTA ATIVA) ---------- */
+    el.accountTabs.forEach(tab => {
+      tab.addEventListener('click', () => {
+        if (state.status === 'running') {
+          showToast('Pare o robô antes de trocar de conta.', 'error');
+          return;
+        }
+        global.config.account = tab.dataset.acc;
+        renderAccountState();
+        showToast(`Conta ativa alterada para ${tab.dataset.acc}.`, 'info');
+      });
+    });
+
+    /* ---------- ATUALIZAR UI DO ROBÔ ---------- */
+    function updateUI() {
+      const { status } = state;
+
+      el.robotHeader.classList.remove('running', 'paused');
+      el.statusBadge.classList.remove('running', 'paused');
+
+      if (status === 'running') {
+        el.robotHeader.classList.add('running');
+        el.statusBadge.classList.add('running');
+        el.statusBadge.textContent = 'EM OPERAÇÃO';
+      } else if (status === 'paused') {
+        el.robotHeader.classList.add('paused');
+        el.statusBadge.classList.add('paused');
+        el.statusBadge.textContent = 'PAUSADO';
+      } else {
+        el.statusBadge.textContent = 'EM ESPERA';
+      }
+
+      if (status === 'stopped') {
+        el.btnStart.disabled = false;
+        el.btnStartText.textContent = 'Iniciar Robô';
+        el.btnPause.disabled = true;
+        el.btnPauseText.textContent = 'Pausar';
+        el.btnStop.disabled = true;
+        el.progressCard.classList.add('hidden');
+        el.paramsInputs.forEach(i => i.disabled = false);
+      }
+      if (status === 'running') {
+        el.btnStart.disabled = true;
+        el.btnStartText.textContent = 'Robô em Execução';
+        el.btnPause.disabled = false;
+        el.btnPauseText.textContent = 'Pausar';
+        el.btnStop.disabled = false;
+        el.progressCard.classList.remove('hidden');
+        el.paramsInputs.forEach(i => i.disabled = true);
+      }
+      if (status === 'paused') {
+        el.btnStart.disabled = true;
+        el.btnPause.disabled = false;
+        el.btnPauseText.textContent = 'Retomar';
+        el.btnStop.disabled = false;
+        el.paramsInputs.forEach(i => i.disabled = true);
+      }
+
+      // Progresso
+      const pct = Math.min(100, Math.max(0, (state.result / state.goal) * 100));
+      el.progressFill.style.width = `${pct}%`;
+      el.progressValue.textContent = `${formatBRL(state.result)} / ${formatBRL(state.goal)}`;
+    }
+
+    function updateMetrics() {
+      el.mTrades.textContent = state.trades;
+      el.mWins.textContent = state.trades > 0 ? state.wins : '—';
+      const rate = state.trades > 0
+        ? ((state.wins / state.trades) * 100).toFixed(0) + '%'
+        : '—';
+      el.mRate.textContent = rate;
+
+      el.mResult.textContent = (state.result >= 0 ? '+ ' : '- ') + formatBRL(Math.abs(state.result));
+      el.mResult.className = state.result >= 0 ? 'positive' : 'negative';
+    }
+
+    /* ---------- BOTÕES INICIAR / PAUSAR / PARAR ---------- */
+    function startRobot() {
+      state.goal = Number(document.getElementById('pGoal').value) || 500;
+      state.result = 0;
+      state.trades = 0;
+      state.wins = 0;
+      state.consecutiveLosses = 0;
+      state.status = 'running';
+
+      // reset histórico visual
+      el.historyList.innerHTML = '';
+      el.historyList.appendChild(el.historyEmpty);
+      el.historyEmpty.classList.remove('hidden');
+
+      updateUI();
+      updateMetrics();
+
+      showToast(
+        `🤖 Robô iniciado • ${global.broker} • Conta ${global.config.account}`,
+        'success'
+      );
+    }
+
+    function pauseRobot() {
+      if (state.status === 'running') {
+        state.status = 'paused';
+        showToast('⏸ Operações em pausa.', 'info');
+      } else if (state.status === 'paused') {
+        state.status = 'running';
+        showToast('▶ Operações retomadas.', 'success');
+      }
+      updateUI();
+    }
+
+    function stopRobot(reason) {
+      state.status = 'stopped';
+      if (reason) showToast(reason, 'info');
+      updateUI();
+    }
+
+    function logout() {
+      global.guanyEmail = '';
+      showToast('Sessão terminada.', 'info');
+      setTimeout(() => showSalesPage(), 600);
+    }
+
+    el.btnStart.addEventListener('click', startRobot);
+    el.btnPause.addEventListener('click', pauseRobot);
+    el.btnStop.addEventListener('click', () => {
+      state.result = 0;
+      state.trades = 0;
+      state.wins = 0;
+      state.consecutiveLosses = 0;
+      updateMetrics();
+      stopRobot('⏹ Robô parado. Sessão encerrada.');
+    });
+
+    document.getElementById('pGoal').addEventListener('change', (e) => {
+      state.goal = Number(e.target.value) || 500;
+      updateUI();
+    });
+
+    /* =========================================================
+       MODAL DE CONFIGURAÇÕES
+    ========================================================= */
+    const settingsModal = document.getElementById('settingsModal');
+    const openSettingsBtn = document.getElementById('openSettingsBtn');
+    const closeSettingsBtn = document.getElementById('closeSettingsBtn');
+    const cancelSettingsBtn = document.getElementById('cancelSettingsBtn');
+    const saveSettingsBtn = document.getElementById('saveSettingsBtn');
+
+    const modalAccountGrid = document.getElementById('modalAccountGrid');
+    const cfgMaxOps = document.getElementById('cfgMaxOps');
+    const cfgMaxLosses = document.getElementById('cfgMaxLosses');
+    const cfgMarketHours = document.getElementById('cfgMarketHours');
+
+    let modalTempAccount = global.config.account;
+
+    function openSettingsModal() {
+      modalTempAccount = global.config.account;
+      cfgMaxOps.value = global.config.maxOps;
+      cfgMaxLosses.value = global.config.maxLosses;
+      cfgMarketHours.value = global.config.marketHours;
+
+      document.querySelectorAll('#modalAccountGrid .modal-acc').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.acc === modalTempAccount);
+      });
+
+      settingsModal.classList.add('open');
+    }
+
+    function closeSettingsModal() {
+      settingsModal.classList.remove('open');
+    }
+
+    openSettingsBtn.addEventListener('click', openSettingsModal);
+    closeSettingsBtn.addEventListener('click', closeSettingsModal);
+    cancelSettingsBtn.addEventListener('click', closeSettingsModal);
+
+    settingsModal.addEventListener('click', (e) => {
+      if (e.target === settingsModal) closeSettingsModal();
+    });
+
+    modalAccountGrid.querySelectorAll('.modal-acc').forEach(btn => {
+      btn.addEventListener('click', () => {
+        modalTempAccount = btn.dataset.acc;
+        modalAccountGrid.querySelectorAll('.modal-acc').forEach(b => {
+          b.classList.toggle('active', b.dataset.acc === modalTempAccount);
+        });
+      });
+    });
+
+    saveSettingsBtn.addEventListener('click', () => {
+      if (state.status === 'running' && modalTempAccount !== global.config.account) {
+        showToast('Pare o robô antes de trocar de conta.', 'error');
+        return;
+      }
+
+      global.config.account = modalTempAccount;
+      global.config.maxOps = Number(cfgMaxOps.value) || 20;
+      global.config.maxLosses = Number(cfgMaxLosses.value) || 3;
+      global.config.marketHours = cfgMarketHours.value;
+
+      renderAccountState();
+      closeSettingsModal();
+      showToast(
+        `Configurações guardadas • Conta ${global.config.account} • Máx. ${global.config.maxOps} ops • ${global.config.maxLosses} perdas • ${global.config.marketHours}`,
+        'success'
+      );
+    });
+
+    /* =========================================================
+       API PÚBLICA PARA OPERAÇÕES REAIS
+       GUANY.addTrade({ asset, direction, timeframe, entry, result, amount })
+    ========================================================= */
+    window.GUANY = {
+      addTrade({ asset, direction, timeframe, entry, result, amount }) {
+        const now = new Date().toTimeString().slice(0, 8);
+
+        state.trades += 1;
+        if (result === 'WIN') {
+          state.wins += 1;
+          state.result += amount;
+          state.consecutiveLosses = 0;
+          global.balances[global.config.account] += amount;
+        } else {
+          state.result -= amount;
+          state.consecutiveLosses += 1;
+          global.balances[global.config.account] -= amount;
+        }
+
+        renderAccountState();
+        updateMetrics();
+        updateUI();
+
+        el.historyEmpty.classList.add('hidden');
+
+        const item = document.createElement('div');
+        item.className = `history-item ${result === 'WIN' ? 'win' : 'loss'}`;
+        item.innerHTML = `
+          <div class="h-time">
+            <strong>${now.slice(0, 5)}</strong>
+            <span>${timeframe}</span>
+          </div>
+          <div class="h-info">
+            <div class="h-asset">${asset}</div>
+            <div class="h-meta">
+              <span class="h-dir ${direction === 'CALL' ? 'call' : 'put'}">${direction === 'CALL' ? 'CALL ▲' : 'PUT ▼'}</span>
+              Entrada: ${formatBRL(entry)}
+            </div>
+          </div>
+          <div class="h-result ${result === 'WIN' ? 'win' : 'loss'}">
+            ${result === 'WIN' ? '+' : '-'} ${formatBRL(amount)}
+            <small>${result === 'WIN' ? 'Vitória' : 'Derrota'}</small>
+          </div>
+        `;
+        el.historyList.prepend(item);
+
+        // Verificações de limites
+        const stop = Number(document.getElementById('pStop').value) || 200;
+        if (state.result >= state.goal) {
+          showToast('🎯 Meta atingida! Sessão concluída com sucesso.', 'success');
+          stopRobot();
+        } else if (state.result <= -Math.abs(stop)) {
+          showToast('🛑 Stop Loss atingido. Sessão encerrada.', 'error');
+          stopRobot();
+        } else if (state.trades >= global.config.maxOps) {
+          showToast(`⏹ Limite de ${global.config.maxOps} operações atingido.`, 'info');
+          stopRobot();
+        } else if (state.consecutiveLosses >= global.config.maxLosses) {
+          showToast(`🛑 ${global.config.maxLosses} perdas seguidas. Sessão encerrada.`, 'error');
+          stopRobot();
+        }
+      }
+    };
+
+    /* Inicialização */
+    updateNavbar('sales');
+    updateUI();
+    updateMetrics();
+    renderAccountState();
+  </script>
+</body>
+</html>
