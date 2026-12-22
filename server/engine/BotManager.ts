@@ -1948,7 +1948,7 @@ export class UserBotRuntime extends EventEmitter {
 
     this.reconciliation.evaluateBalanceSync(this.client.getActiveBalance(), matching.accountMode);
     this.evaluateRiskLimitsAfterSettlement();
-    this.emitStateUpdate();
+    this.emitStateUpdate('IMMEDIATE');
     if (currentBal === null) {
       await this.syncPostSettlementBalance(matching.id);
     }

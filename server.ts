@@ -1132,11 +1132,26 @@ async function bootstrapServer() {
     runtime.on('stateDelta', onStateDelta);
     runtime.on('candleUpdate', onCandle);
 
+    const stateSyncTicker = setInterval(() => {
+      if (ws.readyState !== ws.OPEN) return;
+      try {
+        const snap = runtime.getSnapshot();
+        const sv = Number(snap.stateVersion || 0);
+        if (sv > lastSentStateVersion) {
+          lastSentStateVersion = sv;
+          sendPayload('snapshot', snap);
+        }
+      } catch {
+        // ignore
+      }
+    }, 2_000);
+
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
       clearInterval(heartbeatTimer);
+      clearInterval(stateSyncTicker);
       runtime.off('stateUpdate', onState);
       runtime.off('stateDelta', onStateDelta);
       runtime.off('candleUpdate', onCandle);
