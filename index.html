@@ -1084,6 +1084,48 @@
       margin-top: 2px;
     }
 
+    /* ===== RELÓGIO DA VELA, CONTADORES & PAINEL DE SINAIS ===== */
+    .sync-clock-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: rgba(6, 14, 32, 0.85);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      margin-bottom: 0;
+      flex-wrap: wrap;
+    }
+    .sync-clock-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .sync-clock-meta strong {
+      font-size: 0.78rem;
+      font-weight: 800;
+      color: #fff;
+      letter-spacing: 0.3px;
+    }
+    .sync-clock-meta small {
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+    .sync-clock-value {
+      font-size: 1.45rem;
+      font-weight: 800;
+      color: var(--cyan);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: 0.8px;
+      text-shadow: 0 0 18px rgba(56, 189, 248, 0.45);
+    }
+    .sync-clock-value.new-candle {
+      color: var(--green);
+      font-size: 0.96rem;
+      text-shadow: 0 0 16px rgba(34, 197, 94, 0.55);
+    }
+
     .history-item:hover { border-color: rgba(56, 189, 253, 0.5); }
     @keyframes fadeSlide {
       from { opacity: 0; transform: translateY(-6px); }
@@ -1596,6 +1638,61 @@
       .strategy-toggles-grid { grid-template-columns: repeat(2, 1fr); }
       .account-toggle.four { grid-template-columns: repeat(4, 1fr); }
       .robot-header-card { padding: 30px 26px; }
+    }
+
+    /* ============ PERFORMANCE, BUSY STATE & ANDROID MOBILE ============ */
+    .mb-0 { margin-bottom: 0 !important; }
+    .is-busy {
+      opacity: 0.72 !important;
+      cursor: progress !important;
+      pointer-events: none;
+    }
+    .history-list {
+      contain: layout style;
+      content-visibility: auto;
+      contain-intrinsic-size: auto 260px;
+    }
+    .history-item {
+      will-change: auto;
+      animation: none;
+    }
+    .status-dot, .badge-dot, .live-dot {
+      will-change: opacity, transform;
+    }
+
+    @media (max-width: 768px) {
+      .navbar {
+        background: rgba(3, 7, 18, 0.94);
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+      }
+      .login-card, .broker-card, .robot-header-card, .params-card, .history-card, .modal-card {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      }
+      .modal-overlay {
+        backdrop-filter: blur(3px);
+        -webkit-backdrop-filter: blur(3px);
+      }
+      .brand-logo, .trust-icon, .stat-icon {
+        filter: none;
+      }
+      .avatar, .avatar-ring {
+        animation: none;
+      }
+      .btn-primary, .btn-secondary, .btn-start, .btn-control {
+        transition: opacity 0.14s ease, transform 0.14s ease;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
     }
   </style>
 </head>

@@ -108,15 +108,33 @@ class ApiClient {
     return this.token;
   }
 
+  private inFlightRequests = new Map<string, Promise<unknown>>();
+
   async checkHealth(): Promise<HealthStatus> {
-    const res = await fetch('/api/health', { cache: 'no-store' });
-    if (!res.ok) {
-      throw new Error(`Servidor indisponível (HTTP ${res.status})`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`Servidor indisponível (HTTP ${res.status})`);
+      }
+      return (await res.json()) as HealthStatus;
+    } finally {
+      clearTimeout(timer);
     }
-    return (await res.json()) as HealthStatus;
   }
 
-  private async request<T>(url: string, options: RequestInit = {}): Promise<T> {
+  private async request<T>(
+    url: string,
+    options: RequestInit = {},
+    meta: { timeoutMs?: number; dedupKey?: string } = {},
+  ): Promise<T> {
+    const dedupKey = meta.dedupKey || '';
+    if (dedupKey && this.inFlightRequests.has(dedupKey)) {
+      return this.inFlightRequests.get(dedupKey) as Promise<T>;
+    }
+
+    const timeoutMs = meta.timeoutMs ?? 12_000;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...(options.headers as Record<string, string> | undefined),
@@ -125,17 +143,60 @@ class ApiClient {
       headers.Authorization = `Bearer ${this.token}`;
     }
 
-    const res = await fetch(url, { ...options, headers });
-    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      const msg = typeof data.error === 'string' ? data.error : `Erro HTTP ${res.status}`;
-      const snapshot =
-        data.snapshot && typeof data.snapshot === 'object'
-          ? (data.snapshot as SessionSnapshot)
-          : undefined;
-      throw new ApiControlError(msg, snapshot);
+    const exec = async (): Promise<T> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, {
+          ...options,
+          headers,
+          signal: options.signal ?? controller.signal,
+        });
+        const rawText = await res.text();
+        let data: Record<string, unknown> = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            throw new ApiControlError(
+              res.ok
+                ? 'Resposta inválida do servidor (JSON malformado).'
+                : `Erro HTTP ${res.status}`,
+            );
+          }
+        }
+        if (!res.ok) {
+          const msg = typeof data.error === 'string' ? data.error : `Erro HTTP ${res.status}`;
+          const snapshot =
+            data.snapshot && typeof data.snapshot === 'object'
+              ? (data.snapshot as SessionSnapshot)
+              : undefined;
+          throw new ApiControlError(msg, snapshot);
+        }
+        return data as T;
+      } catch (err) {
+        if (err instanceof ApiControlError) throw err;
+        if (err instanceof Error && err.name === 'AbortError') {
+          throw new ApiControlError(`Tempo limite excedido (${Math.round(timeoutMs / 1000)}s).`);
+        }
+        throw new ApiControlError(
+          err instanceof Error ? err.message : 'Erro de rede ao comunicar com o servidor.',
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const promise = exec();
+    if (dedupKey) {
+      this.inFlightRequests.set(dedupKey, promise);
+      promise.finally(() => {
+        if (this.inFlightRequests.get(dedupKey) === promise) {
+          this.inFlightRequests.delete(dedupKey);
+        }
+      });
     }
-    return data as T;
+    return promise;
   }
 
   async loginWithCredentials(
@@ -491,6 +552,7 @@ class ApiClient {
     onCandleUpdate: (payload: unknown) => void,
     onDisconnect: () => void,
     onConnect?: () => void,
+    onStatePatch?: (patch: Partial<SessionSnapshot>) => void,
   ): () => void {
     if (!this.token) return () => {};
     let closed = false;
@@ -498,6 +560,26 @@ class ApiClient {
     let retryTimer: number | null = null;
     let heartbeatTimer: number | null = null;
     let lastMessageAt = Date.now();
+    let retryDelayMs = 1_500;
+    let lastStateVersion = -1;
+    let lastSyncSessionId = '';
+
+    const shouldAccept = (payload: Partial<SessionSnapshot> | null | undefined): boolean => {
+      if (!payload || typeof payload !== 'object') return false;
+      const incomingSession = String(payload.syncSessionId || '');
+      const incomingVer = Number(payload.stateVersion);
+      if (incomingSession && lastSyncSessionId && incomingSession !== lastSyncSessionId) {
+        lastSyncSessionId = incomingSession;
+        lastStateVersion = Number.isFinite(incomingVer) ? incomingVer : -1;
+        return true;
+      }
+      if (incomingSession) lastSyncSessionId = incomingSession;
+      if (Number.isFinite(incomingVer) && incomingVer > 0) {
+        if (lastStateVersion > 0 && incomingVer < lastStateVersion) return false;
+        lastStateVersion = incomingVer;
+      }
+      return true;
+    };
 
     const clearHeartbeat = () => {
       if (heartbeatTimer !== null) {
@@ -515,6 +597,7 @@ class ApiClient {
 
       ws.onopen = () => {
         lastMessageAt = Date.now();
+        retryDelayMs = 1_500;
         if (!closed && onConnect) {
           onConnect();
         }
@@ -544,7 +627,11 @@ class ApiClient {
         try {
           const msg = JSON.parse(String(evt.data)) as { type: string; data: unknown };
           if (msg.type === 'snapshot') {
-            onSnapshot(msg.data as SessionSnapshot);
+            const snap = msg.data as SessionSnapshot;
+            if (shouldAccept(snap)) onSnapshot(snap);
+          } else if (msg.type === 'statePatch' && onStatePatch) {
+            const patch = msg.data as Partial<SessionSnapshot>;
+            if (shouldAccept(patch)) onStatePatch(patch);
           } else if (msg.type === 'candleUpdate') {
             onCandleUpdate(msg.data);
           }
@@ -567,7 +654,9 @@ class ApiClient {
         clearHeartbeat();
         if (!closed) {
           onDisconnect();
-          retryTimer = window.setTimeout(connect, 2500);
+          const delay = retryDelayMs;
+          retryDelayMs = Math.min(10_000, Math.round(retryDelayMs * 1.8));
+          retryTimer = window.setTimeout(connect, delay);
         }
       };
     };
@@ -579,6 +668,10 @@ class ApiClient {
       clearHeartbeat();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
         try {
           ws.close();
         } catch {

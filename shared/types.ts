@@ -1338,6 +1338,7 @@ export interface ScannerTelemetrySnapshot {
   currentlyAnalyzingBatch: string[];
   scannedAssetsCount: number;
   opportunitiesFoundCount: number;
+  executedTradesCount?: number;
   temporarilyUnavailableCount: number;
   lastAssetCatalogUpdatedAt: number | null;
   lastScanCycleFinishedAt: number | null;
@@ -1346,6 +1347,37 @@ export interface ScannerTelemetrySnapshot {
   opportunities: ScannerAssetRecord[];
   temporarilyUnavailable: ScannerAssetRecord[];
   analyzedAssets: ScannerAssetRecord[];
+}
+
+export type SignalCardState =
+  | 'ANALISANDO'
+  | 'OPORTUNIDADE_IDENTIFICADA'
+  | 'A_VALIDAR'
+  | 'SINAL_CONFIRMADO'
+  | 'ENTRADA_PREPARADA'
+  | 'EXECUTANDO'
+  | 'OPERACAO_CONFIRMADA'
+  | 'OPERACAO_CONCLUIDA'
+  | 'SINAL_CANCELADO'
+  | 'ERRO_DE_EXECUCAO';
+
+export interface LiveSignalCard {
+  signalId: string;
+  asset: string;
+  direction: TradeDirection | 'AGUARDAR';
+  strategyId: string | null;
+  strategyName: string;
+  engineLabel: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  state: SignalCardState;
+  stateLabel: string;
+  plannedEntryTimeMs: number | null;
+  rationale: string;
+  score: number | null;
+  brokerOrderId: string | null;
+  executedPrice: number | null;
+  updatedAt: number;
 }
 
 export interface MarketSeparatedStat {
@@ -3352,6 +3384,9 @@ export interface SessionSnapshot {
   tradingKnowledge?: TradingKnowledgeEntry[];
   scannerTelemetry?: ScannerTelemetrySnapshot;
   marketSeparatedStats?: MarketSeparatedStat[];
+  activeSignalCards?: LiveSignalCard[];
+  candleRemainingSec?: number;
+  brokerClockSynced?: boolean;
   serverTimestamp: number;
   serverTimestampMs?: number;
 }

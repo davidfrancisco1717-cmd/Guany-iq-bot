@@ -33,6 +33,7 @@ import type {
   ForexPositionRecord,
   ForexRiskStats,
   InternalEngineStatus,
+  LiveSignalCard,
   MarketCategory,
   MarketModality,
   MarketType,
@@ -44,6 +45,7 @@ import type {
   ScannerAssetRecord,
   ScannerTelemetrySnapshot,
   SessionSnapshot,
+  SignalCardState,
   StrategyId,
   StrengthWeaknessReversalSnapshot,
   SyncStatus,
@@ -304,6 +306,36 @@ export class UserBotRuntime extends EventEmitter {
   private lastScanDurationMs: number | null = null;
   private currentlyAnalyzingBatch: string[] = [];
   private scannerRecords = new Map<string, ScannerAssetRecord>();
+  private stateEmitTimer: NodeJS.Timeout | null = null;
+  private lastStateEmitAtMs = 0;
+  private static readonly STATE_EMIT_MIN_INTERVAL_MS = 350;
+  private static readonly SNAPSHOT_SLOW_CACHE_TTL_MS = 2_500;
+  private snapshotSlowCache: {
+    cachedAtMs: number;
+    accountMode: AccountMode;
+    totalTradesCount: number;
+    forexPositions: ReturnType<typeof listForexPositions>;
+    blockedOperations: ReturnType<typeof listBlockedOperations>;
+    analysisHistory: ReturnType<typeof listAnalysisHistory>;
+    events: ReturnType<typeof listEventLogs>;
+    patternStats: ReturnType<typeof getPatternPerformanceStats>;
+    priceActionLearningStats: ReturnType<typeof getPriceActionLearningStats>;
+    operationalMemory: ReturnType<typeof listOperationalMemory>;
+    strategyMetrics: ReturnType<typeof getStrategyPerformanceMetrics>;
+    catalogEntries: ReturnType<typeof listCatalogEntries>;
+    catalogSummary: ReturnType<typeof getCatalogSummary>;
+    mhiStats: ReturnType<typeof getMhiStats>;
+    tradingKnowledge: ReturnType<typeof listTradingKnowledgeEntries>;
+    marketSeparatedStats: ReturnType<typeof getMarketSeparatedStats>;
+  } | null = null;
+
+  getLastBalanceRefreshWallMs(): number {
+    return this.lastBalanceRefreshWallMs;
+  }
+
+  invalidateSnapshotCache(): void {
+    this.snapshotSlowCache = null;
+  }
 
   constructor(params: {
     rawToken: string;
@@ -336,7 +368,7 @@ export class UserBotRuntime extends EventEmitter {
     this.config.tradingMode = initialMarket;
     this.executionManager = new ExecutionManager({
       initialMarket,
-      onStateChanged: () => this.emitStateUpdate(),
+      onStateChanged: () => this.emitStateUpdate('IMMEDIATE'),
     });
     this.reconciliation = new ReconciliationService({
       userKey: this.userKey,
@@ -346,7 +378,7 @@ export class UserBotRuntime extends EventEmitter {
         this.handleOrderSettlement(settlement, fromReconciliation),
       onOptionPositionUpdated: (pos) => this.handleBrokerOptionPositionUpdate(pos),
       onLogEvent: (level, category, message) => this.logEvent(level, category, message),
-      onEmitState: () => this.emitStateUpdate(),
+      onEmitState: () => this.emitStateUpdate('THROTTLED'),
     });
 
     this.reconciliation.updateAssetCounts(this.client.getCachedAssets());
@@ -1209,10 +1241,40 @@ export class UserBotRuntime extends EventEmitter {
     }, 20_000);
   }
 
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timeout (${timeoutMs}ms): ${label}`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async refreshAndTrackAssets(force = true): Promise<AssetMarketInfo[]> {
-    const assets = await this.client.refreshInitializationData(force);
-    this.detectAndLogAssetChanges(assets);
-    return assets;
+    try {
+      const assets = await this.withTimeout(
+        this.client.refreshInitializationData(force),
+        8_000,
+        'catálogo de ativos da corretora',
+      );
+      this.detectAndLogAssetChanges(assets);
+      return assets;
+    } catch (err) {
+      const cached = this.client.getCachedAssets();
+      this.logEventThrottled(
+        'asset-refresh-timeout',
+        30_000,
+        'warn',
+        'broker',
+        `Atualização do catálogo atrasou (${err instanceof Error ? err.message : String(err)}). A usar ${cached.length} ativos em cache.`,
+      );
+      return cached;
+    }
   }
 
   private detectAndLogAssetChanges(assets: AssetMarketInfo[]): void {
@@ -3109,7 +3171,7 @@ export class UserBotRuntime extends EventEmitter {
     for (const item of snap.active) {
       if (item.opportunityType !== 'PROXIMA_VELA' || item.state !== 'PREPARANDO_PROXIMA_VELA') continue;
       const msUntilOpen = item.candleOpenTime * 1000 - nowMs;
-      if (msUntilOpen > 4_500 || msUntilOpen <= 120) continue;
+      if (msUntilOpen > 8_000 || msUntilOpen <= 120) continue;
       if (this.preWarmedSignals.has(item.signalId)) continue;
       this.preWarmedSignals.add(item.signalId);
       if (this.preWarmedSignals.size > 100) {
@@ -3739,6 +3801,9 @@ export class UserBotRuntime extends EventEmitter {
             ? `Idempotência ativa: operação em ${blockingTrade.asset} ainda por confirmar/reconciliar (${blockingTrade.executionState || blockingTrade.status}). Novas entradas suspensas.`
             : 'Idempotência ativa: execução de ordem já em curso.',
         );
+        if (blockingTrade) {
+          void this.reconcileAndSettleTrades(true).catch(() => undefined);
+        }
         return;
       }
 
@@ -3931,10 +3996,14 @@ export class UserBotRuntime extends EventEmitter {
         ).nextStake;
         let preCheck: Awaited<ReturnType<BrokerClient['verifyAssetAvailability']>>;
         try {
-          preCheck = await this.client.verifyAssetAvailability(
-            asset,
-            durationMinutes,
-            { allowDigitalFallback: allowDigital, amount: effectivePreStake },
+          preCheck = await this.withTimeout(
+            this.client.verifyAssetAvailability(
+              asset,
+              durationMinutes,
+              { allowDigitalFallback: allowDigital, amount: effectivePreStake },
+            ),
+            5_000,
+            `disponibilidade de ${asset}`,
           );
         } catch (availErr) {
           const msg = `Erro ao verificar disponibilidade de ${asset}: ${availErr instanceof Error ? availErr.message : String(availErr)}`;
@@ -4004,7 +4073,11 @@ export class UserBotRuntime extends EventEmitter {
         try {
           const cachedSeries = this.binaryCandleHistoryCache.get(cacheKey) ?? [];
           const fetchCount = cachedSeries.length >= 520 ? 80 : 600;
-          const fetched = await this.client.getCandles(asset, timeframeSeconds, fetchCount);
+          const fetched = await this.withTimeout(
+            this.client.getCandles(asset, timeframeSeconds, fetchCount),
+            6_000,
+            `velas ${timeframeSeconds}s de ${asset}`,
+          );
           if (!this.executionManager.isRunCurrent(ctx)) return;
           candles = this.mergeCandleHistory(
             cachedSeries.length > 0
@@ -4051,7 +4124,11 @@ export class UserBotRuntime extends EventEmitter {
           const m15Cached = this.srHtfCandleCache.get(m15Key);
           const allowHtfNetwork = !isAutoSelection || targetIndex < 12 || asset === this.config.activeChartAsset;
           if (allowHtfNetwork && (!m15Cached || nowWallMs - m15Cached.fetchedAtMs > 180_000)) {
-            const fetchedM15 = await this.client.getCandles(asset, 900, 120);
+            const fetchedM15 = await this.withTimeout(
+              this.client.getCandles(asset, 900, 120),
+              4_000,
+              `velas M15 de ${asset}`,
+            );
             if (fetchedM15.length > 0) {
               this.srHtfCandleCache.set(m15Key, { candles: fetchedM15, fetchedAtMs: nowWallMs });
             }
@@ -4061,7 +4138,11 @@ export class UserBotRuntime extends EventEmitter {
           const h1Key = `${asset}:3600`;
           const h1Cached = this.srHtfCandleCache.get(h1Key);
           if (allowHtfNetwork && (!h1Cached || nowWallMs - h1Cached.fetchedAtMs > 600_000)) {
-            const fetchedH1 = await this.client.getCandles(asset, 3600, 100);
+            const fetchedH1 = await this.withTimeout(
+              this.client.getCandles(asset, 3600, 100),
+              4_000,
+              `velas H1 de ${asset}`,
+            );
             if (fetchedH1.length > 0) {
               this.srHtfCandleCache.set(h1Key, { candles: fetchedH1, fetchedAtMs: nowWallMs });
             }
@@ -4762,20 +4843,26 @@ export class UserBotRuntime extends EventEmitter {
       };
 
       const configuredTfMs = Math.max(60, this.config.timeframeSeconds || 60) * 1000;
-      const cycleSoftBudgetMs = Math.max(20_000, configuredTfMs * 0.75);
+      const cycleSoftBudgetMs = Math.min(18_000, Math.max(12_000, configuredTfMs * 0.35));
       for (let i = 0; i < scanTargets.length; i += SCAN_BATCH_SIZE) {
         if (!this.executionManager.isRunCurrent(ctx) || shouldStopManualDispatch) break;
+        const brokerNowMs = this.getBrokerClockMs();
+        const msIntoCandle = ((brokerNowMs % configuredTfMs) + configuredTfMs) % configuredTfMs;
+        const msUntilCandleClose = configuredTfMs - msIntoCandle;
         if (
           isAutoSelection &&
           validAutoCandidates.length > 0 &&
-          Date.now() - scanCycleStartMs >= cycleSoftBudgetMs
+          (Date.now() - scanCycleStartMs >= cycleSoftBudgetMs || msUntilCandleClose <= 10_000)
         ) {
+          break;
+        }
+        if (isAutoSelection && validAutoCandidates.length === 0 && i > 0 && msUntilCandleClose <= 4_000) {
           break;
         }
         const batch = scanTargets.slice(i, i + SCAN_BATCH_SIZE);
         this.currentlyAnalyzingBatch = batch.map((b) => b.asset);
         this.currentlyAnalyzingAsset = batch[0]?.asset ?? null;
-        this.emitStateUpdate();
+        this.emitStateUpdate('THROTTLED');
         if (isAutoSelection) {
           await Promise.all(batch.map((t, offset) => processTarget(t, i + offset)));
         } else {
@@ -5454,7 +5541,7 @@ export class UserBotRuntime extends EventEmitter {
       const balanceFresh =
         Boolean(params.fromSynchronizer) &&
         Boolean(this.client.getActiveBalance()) &&
-        Date.now() - this.lastBalanceRefreshWallMs <= 6_000;
+        Date.now() - this.lastBalanceRefreshWallMs <= 10_000;
       if (!balanceFresh) {
         await this.client.refreshBalances().catch(() => []);
         this.lastBalanceRefreshWallMs = Date.now();
@@ -5555,7 +5642,7 @@ export class UserBotRuntime extends EventEmitter {
       const preWarmed = params.fromSynchronizer ? this.preWarmedAvailability.get(asset) : undefined;
       const canUsePreWarm =
         Boolean(preWarmed) &&
-        Date.now() - preWarmed!.checkedAtMs <= 5_000 &&
+        Date.now() - preWarmed!.checkedAtMs <= 9_000 &&
         preWarmed!.durationMinutes === tradeDuration &&
         Math.abs(preWarmed!.amount - stake) < 0.001 &&
         preWarmed!.result.available;
@@ -7409,6 +7496,7 @@ export class UserBotRuntime extends EventEmitter {
       currentlyAnalyzingBatch: [...this.currentlyAnalyzingBatch],
       scannedAssetsCount: analyzedAssets.length,
       opportunitiesFoundCount: opportunities.length,
+      executedTradesCount: countTrades(this.userKey),
       temporarilyUnavailableCount: records.filter((r) => r.status === 'INDISPONIVEL_TEMP').length,
       lastAssetCatalogUpdatedAt: this.lastAssetCatalogUpdatedAt,
       lastScanCycleFinishedAt: this.lastScanCycleFinishedAt,
@@ -7417,6 +7505,109 @@ export class UserBotRuntime extends EventEmitter {
       opportunities: opportunities.slice(0, 25),
       temporarilyUnavailable,
       analyzedAssets: analyzedAssets.slice(0, 40),
+    };
+  }
+
+  private getCachedSlowSnapshotData(accountMode: AccountMode) {
+    const now = Date.now();
+    if (
+      this.snapshotSlowCache &&
+      this.snapshotSlowCache.accountMode === accountMode &&
+      now - this.snapshotSlowCache.cachedAtMs < UserBotRuntime.SNAPSHOT_SLOW_CACHE_TTL_MS
+    ) {
+      return this.snapshotSlowCache;
+    }
+    const next = {
+      cachedAtMs: now,
+      accountMode,
+      totalTradesCount: countTrades(this.userKey),
+      forexPositions: listForexPositions(this.userKey, 80),
+      blockedOperations: listBlockedOperations(this.userKey, 80),
+      analysisHistory: listAnalysisHistory(this.userKey, 80),
+      events: listEventLogs(this.userKey, 80),
+      patternStats: getPatternPerformanceStats(this.userKey),
+      priceActionLearningStats: getPriceActionLearningStats(this.userKey),
+      operationalMemory: listOperationalMemory(this.userKey, 60),
+      strategyMetrics: getStrategyPerformanceMetrics(this.userKey, accountMode),
+      catalogEntries: listCatalogEntries(this.userKey, { limit: 80 }),
+      catalogSummary: getCatalogSummary(this.userKey),
+      mhiStats: getMhiStats(this.userKey),
+      tradingKnowledge: listTradingKnowledgeEntries(this.userKey, { limit: 40 }),
+      marketSeparatedStats: getMarketSeparatedStats(this.userKey, { limit: 60 }),
+    };
+    this.snapshotSlowCache = next;
+    return next;
+  }
+
+  private getMergedRecentTrades(recentLimit = 100): TradeRecord[] {
+    const recent = listTrades(this.userKey, recentLimit);
+    const active = listActiveTrades(this.userKey);
+    const merged = new Map<string, TradeRecord>();
+    for (const t of [...active, ...recent]) merged.set(t.id, t);
+    return Array.from(merged.values()).sort((a, b) => b.openedAt - a.openedAt);
+  }
+
+  private getCandleClockMeta() {
+    const brokerMs = this.getBrokerClockMs();
+    const tfMs = Math.max(60, this.config.timeframeSeconds || 60) * 1000;
+    const msIntoCandle = ((brokerMs % tfMs) + tfMs) % tfMs;
+    const candleRemainingSec = Math.max(0, Math.ceil((tfMs - msIntoCandle) / 1000));
+    return {
+      candleRemainingSec,
+      brokerClockSynced: this.client.getConnectionStatus() === 'CONNECTED' && brokerMs > 0,
+    };
+  }
+
+  getLightState(): Partial<SessionSnapshot> {
+    const selectedMarket = this.executionManager.getSelectedMarket();
+    const counts = this.getOpenOperationsCounts();
+    const executionStateSnapshot = this.executionManager.getSnapshot({
+      openTradesCount: counts.openTradesCount,
+      openForexPositionsCount: counts.openForexPositionsCount,
+      brokerConnectionStatus: this.client.getConnectionStatus(),
+    });
+    const syncedConfig: BotConfig = {
+      ...this.config,
+      selectedMarket,
+      tradingMode: selectedMarket,
+    };
+    const trades = this.getMergedRecentTrades(60);
+    const syncSnap = this.reconciliation.getStatus();
+    const clockMeta = this.getCandleClockMeta();
+    return {
+      authenticated: true,
+      broker: this.client.brokerId,
+      connectionStatus: this.client.getConnectionStatus(),
+      accountMode: this.client.getAccountMode(),
+      balances: this.client.getBalancesList(),
+      activeBalance: this.client.getActiveBalance(),
+      realAccountConfirmed: this.realAccountConfirmed,
+      demoValidated: this.demoValidated,
+      botStatus: this.executionManager.getLegacyBotStatusForMarket('BINARY'),
+      botStopReason: executionStateSnapshot.lastError ?? this.botStopReason,
+      forexBotStatus: this.executionManager.getLegacyBotStatusForMarket('FOREX'),
+      forexStopReason: executionStateSnapshot.lastError ?? this.forexStopReason,
+      currentlyAnalyzingAsset: this.currentlyAnalyzingAsset,
+      forexCurrentlyAnalyzingAsset: this.forexCurrentlyAnalyzingAsset,
+      selectedMarket,
+      executionStateSnapshot,
+      stateVersion: executionStateSnapshot.stateVersion,
+      config: syncedConfig,
+      riskStats: this.computeRiskStats(),
+      forexRiskStats: this.computeForexRiskStats(),
+      trades,
+      pendingOpportunity: this.pendingOpportunity,
+      candleRemainingSec: clockMeta.candleRemainingSec,
+      brokerClockSynced: clockMeta.brokerClockSynced,
+      syncSeq: syncSnap.seq,
+      syncSessionId: syncSnap.sessionId,
+      syncEventId: syncSnap.eventId,
+      syncSource: syncSnap.source,
+      syncUpdatedAt: syncSnap.updatedAt,
+      serverTimestamp: this.client.getServerTimestampSec(),
+      serverTimestampMs: this.client.getServerTimestampMs
+        ? this.client.getServerTimestampMs()
+        : this.client.getServerTimestampSec() * 1000,
     };
   }
 
@@ -7437,6 +7628,12 @@ export class UserBotRuntime extends EventEmitter {
     };
     const binaryLegacy = this.executionManager.getLegacyBotStatusForMarket('BINARY');
     const forexLegacy = this.executionManager.getLegacyBotStatusForMarket('FOREX');
+    const accountMode = this.client.getAccountMode();
+    const slow = this.getCachedSlowSnapshotData(accountMode);
+    const trades = this.getMergedRecentTrades(100);
+    const diagnostics = this.computeBotDiagnostics(cachedAssets);
+    const syncSnap = this.reconciliation.getStatus();
+    const clockMeta = this.getCandleClockMeta();
 
     return {
       authenticated: true,
@@ -7445,7 +7642,7 @@ export class UserBotRuntime extends EventEmitter {
       userName: this.userName || userInfo.name,
       connectionStatus: this.client.getConnectionStatus(),
       connectionError: null,
-      accountMode: this.client.getAccountMode(),
+      accountMode,
       balances: this.client.getBalancesList(),
       activeBalance: this.client.getActiveBalance(),
       realAccountConfirmed: this.realAccountConfirmed,
@@ -7473,55 +7670,185 @@ export class UserBotRuntime extends EventEmitter {
           ? { [this.config.forexConfig.activeForexAsset]: (this.forexCandles[this.config.forexConfig.activeForexAsset] || []).slice(-120) }
           : {}),
       },
-      trades: (() => {
-        const recent = listTrades(this.userKey, 100);
-        const active = listActiveTrades(this.userKey);
-        const merged = new Map<string, TradeRecord>();
-        for (const t of [...active, ...recent]) merged.set(t.id, t);
-        return Array.from(merged.values()).sort((a, b) => b.openedAt - a.openedAt);
-      })(),
-      totalTradesCount: countTrades(this.userKey),
-      forexPositions: listForexPositions(this.userKey, 80),
-      blockedOperations: listBlockedOperations(this.userKey, 80),
-      analysisHistory: listAnalysisHistory(this.userKey, 80),
-      events: listEventLogs(this.userKey, 80),
-      patternStats: getPatternPerformanceStats(this.userKey),
-      priceActionLearningStats: getPriceActionLearningStats(this.userKey),
-      diagnostics: this.computeBotDiagnostics(cachedAssets),
-      operationalMemory: listOperationalMemory(this.userKey, 60),
-      strategyMetrics: getStrategyPerformanceMetrics(this.userKey, this.client.getAccountMode()),
-      catalogEntries: listCatalogEntries(this.userKey, { limit: 80 }),
-      catalogSummary: getCatalogSummary(this.userKey),
-      mhiStats: getMhiStats(this.userKey),
+      trades,
+      totalTradesCount: slow.totalTradesCount,
+      forexPositions: slow.forexPositions,
+      blockedOperations: slow.blockedOperations,
+      analysisHistory: slow.analysisHistory,
+      events: slow.events,
+      patternStats: slow.patternStats,
+      priceActionLearningStats: slow.priceActionLearningStats,
+      diagnostics,
+      operationalMemory: slow.operationalMemory,
+      strategyMetrics: slow.strategyMetrics,
+      catalogEntries: slow.catalogEntries,
+      catalogSummary: slow.catalogSummary,
+      mhiStats: slow.mhiStats,
       mhiSnapshot: this.latestMhiStatus ?? null,
       lastBacktestReport: this.lastBacktestReport,
       pendingOpportunity: this.pendingOpportunity,
       internalEngineStatus: this.applyRuntimeEngineFlags(this.internalEngineStatus),
       appVersion: this.appVersion,
-      syncStatus: (() => {
-        const s = this.reconciliation.getStatus();
-        return s;
-      })(),
-      brokerCapabilities: this.reconciliation.getStatus().brokerCapabilities,
+      syncStatus: syncSnap,
+      brokerCapabilities: syncSnap.brokerCapabilities,
       entryTiming: this.entrySynchronizer.getSnapshot(this.getBrokerClockMs()),
-      tradingKnowledge: listTradingKnowledgeEntries(this.userKey, { limit: 40 }),
-      scannerTelemetry: this.computeScannerTelemetry(cachedAssets),
-      marketSeparatedStats: getMarketSeparatedStats(this.userKey, { limit: 60 }),
-      ...(() => {
-        const s = this.reconciliation.getStatus();
-        return {
-          syncSeq: s.seq,
-          syncSessionId: s.sessionId,
-          syncEventId: s.eventId,
-          syncSource: s.source,
-          syncUpdatedAt: s.updatedAt,
-        };
-      })(),
+      tradingKnowledge: slow.tradingKnowledge,
+      scannerTelemetry: diagnostics.scannerTelemetry ?? this.computeScannerTelemetry(cachedAssets),
+      marketSeparatedStats: slow.marketSeparatedStats,
+      activeSignalCards: this.buildActiveSignalCards(trades),
+      candleRemainingSec: clockMeta.candleRemainingSec,
+      brokerClockSynced: clockMeta.brokerClockSynced,
+      syncSeq: syncSnap.seq,
+      syncSessionId: syncSnap.sessionId,
+      syncEventId: syncSnap.eventId,
+      syncSource: syncSnap.source,
+      syncUpdatedAt: syncSnap.updatedAt,
       serverTimestamp: this.client.getServerTimestampSec(),
       serverTimestampMs: this.client.getServerTimestampMs
         ? this.client.getServerTimestampMs()
         : this.client.getServerTimestampSec() * 1000,
     };
+  }
+
+  private buildActiveSignalCards(recentTradesOverride?: TradeRecord[]): LiveSignalCard[] {
+    const brokerMs = this.getBrokerClockMs();
+    const syncSnap = this.entrySynchronizer.getSnapshot(brokerMs);
+    const cards: LiveSignalCard[] = [];
+    const seen = new Set<string>();
+
+    const mapSyncState = (state: string): { state: SignalCardState; label: string } => {
+      switch (state) {
+        case 'PREPARANDO_PROXIMA_VELA':
+          return { state: 'ENTRADA_PREPARADA', label: 'ENTRADA PREPARADA' };
+        case 'AGUARDANDO_RECUO':
+          return { state: 'A_VALIDAR', label: 'A VALIDAR' };
+        case 'ZONA_ENTRADA_IDENTIFICADA':
+          return { state: 'OPORTUNIDADE_IDENTIFICADA', label: 'OPORTUNIDADE IDENTIFICADA' };
+        case 'ENTRADA_VALIDADA':
+          return { state: 'SINAL_CONFIRMADO', label: 'SINAL CONFIRMADO' };
+        case 'ORDEM_ENVIADA':
+          return { state: 'EXECUTANDO', label: 'EXECUTANDO' };
+        case 'OPERACAO_CONFIRMADA':
+          return { state: 'OPERACAO_CONFIRMADA', label: 'OPERAÇÃO CONFIRMADA' };
+        case 'SINAL_INVALIDADO':
+        case 'TEMPO_ENTRADA_ESGOTADO':
+          return { state: 'SINAL_CANCELADO', label: 'SINAL CANCELADO' };
+        default:
+          return { state: 'ANALISANDO', label: 'ANALISANDO' };
+      }
+    };
+
+    for (const item of [...syncSnap.active, ...syncSnap.recent.slice(0, 8)]) {
+      if (seen.has(item.signalId)) continue;
+      seen.add(item.signalId);
+      const mapped = mapSyncState(item.state);
+      cards.push({
+        signalId: item.signalId,
+        asset: item.asset,
+        direction: item.direction,
+        strategyId: item.strategyId,
+        strategyName: item.strategyName,
+        engineLabel: item.opportunityType === 'PROXIMA_VELA' ? 'Abertura M1' : 'Vela Atual',
+        timeframeSeconds: item.timeframeSeconds,
+        durationMinutes: this.config.durationMinutes,
+        state: mapped.state,
+        stateLabel: mapped.label,
+        plannedEntryTimeMs: item.candleOpenTime ? item.candleOpenTime * 1000 : null,
+        rationale: item.detail || 'Sincronizado com o relógio da corretora.',
+        score: null,
+        brokerOrderId: item.brokerOrderId ?? null,
+        executedPrice: item.executedPrice ?? null,
+        updatedAt: item.updatedAt || brokerMs,
+      });
+    }
+
+    const recentTrades = recentTradesOverride ? recentTradesOverride.slice(0, 8) : listTrades(this.userKey, 8);
+    for (const t of recentTrades) {
+      if (t.signalId && seen.has(t.signalId)) {
+        const idx = cards.findIndex((c) => c.signalId === t.signalId);
+        if (idx >= 0) {
+          if (t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') {
+            cards[idx].state = 'OPERACAO_CONCLUIDA';
+            cards[idx].stateLabel = 'OPERAÇÃO CONCLUÍDA';
+          } else if (t.status === 'REJECTED') {
+            cards[idx].state = 'ERRO_DE_EXECUCAO';
+            cards[idx].stateLabel = 'ERRO DE EXECUÇÃO';
+          } else if (t.status === 'OPEN' && t.brokerOrderId) {
+            cards[idx].state = 'OPERACAO_CONFIRMADA';
+            cards[idx].stateLabel = 'OPERAÇÃO CONFIRMADA';
+            cards[idx].brokerOrderId = t.brokerOrderId;
+          }
+        }
+        continue;
+      }
+      const key = t.signalId || `trade:${t.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const isDone = t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL';
+      const isErr = t.status === 'REJECTED';
+      const isOpen = t.status === 'OPEN';
+      cards.push({
+        signalId: key,
+        asset: t.asset,
+        direction: t.direction,
+        strategyId: t.strategyId ?? null,
+        strategyName: t.strategyName || 'Motor Autónomo',
+        engineLabel: t.modality ? String(t.modality).toUpperCase() : 'BINARY',
+        timeframeSeconds: t.timeframeSeconds ?? this.config.timeframeSeconds,
+        durationMinutes: t.durationMinutes,
+        state: isDone
+          ? 'OPERACAO_CONCLUIDA'
+          : isErr
+            ? 'ERRO_DE_EXECUCAO'
+            : isOpen
+              ? 'OPERACAO_CONFIRMADA'
+              : 'EXECUTANDO',
+        stateLabel: isDone
+          ? 'OPERAÇÃO CONCLUÍDA'
+          : isErr
+            ? 'ERRO DE EXECUÇÃO'
+            : isOpen
+              ? 'OPERAÇÃO CONFIRMADA'
+              : 'EXECUTANDO',
+        plannedEntryTimeMs: t.targetCandleOpenTime ? t.targetCandleOpenTime * 1000 : t.openedAt,
+        rationale: t.rejectionReason || t.reconciliationNote || 'Operação registada no motor central.',
+        score: t.confidenceScore ?? null,
+        brokerOrderId: t.brokerOrderId ?? null,
+        executedPrice: t.entryPrice ?? null,
+        updatedAt: t.closedAt ?? t.openedAt,
+      });
+    }
+
+    if (this.currentlyAnalyzingAsset && this.executionManager.isRunning('BINARY')) {
+      const a = this.latestAnalysis[this.currentlyAnalyzingAsset];
+      const liveCardId = `live:${this.currentlyAnalyzingAsset}`;
+      if (!seen.has(liveCardId)) {
+        const isOpp = a && (a.direction === 'CALL' || a.direction === 'PUT');
+        cards.unshift({
+          signalId: liveCardId,
+          asset: this.currentlyAnalyzingAsset,
+          direction: a?.direction ?? 'AGUARDAR',
+          strategyId: a?.strategyUsed ?? null,
+          strategyName: a?.strategyName || 'Análise Multi-Estratégia',
+          engineLabel: 'Motor Principal',
+          timeframeSeconds: this.config.timeframeSeconds,
+          durationMinutes: this.config.durationMinutes,
+          state: isOpp ? 'OPORTUNIDADE_IDENTIFICADA' : 'ANALISANDO',
+          stateLabel: isOpp ? 'OPORTUNIDADE IDENTIFICADA' : 'ANALISANDO',
+          plannedEntryTimeMs: null,
+          rationale:
+            a?.priceAction?.explanation?.decisionSummary ||
+            a?.rejectionReasons?.[0] ||
+            'A avaliar leitura pura de velas e estrutura de mercado.',
+          score: a?.confidenceScore ?? null,
+          brokerOrderId: null,
+          executedPrice: null,
+          updatedAt: brokerMs,
+        });
+      }
+    }
+
+    return cards.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 12);
   }
 
   getCatalogData(filters?: {
@@ -7674,12 +8001,49 @@ export class UserBotRuntime extends EventEmitter {
     }
   }
 
-  private emitStateUpdate(): void {
-    this.executionManager.bumpVersion();
-    this.emit('stateUpdate', this.getSnapshot());
+  private emitStateUpdate(priority: 'IMMEDIATE' | 'THROTTLED' = 'IMMEDIATE'): void {
+    const now = Date.now();
+    if (priority === 'IMMEDIATE') {
+      if (this.stateEmitTimer) {
+        clearTimeout(this.stateEmitTimer);
+        this.stateEmitTimer = null;
+      }
+      this.invalidateSnapshotCache();
+      this.lastStateEmitAtMs = now;
+      this.executionManager.bumpVersion();
+      if (this.listenerCount('stateUpdate') > 0) {
+        this.emit('stateUpdate', this.getSnapshot());
+      }
+      return;
+    }
+
+    // Coalesced lightweight delta emit for frequent scan/reconcile ticks
+    const elapsed = now - this.lastStateEmitAtMs;
+    const flushDelta = () => {
+      this.stateEmitTimer = null;
+      this.lastStateEmitAtMs = Date.now();
+      this.executionManager.bumpVersion();
+      if (this.listenerCount('stateDelta') > 0) {
+        this.emit('stateDelta', this.getLightState());
+      } else if (this.listenerCount('stateUpdate') > 0) {
+        this.emit('stateUpdate', this.getSnapshot());
+      }
+    };
+
+    if (elapsed >= UserBotRuntime.STATE_EMIT_MIN_INTERVAL_MS && !this.stateEmitTimer) {
+      flushDelta();
+    } else if (!this.stateEmitTimer) {
+      const waitMs = Math.max(50, UserBotRuntime.STATE_EMIT_MIN_INTERVAL_MS - elapsed);
+      this.stateEmitTimer = setTimeout(flushDelta, waitMs);
+    }
   }
 
   destroy(): void {
+    if (this.stateEmitTimer) {
+      clearTimeout(this.stateEmitTimer);
+      this.stateEmitTimer = null;
+    }
+    this.snapshotSlowCache = null;
     this.clearPendingOpportunity();
     this.stopLoop();
     this.stopForexLoop();

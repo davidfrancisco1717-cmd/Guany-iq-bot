@@ -386,7 +386,15 @@ async function bootstrapServer() {
   });
 
   app.get('/api/state', requireAuth, async (req: AuthenticatedRequest, res) => {
-    await req.runtime!.client.refreshBalances();
+    const forceRefresh = req.query.refreshBalance === '1' || req.query.refreshBalance === 'true';
+    const lastRefreshMs = req.runtime!.getLastBalanceRefreshWallMs();
+    const isStale = Date.now() - lastRefreshMs > 8_000;
+    if (forceRefresh || isStale) {
+      await Promise.race([
+        req.runtime!.client.refreshBalances().catch(() => []),
+        new Promise((resolve) => setTimeout(resolve, 2_500)),
+      ]);
+    }
     res.json(req.runtime!.getSnapshot());
   });
 
@@ -972,6 +980,11 @@ async function bootstrapServer() {
 
   mountPlatformRoutes(app);
 
+  // Prevent the legacy standalone copy from being accidentally served as the official interface.
+  app.get('/guanytraderbot.html', (_req, res) => {
+    res.redirect(302, '/');
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1019,9 +1032,20 @@ async function bootstrapServer() {
       isAlive = true;
     });
 
+    let lastFullSnapshotSentAt = 0;
+    let lastSentStateVersion = -1;
+    const FULL_SYNC_INTERVAL_MS = 15_000;
+
     const sendPayload = (type: string, data: unknown) => {
-      if (ws.readyState === ws.OPEN) {
+      if (ws.readyState !== ws.OPEN) return;
+      try {
         ws.send(JSON.stringify({ type, data }));
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
       }
     };
 
@@ -1056,22 +1080,52 @@ async function bootstrapServer() {
       }
     }, 15_000);
 
-    sendPayload('snapshot', runtime.getSnapshot());
+    const initialSnap = runtime.getSnapshot();
+    lastFullSnapshotSentAt = Date.now();
+    lastSentStateVersion = Number(initialSnap.stateVersion || 0);
+    sendPayload('snapshot', initialSnap);
     if (runtime.client.getConnectionStatus() === 'CONNECTED') {
       void runtime.syncReconciliationNow().catch(() => {});
     }
 
-    const onState = (snapshot: unknown) => sendPayload('snapshot', snapshot);
+    const onState = (snapshot: unknown) => {
+      const sv = Number((snapshot as { stateVersion?: number } | null)?.stateVersion ?? 0);
+      if (sv > 0 && sv < lastSentStateVersion) return;
+      if (sv > 0) lastSentStateVersion = sv;
+      lastFullSnapshotSentAt = Date.now();
+      sendPayload('snapshot', snapshot);
+    };
+    const onStateDelta = (patch: unknown) => {
+      const now = Date.now();
+      if (now - lastFullSnapshotSentAt >= FULL_SYNC_INTERVAL_MS) {
+        const full = runtime.getSnapshot();
+        lastFullSnapshotSentAt = now;
+        lastSentStateVersion = Number(full.stateVersion || lastSentStateVersion);
+        sendPayload('snapshot', full);
+        return;
+      }
+      const sv = Number((patch as { stateVersion?: number } | null)?.stateVersion ?? 0);
+      if (sv > 0 && sv < lastSentStateVersion) return;
+      if (sv > 0) lastSentStateVersion = sv;
+      sendPayload('statePatch', patch);
+    };
     const onCandle = (payload: unknown) => sendPayload('candleUpdate', payload);
 
     runtime.on('stateUpdate', onState);
+    runtime.on('stateDelta', onStateDelta);
     runtime.on('candleUpdate', onCandle);
 
-    ws.on('close', () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeatTimer);
       runtime.off('stateUpdate', onState);
+      runtime.off('stateDelta', onStateDelta);
       runtime.off('candleUpdate', onCandle);
-    });
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
   });
 
   server.listen(PORT, '0.0.0.0', () => {

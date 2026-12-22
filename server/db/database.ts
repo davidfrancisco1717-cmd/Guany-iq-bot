@@ -94,6 +94,9 @@ export function hashToken(token: string): string {
 
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
   PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS sessions (

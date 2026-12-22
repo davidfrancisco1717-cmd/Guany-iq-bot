@@ -147,15 +147,15 @@ export class CentralMultiStrategyManager {
     if (assetInfo && !assetInfo.isOpen) {
       criticalBlockers.push(`Ativo ${resolvedAsset} está fechado na corretora.`);
     } else if (assetInfo) {
-      const payout =
+      const rawPayout =
         assetInfo.payoutPercent ??
         assetInfo.turboPayoutPercent ??
         assetInfo.binaryPayoutPercent ??
         assetInfo.digitalPayoutPercent ??
-        0;
+        null;
       const minPayout = Number.isFinite(riskConfig.minPayoutPercent) ? riskConfig.minPayoutPercent : 0;
-      if (minPayout > 0 && payout < minPayout) {
-        criticalBlockers.push(`Payout do ativo ${resolvedAsset} (${payout}%) inferior ao mínimo configurado (${minPayout}%).`);
+      if (rawPayout !== null && rawPayout > 0 && minPayout > 0 && rawPayout < minPayout) {
+        criticalBlockers.push(`Payout do ativo ${resolvedAsset} (${rawPayout}%) inferior ao mínimo configurado (${minPayout}%).`);
       }
     }
     if (riskConfig.currentBalanceUsd <= 0 || riskConfig.currentBalanceUsd < riskConfig.minBalanceUsd) {
@@ -350,17 +350,17 @@ export class CentralMultiStrategyManager {
           `Ativo ${selected.asset} está fechado na corretora.`,
         );
       }
-      const payout =
+      const rawPayout =
         assetInfo.payoutPercent ??
         assetInfo.turboPayoutPercent ??
         assetInfo.binaryPayoutPercent ??
         assetInfo.digitalPayoutPercent ??
-        0;
+        null;
       const minPayout = Number.isFinite(riskConfig.minPayoutPercent) ? riskConfig.minPayoutPercent : 0;
-      if (minPayout > 0 && payout < minPayout) {
+      if (rawPayout !== null && rawPayout > 0 && minPayout > 0 && rawPayout < minPayout) {
         return recordAndReturn(
           'BLOQUEAR_INDISPONIVEL',
-          `Payout do ativo ${selected.asset} (${payout}%) inferior ao mínimo configurado (${minPayout}%).`,
+          `Payout do ativo ${selected.asset} (${rawPayout}%) inferior ao mínimo configurado (${minPayout}%).`,
         );
       }
     }

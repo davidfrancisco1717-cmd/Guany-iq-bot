@@ -27,7 +27,18 @@
     snapshot: null,
     ws: null,
     wsReconnectTimer: null,
+    wsHeartbeatTimer: null,
+    wsLastMessageAt: 0,
+    wsRetryDelayMs: 1500,
     pollTimer: null,
+    pollInFlight: false,
+    lastStateVersion: -1,
+    lastSyncSessionId: '',
+    renderRafId: null,
+    pendingRenderSnap: null,
+    lastAssetsSig: '',
+    actionLocks: new Set(),
+    inFlightRequests: new Map(),
     modalTempAccount: 'PRACTICE',
     pendingRealSwitch: false,
   };
@@ -119,22 +130,128 @@
     }
   }
 
-  async function apiFetch(url, options = {}, token = '') {
-    const headers = {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+  function setTextIfChanged(el, text) {
+    if (!el) return;
+    const next = String(text ?? '');
+    if (el.textContent !== next) {
+      el.textContent = next;
     }
-    const resp = await fetch(url, { ...options, headers });
-    let data = {};
+  }
+
+  async function withActionLock(lockKey, btn, busyText, fn) {
+    if (state.actionLocks.has(lockKey)) return undefined;
+    state.actionLocks.add(lockKey);
+    const prevDisabled = btn ? btn.disabled : false;
+    const textTarget = btn ? (btn.querySelector('span') || btn) : null;
+    const prevText = textTarget && busyText ? textTarget.textContent : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-busy');
+      btn.setAttribute('aria-busy', 'true');
+    }
+    if (textTarget && busyText) {
+      textTarget.textContent = busyText;
+    }
     try {
-      data = await resp.json();
-    } catch {
-      data = {};
+      return await fn();
+    } catch (err) {
+      const msg = err && err.message ? err.message : 'Erro inesperado ao executar ação.';
+      showToast(msg, 'error');
+      return undefined;
+    } finally {
+      state.actionLocks.delete(lockKey);
+      if (btn) {
+        btn.classList.remove('is-busy');
+        btn.removeAttribute('aria-busy');
+        if (!btn.dataset.lockManagedBySnapshot) {
+          btn.disabled = prevDisabled;
+        }
+      }
+      if (textTarget && prevText !== null && !(btn && btn.dataset.lockManagedBySnapshot)) {
+        textTarget.textContent = prevText;
+      }
     }
-    return { ok: resp.ok, status: resp.status, data };
+  }
+
+  async function apiFetch(url, options = {}, token = '', meta = {}) {
+    const dedupKey = meta && meta.dedupKey ? String(meta.dedupKey) : '';
+    if (dedupKey && state.inFlightRequests.has(dedupKey)) {
+      return state.inFlightRequests.get(dedupKey);
+    }
+
+    const timeoutMs = Number(meta && meta.timeoutMs) > 0 ? Number(meta.timeoutMs) : 12000;
+    const exec = async () => {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      };
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const timer = setTimeout(() => {
+        try {
+          controller.abort();
+        } catch {
+          // ignore
+        }
+      }, timeoutMs);
+
+      try {
+        const resp = await fetch(url, {
+          ...options,
+          headers,
+          signal: options.signal || controller.signal,
+        });
+        const rawText = await resp.text();
+        let data = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = {
+              error: resp.ok
+                ? 'Resposta inválida do servidor (JSON malformado).'
+                : `Erro HTTP ${resp.status} do servidor.`,
+            };
+          }
+        }
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data,
+          durationMs: Date.now() - startedAt,
+        };
+      } catch (err) {
+        const isTimeout = Boolean(err && (err.name === 'AbortError' || /abort/i.test(String(err.message || ''))));
+        return {
+          ok: false,
+          status: 0,
+          isTimeout,
+          isNetworkError: !isTimeout,
+          durationMs: Date.now() - startedAt,
+          data: {
+            error: isTimeout
+              ? `Tempo limite excedido (${Math.round(timeoutMs / 1000)}s). Verifique a ligação e tente novamente.`
+              : 'Falha de rede ao comunicar com o servidor.',
+          },
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const promise = exec();
+    if (dedupKey) {
+      state.inFlightRequests.set(dedupKey, promise);
+      promise.finally(() => {
+        if (state.inFlightRequests.get(dedupKey) === promise) {
+          state.inFlightRequests.delete(dedupKey);
+        }
+      });
+    }
+    return promise;
   }
 
   /* =========================================================
@@ -299,15 +416,22 @@
       $('email').focus();
       return;
     }
-    const res = await apiFetch('/api/app-auth/forgot-password', {
-      method: 'POST',
-      body: JSON.stringify({ email }),
+    await withActionLock('forgot-password', $('forgotLink'), 'A enviar...', async () => {
+      const res = await apiFetch(
+        '/api/app-auth/forgot-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ email }),
+        },
+        '',
+        { timeoutMs: 15000, dedupKey: 'forgot-password' },
+      );
+      if (!res.ok) {
+        setInlineMsg('loginErrorBox', res.data.error || 'Erro ao solicitar recuperação.');
+        return;
+      }
+      setInlineMsg('loginInfoBox', res.data.message || 'Pedido registado.');
     });
-    if (!res.ok) {
-      setInlineMsg('loginErrorBox', res.data.error || 'Erro ao solicitar recuperação.');
-      return;
-    }
-    setInlineMsg('loginInfoBox', res.data.message || 'Pedido registado.');
   });
 
   $('loginForm').addEventListener('submit', async (e) => {
@@ -365,21 +489,35 @@
   });
 
   async function logout() {
-    disconnectWs();
-    if (state.brokerToken) {
-      await apiFetch('/api/auth/logout', { method: 'POST' }, state.brokerToken).catch(() => {});
+    if (state.actionLocks.has('logout')) return;
+    state.actionLocks.add('logout');
+    try {
+      stopAllRuntimeTimers();
+      disconnectWs();
+      const bTok = state.brokerToken;
+      const aTok = state.appToken;
+      if (bTok) {
+        await apiFetch('/api/auth/logout', { method: 'POST' }, bTok, { timeoutMs: 5000 }).catch(() => {});
+      }
+      if (aTok) {
+        await apiFetch('/api/app-auth/logout', { method: 'POST' }, aTok, { timeoutMs: 5000 }).catch(() => {});
+      }
+      state.appToken = '';
+      state.appUser = null;
+      state.brokerToken = '';
+      state.snapshot = null;
+      state.lastStateVersion = -1;
+      state.lastSyncSessionId = '';
+      state.lastAssetsSig = '';
+      activeTradeRowMap.clear();
+      historyTradeRowMap.clear();
+      saveToken(APP_TOKEN_KEY, '', true);
+      saveToken(BROKER_TOKEN_KEY, '', true);
+      showToast('Sessão terminada.', 'info');
+      showSalesPage();
+    } finally {
+      state.actionLocks.delete('logout');
     }
-    if (state.appToken) {
-      await apiFetch('/api/app-auth/logout', { method: 'POST' }, state.appToken).catch(() => {});
-    }
-    state.appToken = '';
-    state.appUser = null;
-    state.brokerToken = '';
-    state.snapshot = null;
-    saveToken(APP_TOKEN_KEY, '', true);
-    saveToken(BROKER_TOKEN_KEY, '', true);
-    showToast('Sessão terminada.', 'info');
-    showSalesPage();
   }
   window.logout = logout;
 
@@ -527,72 +665,237 @@
   /* =========================================================
      WEBSOCKET REAL-TIME SYNC
   ========================================================= */
-  function disconnectWs() {
+  function stopAllRuntimeTimers() {
+    if (state.renderRafId !== null) {
+      cancelAnimationFrame(state.renderRafId);
+      state.renderRafId = null;
+    }
+    if (activeTradesTicker) {
+      clearInterval(activeTradesTicker);
+      activeTradesTicker = null;
+    }
+  }
+
+  function clearWsTimers() {
     if (state.wsReconnectTimer) {
       clearTimeout(state.wsReconnectTimer);
       state.wsReconnectTimer = null;
     }
+    if (state.wsHeartbeatTimer) {
+      clearInterval(state.wsHeartbeatTimer);
+      state.wsHeartbeatTimer = null;
+    }
+  }
+
+  function stopFallbackPolling() {
     if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
+  }
+
+  function disconnectWs() {
+    clearWsTimers();
+    stopFallbackPolling();
     if (state.ws) {
+      const oldWs = state.ws;
+      state.ws = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
       try {
-        state.ws.close();
+        oldWs.close();
       } catch {
         // Ignore
       }
-      state.ws = null;
     }
   }
 
-  function startFallbackPolling() {
-    if (state.pollTimer) return;
-    state.pollTimer = setInterval(async () => {
-      if (!state.brokerToken || document.hidden) return;
-      if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
-      const res = await apiFetch('/api/state', {}, state.brokerToken);
-      if (res.ok && res.data && res.data.authenticated) {
-        state.snapshot = res.data;
-        if (!$('robotPage').classList.contains('hidden')) {
-          renderSnapshot(res.data);
-        }
+  function shouldAcceptSnapshot(incoming) {
+    if (!incoming || typeof incoming !== 'object') return false;
+    const incomingSession = String(incoming.syncSessionId || '');
+    const incomingVer = Number(incoming.stateVersion);
+    if (incomingSession && state.lastSyncSessionId && incomingSession !== state.lastSyncSessionId) {
+      state.lastSyncSessionId = incomingSession;
+      state.lastStateVersion = Number.isFinite(incomingVer) ? incomingVer : -1;
+      return true;
+    }
+    if (incomingSession) state.lastSyncSessionId = incomingSession;
+    if (Number.isFinite(incomingVer) && incomingVer > 0) {
+      if (state.lastStateVersion > 0 && incomingVer < state.lastStateVersion) {
+        return false;
       }
-    }, 10000);
+      state.lastStateVersion = incomingVer;
+    }
+    return true;
+  }
+
+  function applyIncomingSnapshot(incoming, isPatch = false) {
+    if (!incoming || !incoming.authenticated && !isPatch) return;
+    if (!shouldAcceptSnapshot(incoming)) return;
+    state.snapshot = isPatch && state.snapshot ? { ...state.snapshot, ...incoming } : incoming;
+    if (!$('robotPage').classList.contains('hidden')) {
+      scheduleRender(state.snapshot);
+    }
+  }
+
+  function scheduleRender(snap) {
+    if (!snap) return;
+    state.pendingRenderSnap = snap;
+    if (state.renderRafId !== null) return;
+    state.renderRafId = requestAnimationFrame(() => {
+      state.renderRafId = null;
+      const target = state.pendingRenderSnap;
+      state.pendingRenderSnap = null;
+      if (target && !$('robotPage').classList.contains('hidden')) {
+        renderSnapshot(target);
+      }
+    });
+  }
+
+  function startFallbackPolling() {
+    if (state.pollTimer || !state.brokerToken) return;
+    state.pollTimer = setInterval(async () => {
+      if (!state.brokerToken || document.hidden || state.pollInFlight) return;
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
+      state.pollInFlight = true;
+      try {
+        const res = await apiFetch('/api/state', {}, state.brokerToken, {
+          timeoutMs: 8000,
+          dedupKey: 'poll-state',
+        });
+        if (res.ok && res.data && res.data.authenticated) {
+          applyIncomingSnapshot(res.data, false);
+        } else if (res.status === 401) {
+          disconnectWs();
+        }
+      } finally {
+        state.pollInFlight = false;
+      }
+    }, 8000);
   }
 
   function connectWs(token) {
-    disconnectWs();
     if (!token) return;
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    clearWsTimers();
     startFallbackPolling();
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      state.wsReconnectTimer = setTimeout(() => connectWs(state.brokerToken), state.wsRetryDelayMs);
+      return;
+    }
     state.ws = ws;
+    state.wsLastMessageAt = Date.now();
+
+    ws.onopen = () => {
+      if (state.ws !== ws) return;
+      state.wsLastMessageAt = Date.now();
+      state.wsRetryDelayMs = 1500;
+      stopFallbackPolling();
+      if (state.wsHeartbeatTimer) clearInterval(state.wsHeartbeatTimer);
+      state.wsHeartbeatTimer = setInterval(() => {
+        if (state.ws !== ws) return;
+        if (Date.now() - state.wsLastMessageAt > 35000) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (ws.readyState === WebSocket.OPEN && !document.hidden) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            // ignore
+          }
+        }
+      }, 15000);
+    };
 
     ws.onmessage = (event) => {
+      if (state.ws !== ws) return;
+      state.wsLastMessageAt = Date.now();
       try {
         const msg = JSON.parse(event.data);
-        if (msg && msg.type === 'snapshot' && msg.data) {
-          state.snapshot = msg.data;
-          if (!$('robotPage').classList.contains('hidden')) {
-            renderSnapshot(msg.data);
-          }
+        if (!msg) return;
+        if (msg.type === 'snapshot' && msg.data) {
+          applyIncomingSnapshot(msg.data, false);
+        } else if (msg.type === 'statePatch' && msg.data) {
+          applyIncomingSnapshot(msg.data, true);
         }
       } catch {
         // Ignore malformed frame
       }
     };
 
+    ws.onerror = () => {
+      if (state.ws !== ws) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     ws.onclose = (ev) => {
       if (state.ws !== ws) return;
       state.ws = null;
-      if (ev.code === 4001) return;
-      if (state.brokerToken) {
-        state.wsReconnectTimer = setTimeout(() => connectWs(state.brokerToken), 4000);
+      clearWsTimers();
+      if (ev.code === 4001) {
+        stopFallbackPolling();
+        return;
+      }
+      if (state.brokerToken && !document.hidden) {
+        startFallbackPolling();
+        const delay = state.wsRetryDelayMs;
+        state.wsRetryDelayMs = Math.min(10000, Math.round(state.wsRetryDelayMs * 1.8));
+        state.wsReconnectTimer = setTimeout(() => connectWs(state.brokerToken), delay);
       }
     };
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopFallbackPolling();
+      return;
+    }
+    if (state.brokerToken) {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        startFallbackPolling();
+        connectWs(state.brokerToken);
+      }
+      if (state.snapshot && !$('robotPage').classList.contains('hidden')) {
+        updateActiveTradeCountdowns();
+      }
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    stopAllRuntimeTimers();
+    disconnectWs();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    ['realConfirmModal', 'settingsModal', 'aiModal', 'adminModal'].forEach((id) => {
+      const el = $(id);
+      if (el && el.classList.contains('open')) {
+        closeModal(id);
+      }
+    });
+  });
 
   /* =========================================================
      STEP 4: REAL ROBOT PANEL RENDERING & ACTIONS
@@ -606,13 +909,26 @@
     return snap.balances.find((b) => b.mode === mode) || null;
   }
 
+  function getOperationalState(snap) {
+    const execSnap = snap && snap.executionStateSnapshot;
+    if (execSnap && execSnap.operationalState) return String(execSnap.operationalState);
+    if (snap && snap.botStatus === 'RUNNING') return 'RUNNING';
+    if (snap && snap.botStatus === 'PAUSED') return 'PAUSED';
+    return 'STOPPED';
+  }
+
   function renderSnapshot(snap) {
     if (!snap) return;
     const curr = getCurrency(snap);
     const brokerName = BROKER_LABELS[snap.broker] || snap.broker;
     const modeLabel = snap.accountMode === 'PRACTICE' ? 'DEMO' : snap.accountMode === 'TOURNAMENT' ? 'TORNEIO' : 'REAL';
-    const isRunning = snap.botStatus === 'RUNNING';
-    const isPaused = snap.botStatus === 'PAUSED';
+    const opState = getOperationalState(snap);
+    const isStarting = opState === 'STARTING';
+    const isPausing = opState === 'PAUSING';
+    const isStopping = opState === 'STOPPING';
+    const isRunning = opState === 'RUNNING' || isStarting;
+    const isPaused = opState === 'PAUSED' || isPausing;
+    const isError = opState === 'ERROR';
 
     const sourceTradesForStatus = (Array.isArray(snap.trades) ? snap.trades : []).filter(
       (t) => !t.accountMode || t.accountMode === snap.accountMode,
@@ -627,19 +943,26 @@
           .trim()
       : '';
 
-    $('brokerLabel').textContent = brokerName;
-    $('accountBrokerLabel').textContent = brokerName;
-    $('activeAccountTag').textContent = modeLabel;
-    $('accountTypeLabel').textContent = modeLabel;
-    $('robotSubtitle').textContent = primaryActive
-      ? `Operação a decorrer: ${primaryActive.asset || '—'} · ${primaryActive.direction === 'CALL' ? 'CALL ▲' : 'PUT ▼'} · ${primaryActive.durationMinutes || 1}m`
-      : rawStopReason
-        ? rawStopReason
-        : isRunning
-          ? `A analisar o mercado (${Number((snap.config || {}).timeframeSeconds) === 300 ? '5m' : Number((snap.config || {}).timeframeSeconds) === 900 ? '15m' : '1m'})`
-          : 'Robô de operações automáticas';
+    setTextIfChanged($('brokerLabel'), brokerName);
+    setTextIfChanged($('accountBrokerLabel'), brokerName);
+    setTextIfChanged($('activeAccountTag'), modeLabel);
+    setTextIfChanged($('accountTypeLabel'), modeLabel);
+    setTextIfChanged(
+      $('robotSubtitle'),
+      primaryActive
+        ? `Operação a decorrer: ${primaryActive.asset || '—'} · ${primaryActive.direction === 'CALL' ? 'CALL ▲' : 'PUT ▼'} · ${primaryActive.durationMinutes || 1}m`
+        : isStarting
+          ? 'A iniciar motor no servidor...'
+          : isStopping
+            ? 'A encerrar ciclo no servidor...'
+            : rawStopReason
+              ? rawStopReason
+              : isRunning
+                ? `A analisar o mercado (${Number((snap.config || {}).timeframeSeconds) === 300 ? '5m' : Number((snap.config || {}).timeframeSeconds) === 900 ? '15m' : '1m'})`
+                : 'Robô de operações automáticas',
+    );
 
-    $('balanceValue').textContent = snap.activeBalance ? formatMoney(snap.activeBalance.amount, curr) : '—';
+    setTextIfChanged($('balanceValue'), snap.activeBalance ? formatMoney(snap.activeBalance.amount, curr) : '—');
 
     document.querySelectorAll('#accountTabs .acc-tab').forEach((tab) => {
       tab.classList.toggle('active', tab.dataset.acc === snap.accountMode);
@@ -649,31 +972,38 @@
       const bal = getBalanceByMode(snap, mode);
       const text = bal ? formatMoney(bal.amount, bal.currency || curr) : 'Indisp.';
       document.querySelectorAll(`[data-balance="${mode}"]`).forEach((node) => {
-        node.textContent = text;
+        setTextIfChanged(node, text);
       });
     });
 
     // Status badge & header
     const header = $('robotHeader');
     const badge = $('statusBadge');
-    header.classList.remove('running', 'paused');
-    badge.classList.remove('running', 'paused');
-    if (isRunning) {
-      header.classList.add('running');
-      badge.classList.add('running');
-      badge.textContent =
+    header.classList.toggle('running', isRunning);
+    header.classList.toggle('paused', isPaused || isError);
+    badge.classList.toggle('running', isRunning || (!isPaused && !isError && activeTradesForStatus.length > 0));
+    badge.classList.toggle('paused', isPaused || isError);
+    if (isStarting) {
+      setTextIfChanged(badge, 'A INICIAR...');
+    } else if (isStopping) {
+      setTextIfChanged(badge, 'A PARAR...');
+    } else if (isRunning) {
+      setTextIfChanged(
+        badge,
         activeTradesForStatus.length > 0
           ? `EM OPERAÇÃO · ${activeTradesForStatus.length} ${activeTradesForStatus.length === 1 ? 'ABERTA' : 'ABERTAS'}`
-          : 'EM OPERAÇÃO';
+          : 'EM OPERAÇÃO',
+      );
+    } else if (isPausing) {
+      setTextIfChanged(badge, 'A PAUSAR...');
     } else if (isPaused) {
-      header.classList.add('paused');
-      badge.classList.add('paused');
-      badge.textContent = 'PAUSADO';
+      setTextIfChanged(badge, 'PAUSADO');
+    } else if (isError) {
+      setTextIfChanged(badge, 'ERRO');
     } else if (activeTradesForStatus.length > 0) {
-      badge.classList.add('running');
-      badge.textContent = `${activeTradesForStatus.length} ${activeTradesForStatus.length === 1 ? 'OPERAÇÃO ABERTA' : 'OPERAÇÕES ABERTAS'}`;
+      setTextIfChanged(badge, `${activeTradesForStatus.length} ${activeTradesForStatus.length === 1 ? 'OPERAÇÃO ABERTA' : 'OPERAÇÕES ABERTAS'}`);
     } else {
-      badge.textContent = 'EM ESPERA';
+      setTextIfChanged(badge, 'EM ESPERA');
     }
 
     // Meta atingida / Stop Loss atingido alert banner
@@ -682,26 +1012,55 @@
     if (alertBox) {
       const stopReason = String(snap.botStopReason || '');
       if (risk.sessionGoalReached || /meta atingida/i.test(stopReason)) {
-        alertBox.textContent = `🎯 META ATINGIDA${stopReason ? ` · ${stopReason}` : ''}`;
+        setTextIfChanged(alertBox, `🎯 META ATINGIDA${stopReason ? ` · ${stopReason}` : ''}`);
         alertBox.className = 'goal-alert goal';
       } else if (/stop loss|perda máxima|perdas consecutivas|limite de perda/i.test(stopReason)) {
-        alertBox.textContent = `🛑 STOP LOSS ATINGIDO · ${stopReason}`;
+        setTextIfChanged(alertBox, `🛑 STOP LOSS ATINGIDO · ${stopReason}`);
+        alertBox.className = 'goal-alert stop';
+      } else if (isError && stopReason) {
+        setTextIfChanged(alertBox, `⚠ ${stopReason}`);
         alertBox.className = 'goal-alert stop';
       } else {
         alertBox.className = 'goal-alert hidden';
-        alertBox.textContent = '';
+        setTextIfChanged(alertBox, '');
       }
     }
 
-    $('btnStart').disabled = isRunning || isPaused;
-    $('btnStartText').textContent = isRunning ? 'Robô em Execução' : 'Iniciar Robô';
-    $('btnPause').disabled = !isRunning && !isPaused;
-    $('btnPauseText').textContent = isPaused ? 'Retomar' : 'Pausar';
-    $('btnStop').disabled = !isRunning && !isPaused;
+    const startLockedByClick = state.actionLocks.has('bot-start');
+    const pauseLockedByClick = state.actionLocks.has('bot-pause');
+    const stopLockedByClick = state.actionLocks.has('bot-stop');
+    const btnStart = $('btnStart');
+    const btnPause = $('btnPause');
+    const btnStop = $('btnStop');
+    btnStart.dataset.lockManagedBySnapshot = '1';
+    btnPause.dataset.lockManagedBySnapshot = '1';
+    btnStop.dataset.lockManagedBySnapshot = '1';
+
+    btnStart.disabled = startLockedByClick || isRunning || isPaused || isStopping;
+    setTextIfChanged(
+      $('btnStartText'),
+      isStarting || startLockedByClick
+        ? 'A iniciar...'
+        : isRunning
+          ? 'Robô em Execução'
+          : 'Iniciar Robô',
+    );
+    btnPause.disabled = pauseLockedByClick || (!isRunning && !isPaused) || isStarting || isStopping;
+    setTextIfChanged(
+      $('btnPauseText'),
+      pauseLockedByClick
+        ? 'A processar...'
+        : isPausing
+          ? 'A pausar...'
+          : isPaused
+            ? 'Retomar'
+            : 'Pausar',
+    );
+    btnStop.disabled = stopLockedByClick || (!isRunning && !isPaused) || isStopping;
     $('progressCard').classList.toggle('hidden', !isRunning && !isPaused);
 
     // Sync parameter fields only when stopped (unlocked)
-    const locked = isRunning || isPaused;
+    const locked = isRunning || isPaused || isStopping;
     const cfg = snap.config || {};
     const inputs = ['pAssetMode', 'pEntry', 'pGoal', 'pStop', 'pMaxConcurrent', 'pAsset', 'pTimeframe', 'pExpiry'];
     inputs.forEach((id) => {
@@ -709,65 +1068,77 @@
       if (el) el.disabled = locked;
     });
 
-    // Populate real asset selector dynamically without fixed 80-asset cap
+    // Populate real asset selector ONLY when the asset list/open/payout actually changes
     const assetSelect = $('pAsset');
     const assets = Array.isArray(snap.availableAssets) ? snap.availableAssets : [];
     const currentAsset = (cfg.selectedAssets && cfg.selectedAssets[0]) || cfg.activeChartAsset || '';
     if (assets.length > 0 && !locked && document.activeElement !== assetSelect) {
-      const currentVal = assetSelect.value;
-      const sortedAssets = [...assets].sort((a, b) => {
-        const aOpen = a.isOpen ? 1 : 0;
-        const bOpen = b.isOpen ? 1 : 0;
-        if (aOpen !== bOpen) return bOpen - aOpen;
-        const aPay = Number(a.payoutPercent || 0);
-        const bPay = Number(b.payoutPercent || 0);
-        if (aPay !== bPay) return bPay - aPay;
-        return String(a.asset || '').localeCompare(String(b.asset || ''));
-      });
-      const seenNames = new Set();
-      const optionRows = [];
-      if (currentAsset && !sortedAssets.some((a) => a.asset === currentAsset)) {
-        seenNames.add(currentAsset);
-        optionRows.push({ asset: currentAsset, label: currentAsset });
-      }
-      sortedAssets.forEach((a) => {
-        if (!a || !a.asset || seenNames.has(a.asset)) return;
-        seenNames.add(a.asset);
-        const statusTag = a.isOpen
-          ? (Number.isFinite(Number(a.payoutPercent)) && Number(a.payoutPercent) > 0 ? `${Math.round(Number(a.payoutPercent))}%` : 'Aberto')
-          : 'Fechado';
-        optionRows.push({
-          asset: a.asset,
-          label: `${a.asset} · ${a.category || 'FOREX'} (${statusTag})`,
+      const assetsSig = `${currentAsset}|${assets.length}|${assets
+        .map((a) => `${a.asset}:${a.isOpen ? 1 : 0}:${Math.round(Number(a.payoutPercent || 0))}`)
+        .join(',')}`;
+      if (assetsSig !== state.lastAssetsSig) {
+        state.lastAssetsSig = assetsSig;
+        const currentVal = assetSelect.value;
+        const sortedAssets = [...assets].sort((a, b) => {
+          const aOpen = a.isOpen ? 1 : 0;
+          const bOpen = b.isOpen ? 1 : 0;
+          if (aOpen !== bOpen) return bOpen - aOpen;
+          const aPay = Number(a.payoutPercent || 0);
+          const bPay = Number(b.payoutPercent || 0);
+          if (aPay !== bPay) return bPay - aPay;
+          return String(a.asset || '').localeCompare(String(b.asset || ''));
         });
-      });
-      assetSelect.textContent = '';
-      optionRows.forEach((item) => {
-        const opt = document.createElement('option');
-        opt.value = item.asset;
-        opt.textContent = item.label;
-        assetSelect.appendChild(opt);
-      });
-      assetSelect.value = seenNames.has(currentAsset)
-        ? currentAsset
-        : seenNames.has(currentVal)
-          ? currentVal
-          : optionRows[0]
-            ? optionRows[0].asset
-            : '';
+        const seenNames = new Set();
+        const optionRows = [];
+        if (currentAsset && !sortedAssets.some((a) => a.asset === currentAsset)) {
+          seenNames.add(currentAsset);
+          optionRows.push({ asset: currentAsset, label: currentAsset });
+        }
+        sortedAssets.forEach((a) => {
+          if (!a || !a.asset || seenNames.has(a.asset)) return;
+          seenNames.add(a.asset);
+          const statusTag = a.isOpen
+            ? (Number.isFinite(Number(a.payoutPercent)) && Number(a.payoutPercent) > 0 ? `${Math.round(Number(a.payoutPercent))}%` : 'Aberto')
+            : 'Fechado';
+          optionRows.push({
+            asset: a.asset,
+            label: `${a.asset} · ${a.category || 'FOREX'} (${statusTag})`,
+          });
+        });
+        const frag = document.createDocumentFragment();
+        optionRows.forEach((item) => {
+          const opt = document.createElement('option');
+          opt.value = item.asset;
+          opt.textContent = item.label;
+          frag.appendChild(opt);
+        });
+        assetSelect.textContent = '';
+        assetSelect.appendChild(frag);
+        assetSelect.value = seenNames.has(currentAsset)
+          ? currentAsset
+          : seenNames.has(currentVal)
+            ? currentVal
+            : optionRows[0]
+              ? optionRows[0].asset
+              : '';
+      } else if (currentAsset && assetSelect.value !== currentAsset) {
+        assetSelect.value = currentAsset;
+      }
     }
 
     if (!locked) {
       const modeVal = cfg.assetSelectionMode === 'MANUAL' ? 'MANUAL' : 'AUTO';
-      if (document.activeElement !== $('pAssetMode')) $('pAssetMode').value = modeVal;
+      if (document.activeElement !== $('pAssetMode') && $('pAssetMode').value !== modeVal) {
+        $('pAssetMode').value = modeVal;
+      }
       $('pAsset').disabled = modeVal === 'AUTO';
 
-      if (cfg.stakeAmount && document.activeElement !== $('pEntry')) $('pEntry').value = String(cfg.stakeAmount);
-      if (cfg.dailyProfitTarget && document.activeElement !== $('pGoal')) $('pGoal').value = String(cfg.dailyProfitTarget);
-      if (cfg.dailyLossLimit && document.activeElement !== $('pStop')) $('pStop').value = String(cfg.dailyLossLimit);
-      if (cfg.maxConcurrentTrades && document.activeElement !== $('pMaxConcurrent')) $('pMaxConcurrent').value = String(cfg.maxConcurrentTrades);
-      if (cfg.timeframeSeconds && document.activeElement !== $('pTimeframe')) $('pTimeframe').value = String(cfg.timeframeSeconds);
-      if (cfg.durationMinutes && document.activeElement !== $('pExpiry')) $('pExpiry').value = String(cfg.durationMinutes);
+      if (cfg.stakeAmount && document.activeElement !== $('pEntry') && $('pEntry').value !== String(cfg.stakeAmount)) $('pEntry').value = String(cfg.stakeAmount);
+      if (cfg.dailyProfitTarget && document.activeElement !== $('pGoal') && $('pGoal').value !== String(cfg.dailyProfitTarget)) $('pGoal').value = String(cfg.dailyProfitTarget);
+      if (cfg.dailyLossLimit && document.activeElement !== $('pStop') && $('pStop').value !== String(cfg.dailyLossLimit)) $('pStop').value = String(cfg.dailyLossLimit);
+      if (cfg.maxConcurrentTrades && document.activeElement !== $('pMaxConcurrent') && $('pMaxConcurrent').value !== String(cfg.maxConcurrentTrades)) $('pMaxConcurrent').value = String(cfg.maxConcurrentTrades);
+      if (cfg.timeframeSeconds && document.activeElement !== $('pTimeframe') && $('pTimeframe').value !== String(cfg.timeframeSeconds)) $('pTimeframe').value = String(cfg.timeframeSeconds);
+      if (cfg.durationMinutes && document.activeElement !== $('pExpiry') && $('pExpiry').value !== String(cfg.durationMinutes)) $('pExpiry').value = String(cfg.durationMinutes);
     }
 
     // Metrics
@@ -779,16 +1150,17 @@
     const openCount = Number(risk.openTradesCount) || 0;
     const goal = Number(cfg.dailyProfitTarget) || 0;
 
-    $('mResult').textContent = `${pnl >= 0 ? '+ ' : '- '}${formatMoney(Math.abs(pnl), curr)}`;
-    $('mResult').className = pnl >= 0 ? 'positive' : 'negative';
-    if ($('mOpen')) $('mOpen').textContent = String(openCount);
-    $('mTrades').textContent = String(tradesCount);
-    $('mWins').textContent = tradesCount > 0 ? String(winsCount) : '—';
-    $('mRate').textContent = tradesCount > 0 && Number.isFinite(Number(risk.winRatePercent)) ? `${Math.round(Number(risk.winRatePercent))}%` : '—';
+    setTextIfChanged($('mResult'), `${pnl >= 0 ? '+ ' : '- '}${formatMoney(Math.abs(pnl), curr)}`);
+    const nextResClass = pnl >= 0 ? 'positive' : 'negative';
+    if ($('mResult').className !== nextResClass) $('mResult').className = nextResClass;
+    if ($('mOpen')) setTextIfChanged($('mOpen'), String(openCount));
+    setTextIfChanged($('mTrades'), String(tradesCount));
+    setTextIfChanged($('mWins'), tradesCount > 0 ? String(winsCount) : '—');
+    setTextIfChanged($('mRate'), tradesCount > 0 && Number.isFinite(Number(risk.winRatePercent)) ? `${Math.round(Number(risk.winRatePercent))}%` : '—');
 
     const pct = goal > 0 ? Math.min(100, Math.max(0, (pnl / goal) * 100)) : 0;
     $('progressFill').style.width = `${pct}%`;
-    $('progressValue').textContent = `${formatMoney(pnl, curr)} / ${formatMoney(goal, curr)}`;
+    setTextIfChanged($('progressValue'), `${formatMoney(pnl, curr)} / ${formatMoney(goal, curr)}`);
 
     // Active Operations (live countdown) & Trade History (strictly scoped to active accountMode)
     const sourceTrades = sourceTradesForStatus;
@@ -798,6 +1170,7 @@
 
   let activeTradesTicker = null;
   let currentActiveTrades = [];
+  const activeTradeRowMap = new Map();
 
   function formatCountdown(targetMs) {
     if (!Number.isFinite(targetMs) || targetMs <= 0) return '—';
@@ -808,32 +1181,27 @@
   }
 
   function updateActiveTradeCountdowns() {
-    if (currentActiveTrades.length === 0) return;
-    currentActiveTrades.forEach((t) => {
-      const node = document.querySelector(`[data-active-timer="${CSS.escape(String(t.id))}"]`);
-      if (!node) return;
-      const expMs = Number(t.expectedExpiresAt) || ((Number(t.openedAt) || 0) + (Number(t.durationMinutes) || 1) * 60000);
+    if (activeTradeRowMap.size === 0) return;
+    activeTradeRowMap.forEach((entry) => {
+      if (!entry.timerEl) return;
+      const expMs = entry.expMs;
       if (expMs <= 0) {
-        node.textContent = '—';
+        setTextIfChanged(entry.timerEl, '—');
         return;
       }
-      if (Date.now() >= expMs) {
-        node.textContent = '00:00';
-      } else {
-        node.textContent = formatCountdown(expMs);
-      }
+      setTextIfChanged(entry.timerEl, Date.now() >= expMs ? '00:00' : formatCountdown(expMs));
     });
   }
 
   function ensureActiveTradesTicker() {
     if (activeTradesTicker) return;
     activeTradesTicker = setInterval(() => {
-      if (currentActiveTrades.length === 0) {
+      if (activeTradeRowMap.size === 0) {
         clearInterval(activeTradesTicker);
         activeTradesTicker = null;
         return;
       }
-      updateActiveTradeCountdowns();
+      if (!document.hidden) updateActiveTradeCountdowns();
     }, 1000);
   }
 
@@ -846,7 +1214,10 @@
     currentActiveTrades = Array.isArray(openTrades) ? openTrades : [];
     if (currentActiveTrades.length === 0) {
       card.classList.add('hidden');
-      list.textContent = '';
+      if (activeTradeRowMap.size > 0) {
+        list.textContent = '';
+        activeTradeRowMap.clear();
+      }
       if (activeTradesTicker) {
         clearInterval(activeTradesTicker);
         activeTradesTicker = null;
@@ -856,65 +1227,87 @@
 
     card.classList.remove('hidden');
     if (badgeText) {
-      badgeText.textContent = `${currentActiveTrades.length} A DECORRER`;
+      setTextIfChanged(badgeText, `${currentActiveTrades.length} A DECORRER`);
     }
 
-    list.textContent = '';
-    currentActiveTrades.forEach((t) => {
-      const row = document.createElement('div');
-      row.className = 'active-trade-row';
-
-      const main = document.createElement('div');
-      main.className = 'active-trade-main';
-
-      const top = document.createElement('div');
-      top.className = 'active-trade-top';
-      const assetEl = document.createElement('span');
-      assetEl.className = 'active-trade-asset';
-      assetEl.textContent = t.asset || '—';
-      const dirEl = document.createElement('span');
+    const nextIds = new Set();
+    currentActiveTrades.forEach((t, idx) => {
+      const id = String(t.id || '');
+      nextIds.add(id);
       const isCall = t.direction === 'CALL';
-      dirEl.className = `h-dir ${isCall ? 'call' : 'put'}`;
-      dirEl.textContent = isCall ? 'CALL ▲' : 'PUT ▼';
-      top.appendChild(assetEl);
-      top.appendChild(dirEl);
-
-      const meta = document.createElement('div');
-      meta.className = 'active-trade-meta';
       const openTimeStr = t.openedAt ? new Date(t.openedAt).toTimeString().slice(0, 8) : '--:--:--';
-      meta.textContent = `Entrada: ${formatMoney(t.amount, curr)} · ${t.durationMinutes || 1}m · Início ${openTimeStr}`;
-      main.appendChild(top);
-      main.appendChild(meta);
-
-      const timerWrap = document.createElement('div');
-      timerWrap.className = 'active-trade-timer-wrap';
-      const timerEl = document.createElement('span');
-      timerEl.className = 'active-trade-timer';
-      timerEl.dataset.activeTimer = String(t.id || '');
+      const metaText = `Entrada: ${formatMoney(t.amount, curr)} · ${t.durationMinutes || 1}m · Início ${openTimeStr}`;
       const expMs = Number(t.expectedExpiresAt) || ((Number(t.openedAt) || 0) + (Number(t.durationMinutes) || 1) * 60000);
-      timerEl.textContent = formatCountdown(expMs);
-
-      const statusEl = document.createElement('span');
-      statusEl.className = 'active-trade-status';
-      statusEl.textContent =
+      const statusText =
         t.status === 'OPEN'
           ? 'A decorrer'
           : t.status === 'PENDING'
             ? 'A confirmar'
             : 'A reconciliar';
 
-      timerWrap.appendChild(timerEl);
-      timerWrap.appendChild(statusEl);
+      let entry = activeTradeRowMap.get(id);
+      if (!entry) {
+        const row = document.createElement('div');
+        row.className = 'active-trade-row';
+        row.dataset.tradeId = id;
 
-      row.appendChild(main);
-      row.appendChild(timerWrap);
-      list.appendChild(row);
+        const main = document.createElement('div');
+        main.className = 'active-trade-main';
+        const top = document.createElement('div');
+        top.className = 'active-trade-top';
+        const assetEl = document.createElement('span');
+        assetEl.className = 'active-trade-asset';
+        const dirEl = document.createElement('span');
+        top.appendChild(assetEl);
+        top.appendChild(dirEl);
+        const metaEl = document.createElement('div');
+        metaEl.className = 'active-trade-meta';
+        main.appendChild(top);
+        main.appendChild(metaEl);
+
+        const timerWrap = document.createElement('div');
+        timerWrap.className = 'active-trade-timer-wrap';
+        const timerEl = document.createElement('span');
+        timerEl.className = 'active-trade-timer';
+        timerEl.dataset.activeTimer = id;
+        const statusEl = document.createElement('span');
+        statusEl.className = 'active-trade-status';
+        timerWrap.appendChild(timerEl);
+        timerWrap.appendChild(statusEl);
+
+        row.appendChild(main);
+        row.appendChild(timerWrap);
+        entry = { row, assetEl, dirEl, metaEl, timerEl, statusEl, expMs };
+        activeTradeRowMap.set(id, entry);
+      }
+
+      entry.expMs = expMs;
+      setTextIfChanged(entry.assetEl, t.asset || '—');
+      const nextDirClass = `h-dir ${isCall ? 'call' : 'put'}`;
+      if (entry.dirEl.className !== nextDirClass) entry.dirEl.className = nextDirClass;
+      setTextIfChanged(entry.dirEl, isCall ? 'CALL ▲' : 'PUT ▼');
+      setTextIfChanged(entry.metaEl, metaText);
+      setTextIfChanged(entry.timerEl, formatCountdown(expMs));
+      setTextIfChanged(entry.statusEl, statusText);
+
+      const currentChild = list.children[idx];
+      if (currentChild !== entry.row) {
+        list.insertBefore(entry.row, currentChild || null);
+      }
+    });
+
+    activeTradeRowMap.forEach((entry, id) => {
+      if (!nextIds.has(id)) {
+        entry.row.remove();
+        activeTradeRowMap.delete(id);
+      }
     });
 
     ensureActiveTradesTicker();
   }
 
   let cachedHistoryEmpty = $('historyEmpty');
+  const historyTradeRowMap = new Map();
 
   function getHistoryEmptyNode() {
     if (cachedHistoryEmpty) return cachedHistoryEmpty;
@@ -939,56 +1332,36 @@
     const list = $('historyList');
     if (!list) return;
     const empty = getHistoryEmptyNode();
-    list.textContent = '';
+    const slice = Array.isArray(trades) ? trades.slice(0, 60) : [];
 
-    if (!trades || trades.length === 0) {
+    if (slice.length === 0) {
+      historyTradeRowMap.forEach((entry) => entry.el.remove());
+      historyTradeRowMap.clear();
       empty.classList.remove('hidden');
-      list.appendChild(empty);
+      if (empty.parentNode !== list) list.appendChild(empty);
       return;
     }
 
+    const prevScrollTop = list.scrollTop;
     empty.classList.add('hidden');
-    trades.slice(0, 60).forEach((t) => {
-      const item = document.createElement('div');
+    if (empty.parentNode === list) empty.remove();
+
+    const nextIds = new Set();
+    let renderIdx = 0;
+    slice.forEach((t, rawIdx) => {
+      const id = String(t.brokerOrderId || t.id || `idx-${rawIdx}`);
+      if (nextIds.has(id)) return;
+      nextIds.add(id);
+      const idx = renderIdx;
+      renderIdx += 1;
+
       const statusLower = t.status === 'WIN' ? 'win' : t.status === 'LOSS' ? 'loss' : 'open';
-      item.className = `history-item ${statusLower}`;
-
-      const timeCol = document.createElement('div');
-      timeCol.className = 'h-time';
-      const timeStrong = document.createElement('strong');
-      const d = t.openedAt ? new Date(t.openedAt) : null;
-      timeStrong.textContent = d && !Number.isNaN(d.getTime()) ? d.toTimeString().slice(0, 5) : '--:--';
-      const tfSpan = document.createElement('span');
-      tfSpan.textContent = `${t.durationMinutes || 1}m`;
-      timeCol.appendChild(timeStrong);
-      timeCol.appendChild(tfSpan);
-
-      const infoCol = document.createElement('div');
-      infoCol.className = 'h-info';
-      const assetDiv = document.createElement('div');
-      assetDiv.className = 'h-asset';
-      assetDiv.textContent = t.asset || '—';
-      const metaDiv = document.createElement('div');
-      metaDiv.className = 'h-meta';
-      const dirSpan = document.createElement('span');
       const isCall = t.direction === 'CALL';
-      dirSpan.className = `h-dir ${isCall ? 'call' : 'put'}`;
-      dirSpan.textContent = isCall ? 'CALL ▲' : 'PUT ▼';
-      metaDiv.appendChild(dirSpan);
-      metaDiv.appendChild(document.createTextNode(`Entrada: ${formatMoney(t.amount, curr)}`));
-      infoCol.appendChild(assetDiv);
-      infoCol.appendChild(metaDiv);
-
-      const resCol = document.createElement('div');
-      resCol.className = `h-result ${statusLower}`;
       const isActive = t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN';
       const profitNum = Number(t.profit) || 0;
       const prefix = t.status === 'WIN' ? '+ ' : t.status === 'LOSS' ? '- ' : '';
-      resCol.appendChild(
-        document.createTextNode(isActive ? 'A DECORRER' : `${prefix}${formatMoney(Math.abs(profitNum), curr)}`),
-      );
-      const statusSmall = document.createElement('small');
-      statusSmall.textContent =
+      const resultText = isActive ? 'A DECORRER' : `${prefix}${formatMoney(Math.abs(profitNum), curr)}`;
+      const statusLabel =
         t.status === 'WIN'
           ? 'Vitória'
           : t.status === 'LOSS'
@@ -1001,14 +1374,97 @@
                   ? 'A confirmar'
                   : t.status === 'UNKNOWN'
                     ? 'A reconciliar'
-                    : t.status;
-      resCol.appendChild(statusSmall);
+                    : String(t.status || '');
+      const d = t.openedAt ? new Date(t.openedAt) : null;
+      const timeText = d && !Number.isNaN(d.getTime()) ? d.toTimeString().slice(0, 5) : '--:--';
+      const tfText = `${t.durationMinutes || 1}m`;
+      const amountText = `Entrada: ${formatMoney(t.amount, curr)}`;
+      const sig = `${statusLower}|${t.asset}|${isCall}|${amountText}|${resultText}|${statusLabel}|${timeText}|${tfText}`;
 
-      item.appendChild(timeCol);
-      item.appendChild(infoCol);
-      item.appendChild(resCol);
-      list.appendChild(item);
+      let entry = historyTradeRowMap.get(id);
+      if (!entry) {
+        const item = document.createElement('div');
+        item.className = `history-item ${statusLower}`;
+        item.dataset.tradeId = id;
+
+        const timeCol = document.createElement('div');
+        timeCol.className = 'h-time';
+        const timeStrong = document.createElement('strong');
+        const tfSpan = document.createElement('span');
+        timeCol.appendChild(timeStrong);
+        timeCol.appendChild(tfSpan);
+
+        const infoCol = document.createElement('div');
+        infoCol.className = 'h-info';
+        const assetDiv = document.createElement('div');
+        assetDiv.className = 'h-asset';
+        const metaDiv = document.createElement('div');
+        metaDiv.className = 'h-meta';
+        const dirSpan = document.createElement('span');
+        const metaTextNode = document.createTextNode('');
+        metaDiv.appendChild(dirSpan);
+        metaDiv.appendChild(metaTextNode);
+        infoCol.appendChild(assetDiv);
+        infoCol.appendChild(metaDiv);
+
+        const resCol = document.createElement('div');
+        resCol.className = `h-result ${statusLower}`;
+        const resValueNode = document.createTextNode('');
+        const statusSmall = document.createElement('small');
+        resCol.appendChild(resValueNode);
+        resCol.appendChild(statusSmall);
+
+        item.appendChild(timeCol);
+        item.appendChild(infoCol);
+        item.appendChild(resCol);
+        entry = {
+          el: item,
+          sig: '',
+          timeStrong,
+          tfSpan,
+          assetDiv,
+          dirSpan,
+          metaTextNode,
+          resCol,
+          resValueNode,
+          statusSmall,
+        };
+        historyTradeRowMap.set(id, entry);
+      }
+
+      if (entry.sig !== sig) {
+        entry.sig = sig;
+        const nextItemClass = `history-item ${statusLower}`;
+        if (entry.el.className !== nextItemClass) entry.el.className = nextItemClass;
+        setTextIfChanged(entry.timeStrong, timeText);
+        setTextIfChanged(entry.tfSpan, tfText);
+        setTextIfChanged(entry.assetDiv, t.asset || '—');
+        const nextDirClass = `h-dir ${isCall ? 'call' : 'put'}`;
+        if (entry.dirSpan.className !== nextDirClass) entry.dirSpan.className = nextDirClass;
+        setTextIfChanged(entry.dirSpan, isCall ? 'CALL ▲' : 'PUT ▼');
+        if (entry.metaTextNode.nodeValue !== amountText) entry.metaTextNode.nodeValue = amountText;
+        const nextResClass = `h-result ${statusLower}`;
+        if (entry.resCol.className !== nextResClass) entry.resCol.className = nextResClass;
+        if (entry.resValueNode.nodeValue !== resultText) entry.resValueNode.nodeValue = resultText;
+        setTextIfChanged(entry.statusSmall, statusLabel);
+      }
+
+      const currentChild = list.children[idx];
+      if (currentChild !== entry.el) {
+        list.insertBefore(entry.el, currentChild || null);
+      }
     });
+
+    historyTradeRowMap.forEach((entry, id) => {
+      if (!nextIds.has(id)) {
+        entry.el.remove();
+        historyTradeRowMap.delete(id);
+      }
+    });
+
+    if (list.scrollTop !== prevScrollTop) {
+      list.scrollTop = prevScrollTop;
+    }
   }
 
   async function saveCurrentParams(extra = {}) {
@@ -1052,13 +1508,18 @@
     });
   });
 
-  async function switchAccount(mode, confirmPhrase) {
+  async function switchAccount(mode, confirmPhrase, sourceBtn = null) {
     if (!state.brokerToken) return;
     if (mode === 'REAL' && !confirmPhrase) {
       if (state.snapshot && !state.snapshot.demoValidated) {
-        const valRes = await apiFetch('/api/account/validate-demo', { method: 'POST' }, state.brokerToken);
+        const valRes = await apiFetch(
+          '/api/account/validate-demo',
+          { method: 'POST' },
+          state.brokerToken,
+          { timeoutMs: 8000, dedupKey: 'validate-demo' },
+        );
         if (valRes.ok) {
-          state.snapshot = valRes.data;
+          applyIncomingSnapshot(valRes.data, false);
         }
       }
       if (state.snapshot && !state.snapshot.realAccountConfirmed) {
@@ -1069,19 +1530,21 @@
       }
     }
 
-    const res = await apiFetch(
-      '/api/account/switch',
-      { method: 'POST', body: JSON.stringify({ mode, confirmPhrase }) },
-      state.brokerToken,
-    );
-    if (!res.ok) {
-      showToast(res.data.error || 'Não foi possível trocar de conta.', 'error');
-      return;
-    }
-    state.snapshot = res.data;
-    renderSnapshot(res.data);
-    const label = mode === 'PRACTICE' ? 'DEMO' : mode === 'TOURNAMENT' ? 'TORNEIO' : 'REAL';
-    showToast(`Conta ativa alterada para ${label}.`, 'success');
+    await withActionLock('account-switch', sourceBtn, null, async () => {
+      const res = await apiFetch(
+        '/api/account/switch',
+        { method: 'POST', body: JSON.stringify({ mode, confirmPhrase }) },
+        state.brokerToken,
+        { timeoutMs: 10000, dedupKey: 'account-switch' },
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Não foi possível trocar de conta.', 'error');
+        return;
+      }
+      applyIncomingSnapshot(res.data, false);
+      const label = mode === 'PRACTICE' ? 'DEMO' : mode === 'TOURNAMENT' ? 'TORNEIO' : 'REAL';
+      showToast(`Conta ativa alterada para ${label}.`, 'success');
+    });
   }
 
   $('realConfirmSubmitBtn').addEventListener('click', async () => {
@@ -1090,70 +1553,93 @@
       showToast('Escreva exatamente CONFIRMAR REAL.', 'error');
       return;
     }
-    closeModal('realConfirmModal');
-    state.pendingRealSwitch = false;
-    await switchAccount('REAL', phrase);
+    await withActionLock('real-confirm', $('realConfirmSubmitBtn'), 'A ativar...', async () => {
+      closeModal('realConfirmModal');
+      state.pendingRealSwitch = false;
+      await switchAccount('REAL', phrase);
+    });
   });
 
   document.querySelectorAll('#accountTabs .acc-tab').forEach((tab) => {
     tab.addEventListener('click', () => {
-      switchAccount(tab.dataset.acc);
+      switchAccount(tab.dataset.acc, undefined, tab);
     });
   });
 
   $('btnStart').addEventListener('click', async () => {
     if (!state.brokerToken) return;
-    const saved = await saveCurrentParams();
-    if (!saved) return;
-    const res = await apiFetch(
-      '/api/bot/control',
-      { method: 'POST', body: JSON.stringify({ action: 'start' }) },
-      state.brokerToken,
-    );
-    if (!res.ok) {
-      showToast(res.data.error || 'Erro ao iniciar robô.', 'error');
-      if (res.data.snapshot) {
-        state.snapshot = res.data.snapshot;
-        renderSnapshot(res.data.snapshot);
+    const btn = $('btnStart');
+    const txt = $('btnStartText');
+    btn.dataset.lockManagedBySnapshot = '1';
+    await withActionLock('bot-start', btn, null, async () => {
+      setTextIfChanged(txt, 'A iniciar...');
+      setTextIfChanged($('statusBadge'), 'A INICIAR...');
+      const saved = await saveCurrentParams();
+      if (!saved) return;
+      const res = await apiFetch(
+        '/api/bot/control',
+        { method: 'POST', body: JSON.stringify({ action: 'start' }) },
+        state.brokerToken,
+        { timeoutMs: 15000, dedupKey: 'bot-control-start' },
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Erro ao iniciar robô.', 'error');
+        if (res.data.snapshot) {
+          applyIncomingSnapshot(res.data.snapshot, false);
+        } else if (state.snapshot) {
+          renderSnapshot(state.snapshot);
+        }
+        return;
       }
-      return;
-    }
-    state.snapshot = res.data;
-    renderSnapshot(res.data);
-    showToast('Robô iniciado no servidor.', 'success');
+      applyIncomingSnapshot(res.data, false);
+      showToast('Robô iniciado no servidor.', 'success');
+    });
+    if (state.snapshot) renderSnapshot(state.snapshot);
   });
 
   $('btnPause').addEventListener('click', async () => {
     if (!state.brokerToken || !state.snapshot) return;
-    const action = state.snapshot.botStatus === 'PAUSED' ? 'start' : 'pause';
-    const res = await apiFetch(
-      '/api/bot/control',
-      { method: 'POST', body: JSON.stringify({ action }) },
-      state.brokerToken,
-    );
-    if (!res.ok) {
-      showToast(res.data.error || 'Erro ao alterar estado do robô.', 'error');
-      return;
-    }
-    state.snapshot = res.data;
-    renderSnapshot(res.data);
-    showToast(action === 'pause' ? 'Operações em pausa.' : 'Operações retomadas.', 'info');
+    const btn = $('btnPause');
+    btn.dataset.lockManagedBySnapshot = '1';
+    const action = getOperationalState(state.snapshot) === 'PAUSED' ? 'start' : 'pause';
+    await withActionLock('bot-pause', btn, null, async () => {
+      setTextIfChanged($('btnPauseText'), 'A processar...');
+      const res = await apiFetch(
+        '/api/bot/control',
+        { method: 'POST', body: JSON.stringify({ action }) },
+        state.brokerToken,
+        { timeoutMs: 10000, dedupKey: `bot-control-${action}` },
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Erro ao alterar estado do robô.', 'error');
+        return;
+      }
+      applyIncomingSnapshot(res.data, false);
+      showToast(action === 'pause' ? 'Operações em pausa.' : 'Operações retomadas.', 'info');
+    });
+    if (state.snapshot) renderSnapshot(state.snapshot);
   });
 
   $('btnStop').addEventListener('click', async () => {
     if (!state.brokerToken) return;
-    const res = await apiFetch(
-      '/api/bot/control',
-      { method: 'POST', body: JSON.stringify({ action: 'stop' }) },
-      state.brokerToken,
-    );
-    if (!res.ok) {
-      showToast(res.data.error || 'Erro ao parar robô.', 'error');
-      return;
-    }
-    state.snapshot = res.data;
-    renderSnapshot(res.data);
-    showToast('Robô parado.', 'info');
+    const btn = $('btnStop');
+    btn.dataset.lockManagedBySnapshot = '1';
+    await withActionLock('bot-stop', btn, null, async () => {
+      setTextIfChanged($('statusBadge'), 'A PARAR...');
+      const res = await apiFetch(
+        '/api/bot/control',
+        { method: 'POST', body: JSON.stringify({ action: 'stop' }) },
+        state.brokerToken,
+        { timeoutMs: 10000, dedupKey: 'bot-control-stop' },
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Erro ao parar robô.', 'error');
+        return;
+      }
+      applyIncomingSnapshot(res.data, false);
+      showToast('Robô parado.', 'info');
+    });
+    if (state.snapshot) renderSnapshot(state.snapshot);
   });
 
   /* =========================================================
@@ -1174,8 +1660,13 @@
 
   $('closeSettingsBtn').addEventListener('click', () => closeModal('settingsModal'));
   $('cancelSettingsBtn').addEventListener('click', () => closeModal('settingsModal'));
-  $('settingsModal').addEventListener('click', (e) => {
-    if (e.target === $('settingsModal')) closeModal('settingsModal');
+  ['settingsModal', 'realConfirmModal', 'aiModal', 'adminModal'].forEach((modalId) => {
+    const overlay = $(modalId);
+    if (overlay) {
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) closeModal(modalId);
+      });
+    }
   });
 
   document.querySelectorAll('#modalAccountGrid .modal-acc').forEach((btn) => {
@@ -1188,19 +1679,21 @@
   });
 
   $('saveSettingsBtn').addEventListener('click', async () => {
-    const ok = await saveCurrentParams({
-      maxDailyTrades: Number($('cfgMaxOps').value) || 20,
-      maxConsecutiveLosses: Number($('cfgMaxLosses').value) || 3,
-      selectedMarket: $('cfgMarketType').value === 'FOREX' ? 'FOREX' : 'BINARY',
-    });
-    if (!ok) return;
-    if (state.snapshot && state.modalTempAccount !== state.snapshot.accountMode) {
+    await withActionLock('save-settings', $('saveSettingsBtn'), 'A guardar...', async () => {
+      const ok = await saveCurrentParams({
+        maxDailyTrades: Number($('cfgMaxOps').value) || 20,
+        maxConsecutiveLosses: Number($('cfgMaxLosses').value) || 3,
+        selectedMarket: $('cfgMarketType').value === 'FOREX' ? 'FOREX' : 'BINARY',
+      });
+      if (!ok) return;
+      if (state.snapshot && state.modalTempAccount !== state.snapshot.accountMode) {
+        closeModal('settingsModal');
+        await switchAccount(state.modalTempAccount);
+        return;
+      }
       closeModal('settingsModal');
-      await switchAccount(state.modalTempAccount);
-      return;
-    }
-    closeModal('settingsModal');
-    showToast('Configurações guardadas no servidor.', 'success');
+      showToast('Configurações guardadas no servidor.', 'success');
+    });
   });
 
   /* =========================================================
@@ -1398,8 +1891,7 @@
       title.className = 'admin-row-title';
       title.textContent = `${u.name} · ${u.email}`;
       const badge = document.createElement('span');
-      badge.className = `status-badge ${u.status === 'ACTIVE' ? 'running' : 'paused'}`;
-      badge.style.marginBottom = '0';
+      badge.className = `status-badge mb-0 ${u.status === 'ACTIVE' ? 'running' : 'paused'}`;
       badge.textContent = `${u.role} · ${u.plan}`;
       head.appendChild(title);
       head.appendChild(badge);
@@ -1412,19 +1904,22 @@
       toggleBtn.className = 'btn-ghost';
       toggleBtn.textContent = u.status === 'ACTIVE' ? 'Suspender' : 'Reativar';
       toggleBtn.onclick = async () => {
-        const nextStatus = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-        const r = await apiFetch(
-          `/api/admin/users/${encodeURIComponent(u.id)}/status`,
-          { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) },
-          state.appToken,
-        );
-        if (!r.ok) {
-          showToast(r.data.error || 'Erro ao alterar estado.', 'error');
-          return;
-        }
-        showToast('Estado do utilizador atualizado.', 'success');
-        loadAdminUsers();
-        loadAdminAudit();
+        await withActionLock(`admin-status-${u.id}`, toggleBtn, 'A atualizar...', async () => {
+          const nextStatus = u.status === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+          const r = await apiFetch(
+            `/api/admin/users/${encodeURIComponent(u.id)}/status`,
+            { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) },
+            state.appToken,
+            { timeoutMs: 10000, dedupKey: `admin-status-${u.id}` },
+          );
+          if (!r.ok) {
+            showToast(r.data.error || 'Erro ao alterar estado.', 'error');
+            return;
+          }
+          showToast('Estado do utilizador atualizado.', 'success');
+          loadAdminUsers();
+          loadAdminAudit();
+        });
       };
       actions.appendChild(toggleBtn);
 
@@ -1435,18 +1930,21 @@
         pBtn.className = 'btn-ghost';
         pBtn.textContent = `Plano ${plan}`;
         pBtn.onclick = async () => {
-          const r = await apiFetch(
-            `/api/admin/users/${encodeURIComponent(u.id)}/plan`,
-            { method: 'PATCH', body: JSON.stringify({ plan }) },
-            state.appToken,
-          );
-          if (!r.ok) {
-            showToast(r.data.error || 'Erro ao alterar plano.', 'error');
-            return;
-          }
-          showToast(`Plano alterado para ${plan}.`, 'success');
-          loadAdminUsers();
-          loadAdminAudit();
+          await withActionLock(`admin-plan-${u.id}-${plan}`, pBtn, 'A aplicar...', async () => {
+            const r = await apiFetch(
+              `/api/admin/users/${encodeURIComponent(u.id)}/plan`,
+              { method: 'PATCH', body: JSON.stringify({ plan }) },
+              state.appToken,
+              { timeoutMs: 10000, dedupKey: `admin-plan-${u.id}` },
+            );
+            if (!r.ok) {
+              showToast(r.data.error || 'Erro ao alterar plano.', 'error');
+              return;
+            }
+            showToast(`Plano alterado para ${plan}.`, 'success');
+            loadAdminUsers();
+            loadAdminAudit();
+          });
         };
         actions.appendChild(pBtn);
       });
@@ -1488,14 +1986,21 @@
       analyzeBtn.className = 'btn-ghost';
       analyzeBtn.textContent = 'Analisar com DeepSeek';
       analyzeBtn.onclick = async () => {
-        const r = await apiFetch(`/api/teaching-center/documents/${encodeURIComponent(doc.id)}/analyze`, { method: 'POST' }, state.appToken);
-        if (!r.ok) {
-          showToast(r.data.error || 'Erro ao analisar material.', 'error');
-        } else {
-          showToast('Conhecimento extraído pelo DeepSeek.', 'success');
-        }
-        loadAdminDocs();
-        loadAdminAudit();
+        await withActionLock(`doc-analyze-${doc.id}`, analyzeBtn, 'A analisar...', async () => {
+          const r = await apiFetch(
+            `/api/teaching-center/documents/${encodeURIComponent(doc.id)}/analyze`,
+            { method: 'POST' },
+            state.appToken,
+            { timeoutMs: 30000, dedupKey: `doc-analyze-${doc.id}` },
+          );
+          if (!r.ok) {
+            showToast(r.data.error || 'Erro ao analisar material.', 'error');
+          } else {
+            showToast('Conhecimento extraído pelo DeepSeek.', 'success');
+          }
+          loadAdminDocs();
+          loadAdminAudit();
+        });
       };
 
       const validateBtn = document.createElement('button');
@@ -1503,17 +2008,20 @@
       validateBtn.className = 'btn-ghost';
       validateBtn.textContent = 'Marcar VALIDADO';
       validateBtn.onclick = async () => {
-        const r = await apiFetch(
-          `/api/teaching-center/documents/${encodeURIComponent(doc.id)}/status`,
-          { method: 'PATCH', body: JSON.stringify({ status: 'VALIDADO' }) },
-          state.appToken,
-        );
-        if (!r.ok) {
-          showToast(r.data.error || 'Erro ao validar.', 'error');
-          return;
-        }
-        loadAdminDocs();
-        loadAdminAudit();
+        await withActionLock(`doc-validate-${doc.id}`, validateBtn, 'A validar...', async () => {
+          const r = await apiFetch(
+            `/api/teaching-center/documents/${encodeURIComponent(doc.id)}/status`,
+            { method: 'PATCH', body: JSON.stringify({ status: 'VALIDADO' }) },
+            state.appToken,
+            { timeoutMs: 10000, dedupKey: `doc-validate-${doc.id}` },
+          );
+          if (!r.ok) {
+            showToast(r.data.error || 'Erro ao validar.', 'error');
+            return;
+          }
+          loadAdminDocs();
+          loadAdminAudit();
+        });
       };
 
       const delBtn = document.createElement('button');
@@ -1521,14 +2029,21 @@
       delBtn.className = 'btn-logout';
       delBtn.textContent = 'Apagar';
       delBtn.onclick = async () => {
-        const r = await apiFetch(`/api/teaching-center/documents/${encodeURIComponent(doc.id)}`, { method: 'DELETE' }, state.appToken);
-        if (!r.ok) {
-          showToast(r.data.error || 'Erro ao apagar.', 'error');
-          return;
-        }
-        loadAdminDocs();
-        loadAdminOverview();
-        loadAdminAudit();
+        await withActionLock(`doc-delete-${doc.id}`, delBtn, 'A apagar...', async () => {
+          const r = await apiFetch(
+            `/api/teaching-center/documents/${encodeURIComponent(doc.id)}`,
+            { method: 'DELETE' },
+            state.appToken,
+            { timeoutMs: 10000, dedupKey: `doc-delete-${doc.id}` },
+          );
+          if (!r.ok) {
+            showToast(r.data.error || 'Erro ao apagar.', 'error');
+            return;
+          }
+          loadAdminDocs();
+          loadAdminOverview();
+          loadAdminAudit();
+        });
       };
 
       actions.appendChild(analyzeBtn);
@@ -1581,33 +2096,37 @@
       showToast('Informe o título do material.', 'error');
       return;
     }
-    const res = await apiFetch(
-      '/api/teaching-center/documents',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          title,
-          fileName: selectedFile ? selectedFile.name : undefined,
-          mimeType: selectedFile ? selectedFile.type : undefined,
-          fileSizeBytes: selectedFile ? selectedFile.size : undefined,
-          docType,
-          strategyId,
-          rawContent,
-        }),
-      },
-      state.appToken,
-    );
-    if (!res.ok) {
-      showToast(res.data.error || 'Erro ao registar material.', 'error');
-      return;
-    }
-    $('docTitleInput').value = '';
-    $('docContentInput').value = '';
-    if (fileInput) fileInput.value = '';
-    showToast('Material registado com estado AGUARDANDO_ESTUDO.', 'success');
-    loadAdminDocs();
-    loadAdminOverview();
-    loadAdminAudit();
+    const submitBtn = $('teachingDocForm').querySelector('button[type="submit"]');
+    await withActionLock('teaching-doc-submit', submitBtn, 'A registar...', async () => {
+      const res = await apiFetch(
+        '/api/teaching-center/documents',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            fileName: selectedFile ? selectedFile.name : undefined,
+            mimeType: selectedFile ? selectedFile.type : undefined,
+            fileSizeBytes: selectedFile ? selectedFile.size : undefined,
+            docType,
+            strategyId,
+            rawContent,
+          }),
+        },
+        state.appToken,
+        { timeoutMs: 15000, dedupKey: 'teaching-doc-submit' },
+      );
+      if (!res.ok) {
+        showToast(res.data.error || 'Erro ao registar material.', 'error');
+        return;
+      }
+      $('docTitleInput').value = '';
+      $('docContentInput').value = '';
+      if (fileInput) fileInput.value = '';
+      showToast('Material registado com estado AGUARDANDO_ESTUDO.', 'success');
+      loadAdminDocs();
+      loadAdminOverview();
+      loadAdminAudit();
+    });
   });
 
   async function loadAdminAudit() {

@@ -779,7 +779,6 @@ class BirthTimingMockClient extends EventEmitter implements BrokerClient {
   }
   async getCandles(): Promise<Candle[]> { return this.candles.map((c) => ({ ...c })); }
   subscribeCandles(): void {}
-  unsubscribeCandles(): void {}
   async buyBinaryOption(params: { asset: string; amount: number; direction: TradeDirection; durationMinutes: number }): Promise<BinaryOrderResult> {
     this.buyCalls.push(params);
     return {
