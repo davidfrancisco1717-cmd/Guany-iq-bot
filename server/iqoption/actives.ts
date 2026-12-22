@@ -37,7 +37,17 @@ export function inferIQCategory(symbol: string): AssetMarketInfo['category'] {
     upper.includes('SOL') ||
     upper.includes('ADA') ||
     upper.includes('DOGE') ||
-    upper.includes('BNB')
+    upper.includes('BNB') ||
+    upper.includes('DOT') ||
+    upper.includes('AVAX') ||
+    upper.includes('LINK') ||
+    upper.includes('MATIC') ||
+    upper.includes('SHIB') ||
+    upper.includes('TON') ||
+    upper.includes('TRX') ||
+    upper.includes('EOS') ||
+    upper.includes('DASH') ||
+    upper.includes('ZEC')
   ) {
     return 'CRYPTO';
   }
@@ -47,10 +57,29 @@ export function inferIQCategory(symbol: string): AssetMarketInfo['category'] {
     upper.includes('OIL') ||
     upper.includes('UKOIL') ||
     upper.includes('USOIL') ||
+    upper.includes('BRENT') ||
+    upper.includes('WTI') ||
     upper.includes('GOLD') ||
-    upper.includes('SILVER')
+    upper.includes('SILVER') ||
+    upper.includes('NATGAS') ||
+    upper.includes('COPPER') ||
+    upper.includes('PLATINUM')
   ) {
     return 'COMMODITIES';
+  }
+  if (
+    /(SP500|S&P|US500|US30|WALLST|DOW|NAS100|US100|TECH100|NDX|UK100|FTSE|GER30|GER40|DAX|FRA40|CAC|ESP35|IBEX|JP225|NIKKEI|ASX200|HK50|HSI|RUSSELL|VIX|EU50|STOXX|AEX|SMI)/.test(
+      upper,
+    )
+  ) {
+    return 'INDICES';
+  }
+  if (
+    /(AAPL|APPLE|AMZN|AMAZON|GOOGL|GOOGLE|MSFT|MICROSOFT|TSLA|TESLA|META|FB|NVDA|NVIDIA|NFLX|NETFLIX|BABA|ALIBABA|INTC|INTEL|IBM|JPM|KO|COCA|MCD|BA|BOEING|DIS|DISNEY|SNAP|SPOT|AMD|ORCL|PYPL|VISA|MA|WMT|PG|NIKE|NKE|ADBE|CRM|UBER|COIN|ZM|PLTR|PFIZER|PFE|CITI|GS|BAC|TSM)/.test(
+      upper,
+    )
+  ) {
+    return 'STOCKS';
   }
   return 'FOREX';
 }

@@ -235,6 +235,38 @@ export const BROKER_THEMES: Record<BrokerId, BrokerThemeConfig> = {
     badgeBg: 'bg-[#0B5CFF]',
     badgeText: 'text-white',
   },
+  DERIV: {
+    id: 'DERIV',
+    name: 'Deriv',
+    badge: 'DV',
+    accent: '#FF444F',
+    accentNeon: '#FF6B74',
+    accentHover: '#FF5C66',
+    accentSecondary: '#C92A35',
+    accentSoft: 'rgba(255, 68, 79, 0.14)',
+    accentSoftStrong: 'rgba(255, 68, 79, 0.24)',
+    glowColor: 'rgba(255, 68, 79, 0.34)',
+    glowBg: 'radial-gradient(ellipse 72% 40% at 50% 0%, rgba(255, 68, 79, 0.12), transparent 72%)',
+    borderSubtle: 'rgba(255, 107, 116, 0.25)',
+    borderMuted: 'rgba(130, 95, 100, 0.25)',
+    borderAccent: 'rgba(255, 107, 116, 0.52)',
+    textPrimary: '#F7F1F2',
+    textSecondary: '#B8A2A6',
+    textMuted: '#857074',
+    textAccent: '#FF7D85',
+    buttonStartBg: '#FF444F',
+    buttonStartText: '#FFFFFF',
+    buttonStartHover: '#FF5C66',
+    buttonStopBg: '#E11D48',
+    buttonStopText: '#FFFFFF',
+    bgCanvas: '#090607',
+    bgPanel: '#120B0D',
+    bgSurface: '#1B1114',
+    bgElevated: '#26181C',
+    bgOverlay: 'rgba(12, 7, 9, 0.92)',
+    badgeBg: 'bg-[#FF444F]',
+    badgeText: 'text-white',
+  },
 };
 
 const THEME_STORAGE_KEY = 'guany_selected_broker';
@@ -328,7 +360,8 @@ function getInitialBroker(): BrokerId {
       stored === 'POLARIUM' ||
       stored === 'QUOTEX' ||
       stored === 'BULLEX' ||
-      stored === 'POCKET_OPTION'
+      stored === 'POCKET_OPTION' ||
+      stored === 'DERIV'
     ) {
       return stored;
     }

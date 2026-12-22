@@ -145,9 +145,190 @@ export function resolveNextGaleLevel(
   return Math.max(0, Math.min(config.maxLevels, currentLevel));
 }
 
+export function deduplicateTradesByBrokerId(trades: TradeRecord[]): TradeRecord[] {
+  const byKey = new Map<string, TradeRecord>();
+  const rank = (t: TradeRecord): number => {
+    if (t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') return 4;
+    if (t.status === 'REJECTED') return 3;
+    if (t.status === 'OPEN') return 2;
+    return 1;
+  };
+  for (const t of trades) {
+    const rawKey = t.brokerOrderId || t.brokerPositionId || t.id;
+    const key = String(rawKey).trim().replace(/^#/, '') || t.id;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, t);
+      continue;
+    }
+    const rNew = rank(t);
+    const rOld = rank(existing);
+    if (
+      rNew > rOld ||
+      (rNew === rOld && (t.closedAt ?? t.openedAt) > (existing.closedAt ?? existing.openedAt))
+    ) {
+      byKey.set(key, t);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+export function validateTradeFinancialIntegrity(t: TradeRecord): {
+  valid: boolean;
+  reason: string | null;
+} {
+  if (!Number.isFinite(t.amount) || t.amount <= 0 || t.amount >= 500_000) {
+    return {
+      valid: false,
+      reason: `Valor investido inválido na operação #${t.brokerOrderId || t.id.slice(0, 8)} (${String(t.amount)}).`,
+    };
+  }
+  if (t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') {
+    if (!Number.isFinite(t.profit) || Math.abs(t.profit) >= 9_000_000 || Math.abs(t.profit) >= 500_000) {
+      return {
+        valid: false,
+        reason: `Valor financeiro inválido ou sentinela detetado na operação #${t.brokerOrderId || t.id.slice(0, 8)} (${String(t.profit)}).`,
+      };
+    }
+    if (t.status === 'WIN' && t.profit <= 0) {
+      return {
+        valid: false,
+        reason: `Inconsistência financeira: operação #${t.brokerOrderId || t.id.slice(0, 8)} marcada como WIN com lucro ${t.profit.toFixed(2)}.`,
+      };
+    }
+    if (t.status === 'LOSS' && t.profit < -(t.amount + 0.05)) {
+      return {
+        valid: false,
+        reason: `Inconsistência financeira: prejuízo (${t.profit.toFixed(2)}) excede o valor investido (${t.amount.toFixed(2)}) em #${t.brokerOrderId || t.id.slice(0, 8)}.`,
+      };
+    }
+    if (t.status === 'EQUAL' && Math.abs(t.profit) > 0.05) {
+      return {
+        valid: false,
+        reason: `Inconsistência financeira: empate com resultado ${t.profit.toFixed(2)} em #${t.brokerOrderId || t.id.slice(0, 8)}.`,
+      };
+    }
+  }
+  return { valid: true, reason: null };
+}
+
+export interface UnifiedSessionMetrics {
+  dedupedTrades: TradeRecord[];
+  sessionTrades: TradeRecord[];
+  settledSession: TradeRecord[];
+  openSession: TradeRecord[];
+  rejectedSessionCount: number;
+  investedSession: number;
+  grossProfit: number;
+  grossLoss: number;
+  sessionProfitLoss: number;
+  applicableCosts: number;
+  sessionNetProfit: number;
+  openExposureAmount: number;
+  consecutiveLosses: number;
+  financialDataInvalid: boolean;
+  financialDataInvalidReason: string | null;
+}
+
+export function computeUnifiedSessionMetrics(params: {
+  trades: TradeRecord[];
+  sessionStartedAt: number;
+  applicableCosts?: number;
+  consecutiveLossStreakCursorMs?: number;
+}): UnifiedSessionMetrics {
+  const dedupedTrades = deduplicateTradesByBrokerId(params.trades);
+  const applicableCosts = Number.isFinite(Number(params.applicableCosts))
+    ? Math.max(0, Number(params.applicableCosts))
+    : 0;
+
+  const sessionAll = dedupedTrades.filter((t) => t.openedAt >= params.sessionStartedAt);
+  const rejectedSessionCount = sessionAll.filter((t) => t.status === 'REJECTED').length;
+  const sessionTrades = sessionAll.filter((t) => t.status !== 'REJECTED');
+  const settledSession = sessionTrades
+    .filter((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL')
+    .sort((a, b) => (a.closedAt ?? a.openedAt) - (b.closedAt ?? b.openedAt));
+  const openSession = dedupedTrades.filter(
+    (t) => t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN',
+  );
+
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let investedSession = 0;
+  let consecutiveLosses = 0;
+  let financialDataInvalid = false;
+  let financialDataInvalidReason: string | null = null;
+
+  for (const t of sessionTrades) {
+    if (Number.isFinite(t.amount) && t.amount > 0 && t.amount < 500_000) {
+      investedSession += t.amount;
+    }
+  }
+
+  const streakCursorMs = Number(params.consecutiveLossStreakCursorMs ?? 0);
+  for (const t of settledSession) {
+    const check = validateTradeFinancialIntegrity(t);
+    if (!check.valid) {
+      financialDataInvalid = true;
+      financialDataInvalidReason = financialDataInvalidReason ?? check.reason;
+      continue;
+    }
+
+    if (t.profit > 0) {
+      grossProfit += t.profit;
+    } else if (t.profit < 0) {
+      grossLoss += Math.abs(t.profit);
+    }
+
+    const settledAt = t.closedAt ?? t.openedAt;
+    if (streakCursorMs > 0 && settledAt < streakCursorMs) {
+      continue;
+    }
+    if (t.status === 'LOSS') {
+      consecutiveLosses += 1;
+    } else if (t.status === 'WIN') {
+      consecutiveLosses = 0;
+    }
+  }
+
+  const openExposureAmount = Number(
+    openSession
+      .reduce(
+        (sum, t) =>
+          sum + (Number.isFinite(t.amount) && t.amount > 0 && t.amount < 500_000 ? t.amount : 0),
+        0,
+      )
+      .toFixed(2),
+  );
+
+  const cleanGrossProfit = Number(grossProfit.toFixed(2));
+  const cleanGrossLoss = Number(grossLoss.toFixed(2));
+  const sessionProfitLoss = Number((cleanGrossProfit - cleanGrossLoss).toFixed(2));
+  const sessionNetProfit = Number((sessionProfitLoss - applicableCosts).toFixed(2));
+
+  return {
+    dedupedTrades,
+    sessionTrades,
+    settledSession,
+    openSession,
+    rejectedSessionCount,
+    investedSession: Number(investedSession.toFixed(2)),
+    grossProfit: cleanGrossProfit,
+    grossLoss: cleanGrossLoss,
+    sessionProfitLoss,
+    applicableCosts,
+    sessionNetProfit,
+    openExposureAmount,
+    consecutiveLosses,
+    financialDataInvalid,
+    financialDataInvalidReason,
+  };
+}
+
 export interface CapitalGuardEvaluation {
   allowed: boolean;
   shouldAutoStop: boolean;
+  financialDataInvalid: boolean;
+  financialDataInvalidReason: string | null;
   goalReached: boolean;
   goalReachedLabel: 'META ATINGIDA' | null;
   lossLimitReached: boolean;
@@ -182,73 +363,106 @@ export function evaluateCapitalEntryGuard(params: {
   availableBalance: number | null;
   applicableCosts?: number;
   currentGaleLevel?: number;
+  consecutiveLossStreakCursorMs?: number;
 }): CapitalGuardEvaluation {
   const { config, trades, sessionStartedAt, availableBalance } = params;
-  const applicableCosts = Number.isFinite(Number(params.applicableCosts))
-    ? Math.max(0, Number(params.applicableCosts))
-    : 0;
   const galeConfig = normalizeGaleConfig(config.galeConfig);
 
-  const sessionTrades = trades.filter((t) => t.openedAt >= sessionStartedAt);
-  const settledSession = sessionTrades
-    .filter((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL')
-    .sort((a, b) => (a.closedAt ?? a.openedAt) - (b.closedAt ?? b.openedAt));
+  const metrics = computeUnifiedSessionMetrics({
+    trades,
+    sessionStartedAt,
+    applicableCosts: params.applicableCosts,
+    consecutiveLossStreakCursorMs: params.consecutiveLossStreakCursorMs,
+  });
 
-  const openSession = trades.filter(
-    (t) => t.status === 'OPEN' || t.status === 'PENDING' || t.status === 'UNKNOWN',
-  );
+  let financialDataInvalid = metrics.financialDataInvalid;
+  let financialDataInvalidReason = metrics.financialDataInvalidReason;
 
-  let grossProfit = 0;
-  let grossLoss = 0;
-  let consecutiveLosses = 0;
-
-  for (const t of settledSession) {
-    if (t.profit > 0) {
-      grossProfit += t.profit;
-    } else if (t.profit < 0) {
-      grossLoss += Math.abs(t.profit);
-    }
-    if (t.status === 'LOSS') {
-      consecutiveLosses += 1;
-    } else if (t.status === 'WIN') {
-      consecutiveLosses = 0;
-    }
+  if (
+    availableBalance !== null &&
+    (!Number.isFinite(availableBalance) || availableBalance < -0.01 || availableBalance >= 1_000_000_000)
+  ) {
+    financialDataInvalid = true;
+    financialDataInvalidReason = `Saldo disponível inválido reportado (${String(availableBalance)}).`;
   }
-
-  const sessionProfitLoss = Number((grossProfit - grossLoss).toFixed(2));
-  const sessionNetProfit = Number((sessionProfitLoss - applicableCosts).toFixed(2));
-  const openExposureAmount = Number(
-    openSession.reduce((sum, t) => sum + (Number.isFinite(t.amount) ? t.amount : 0), 0).toFixed(2),
-  );
 
   const profitTarget = Number.isFinite(config.dailyProfitTarget) ? config.dailyProfitTarget : 0;
   const lossLimit = Number.isFinite(config.dailyLossLimit) ? config.dailyLossLimit : 0;
-
-  const dailyProfitRemaining = profitTarget > 0 ? Math.max(0, Number((profitTarget - sessionNetProfit).toFixed(2))) : 0;
-  const dailyLossRemaining =
-    lossLimit > 0 ? Math.max(0, Number((lossLimit - Math.max(0, -sessionNetProfit)).toFixed(2))) : 0;
 
   const derivedLevel =
     params.currentGaleLevel !== undefined
       ? galeConfig.enabled
         ? Math.max(0, Math.min(galeConfig.maxLevels, params.currentGaleLevel))
         : 0
-      : resolveCurrentGaleLevelFromTrades(trades, galeConfig, sessionStartedAt);
+      : resolveCurrentGaleLevelFromTrades(metrics.dedupedTrades, galeConfig, sessionStartedAt);
 
   let galeSchedule = calculateGaleSchedule(config.stakeAmount, galeConfig, derivedLevel);
   const nextStake = galeSchedule.nextStake;
 
-  const sessionActiveCount = sessionTrades.filter((t) => t.status !== 'REJECTED').length;
+  if (financialDataInvalid) {
+    const unavailableReason = `ESTADO FINANCEIRO INDISPONÍVEL: ${financialDataInvalidReason || 'dados financeiros inválidos ou inconsistentes detetados'}`;
+    return {
+      allowed: false,
+      shouldAutoStop: false,
+      financialDataInvalid: true,
+      financialDataInvalidReason: financialDataInvalidReason || 'Dados financeiros inválidos ou inconsistentes.',
+      goalReached: false,
+      goalReachedLabel: null,
+      lossLimitReached: false,
+      consecutiveLossReached: false,
+      maxDailyTradesReached: false,
+      maxConcurrentReached: false,
+      insufficientBalance: false,
+      exposureLimitReached: false,
+      galeRiskCapReached: false,
+      stopReason: null,
+      blockReason: unavailableReason,
+      nextStake,
+      currentGaleLevel: derivedLevel,
+      galeState: galeSchedule,
+      sessionGrossProfit: metrics.grossProfit,
+      sessionGrossLoss: metrics.grossLoss,
+      sessionProfitLoss: metrics.sessionProfitLoss,
+      applicableCosts: metrics.applicableCosts,
+      sessionNetProfit: metrics.sessionNetProfit,
+      dailyProfitRemaining: profitTarget,
+      dailyLossRemaining: lossLimit,
+      consecutiveLosses: metrics.consecutiveLosses,
+      openTradesCount: metrics.openSession.length,
+      openExposureAmount: metrics.openExposureAmount,
+      sessionTradesCount: metrics.sessionTrades.length,
+    };
+  }
+
+  const {
+    grossProfit,
+    grossLoss,
+    sessionProfitLoss,
+    applicableCosts,
+    sessionNetProfit,
+    openSession,
+    openExposureAmount,
+    consecutiveLosses,
+    sessionTrades,
+  } = metrics;
+
+  const dailyProfitRemaining = profitTarget > 0 ? Math.max(0, Number((profitTarget - sessionNetProfit).toFixed(2))) : 0;
+  const dailyLossRemaining =
+    lossLimit > 0 ? Math.max(0, Number((lossLimit - Math.max(0, -sessionNetProfit)).toFixed(2))) : 0;
+
+  const sessionActiveCount = sessionTrades.length;
 
   const goalReached = profitTarget > 0 && sessionNetProfit >= profitTarget;
   const lossLimitReached = lossLimit > 0 && sessionNetProfit <= -lossLimit;
   const maxDailyTradesReached = config.maxDailyTrades > 0 && sessionActiveCount >= config.maxDailyTrades;
   const consecutiveLossReached =
     config.maxConsecutiveLosses > 0 && consecutiveLosses >= config.maxConsecutiveLosses;
-  const maxConcurrentReached = openSession.length >= Math.max(1, config.maxConcurrentTrades);
-  const insufficientBalance = availableBalance !== null && nextStake > availableBalance;
+  const maxConcurrentReached =
+    config.maxConcurrentTrades > 0 && openSession.length >= config.maxConcurrentTrades;
+  const insufficientBalance = availableBalance !== null && nextStake > availableBalance + 0.0001;
   const maxExposure = Number(config.maxExposureAmount ?? 0);
-  const exposureLimitReached = maxExposure > 0 && openExposureAmount + nextStake > maxExposure + 0.0001;
+  const exposureLimitReached =
+    Number.isFinite(maxExposure) && maxExposure > 0 && openExposureAmount + nextStake > maxExposure + 0.0001;
   const galeRiskCapReached =
     galeConfig.enabled &&
     derivedLevel > 0 &&
@@ -284,12 +498,17 @@ export function evaluateCapitalEntryGuard(params: {
   } else if (maxConcurrentReached) {
     blockReason = `Limite de operações simultâneas atingido (${openSession.length}/${config.maxConcurrentTrades}).`;
   } else if (exposureLimitReached) {
-    blockReason = `Exposição aberta (${(openExposureAmount + nextStake).toFixed(2)}) excede o teto (${maxExposure.toFixed(2)}).`;
+    blockReason =
+      openExposureAmount > 0
+        ? `Exposição aberta (${openExposureAmount.toFixed(2)} + entrada ${nextStake.toFixed(2)} = ${(openExposureAmount + nextStake).toFixed(2)}) excede a exposição máxima configurada (${maxExposure.toFixed(2)}).`
+        : `Incompatibilidade de risco: entrada configurada (${nextStake.toFixed(2)}) excede a exposição máxima configurada (${maxExposure.toFixed(2)}). O valor de entrada não foi alterado.`;
   }
 
   return {
     allowed: !blockReason,
     shouldAutoStop,
+    financialDataInvalid: false,
+    financialDataInvalidReason: null,
     goalReached,
     goalReachedLabel: goalReached ? 'META ATINGIDA' : null,
     lossLimitReached,
@@ -304,8 +523,8 @@ export function evaluateCapitalEntryGuard(params: {
     nextStake,
     currentGaleLevel: derivedLevel,
     galeState: galeSchedule,
-    sessionGrossProfit: Number(grossProfit.toFixed(2)),
-    sessionGrossLoss: Number(grossLoss.toFixed(2)),
+    sessionGrossProfit: grossProfit,
+    sessionGrossLoss: grossLoss,
     sessionProfitLoss,
     applicableCosts,
     sessionNetProfit,
@@ -317,3 +536,4 @@ export function evaluateCapitalEntryGuard(params: {
     sessionTradesCount: sessionActiveCount,
   };
 }
+

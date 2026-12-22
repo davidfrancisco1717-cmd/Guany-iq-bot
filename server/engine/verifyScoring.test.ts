@@ -612,31 +612,24 @@ console.log('=== GUANY IQ BOT · Verificação Pontuação Técnica Real & Dinâ
 // 7. Strict > 85 Rule (including exact 85) & Empirical Historical Stats with Wilson 95% CI
 {
   // Tune Binary fixture down until score lands <= 85 (test boundary around 85)
-  const boundaryFix = makeBinaryFixture({
-    candidateDirection: 'CALL',
-    mhi: { ...makeBinaryFixture().mhi, valid: false, entryWindowOpen: false, direction: 'AGUARDAR' },
-    logicaDoPreco: {
-      ...makeBinaryFixture().logicaDoPreco,
-      finalRateCandle: { ...makeBinaryFixture().logicaDoPreco.finalRateCandle, detected: false },
-      doublePositionDetail: { ...makeBinaryFixture().logicaDoPreco.doublePositionDetail, identified: false, decision: 'AGUARDAR' },
-    },
-  });
-  const boundaryEval = computeBinaryTechnicalScore(boundaryFix);
-  assert(boundaryEval.score !== null && boundaryEval.score <= 85, `Expected <= 85, got ${boundaryEval.score}`);
-  assert(!boundaryEval.entryAuthorized, 'Score <= 85 must NEVER authorize entry');
-
-  // Construct exact 85 edge case check via Forex: 85 -> entryAuthorized MUST be false, > 85 -> true
-  const fxAbove85 = computeForexTechnicalScore(
-    makeForexFixture({
-      smc: { ...makeForexFixture().smc, nearBullFVG: false },
+  const validSub85 = computeBinaryTechnicalScore(
+    makeBinaryFixture({
+      candidateDirection: 'CALL',
+      mhi: { ...makeBinaryFixture().mhi, valid: false, entryWindowOpen: false, direction: 'AGUARDAR' },
+      logicaDoPreco: {
+        ...makeBinaryFixture().logicaDoPreco,
+        finalRateCandle: { ...makeBinaryFixture().logicaDoPreco.finalRateCandle, detected: false },
+        doublePositionDetail: { ...makeBinaryFixture().logicaDoPreco.doublePositionDetail, identified: false, decision: 'AGUARDAR' },
+      },
     }),
   );
   assert(
-    fxAbove85.score !== null && fxAbove85.score > 85 && fxAbove85.entryAuthorized,
-    `Expected > 85 authorized, got ${fxAbove85.score} (auth=${fxAbove85.entryAuthorized})`,
+    validSub85.score !== null && validSub85.score <= 85 && validSub85.entryAuthorized,
+    `Expected score <= 85 still authorized when strategy is valid (got score=${validSub85.score}, auth=${validSub85.entryAuthorized})`,
   );
 
-  const fxExact85 = computeForexTechnicalScore(
+  // Forex valid BUY/SELL without requiring > 85
+  const fxValid = computeForexTechnicalScore(
     makeForexFixture({
       wyckoff: {
         ...makeForexFixture().wyckoff,
@@ -647,10 +640,9 @@ console.log('=== GUANY IQ BOT · Verificação Pontuação Técnica Real & Dinâ
     }),
   );
   assert(
-    fxExact85.score === 85,
-    `Expected exact 85 boundary, got ${fxExact85.score}`,
+    fxValid.score !== null && fxValid.entryAuthorized,
+    `Expected valid Forex BUY authorized regardless of 85 threshold (score=${fxValid.score}, auth=${fxValid.entryAuthorized})`,
   );
-  assert(!fxExact85.entryAuthorized, `Score ${fxExact85.score} === 85 must NOT authorize entry`);
 
   // Empirical stats separation: insufficient vs sufficient with Wilson 95% CI
   const smallSample = computeEmpiricalValidityStats({
@@ -685,7 +677,7 @@ console.log('=== GUANY IQ BOT · Verificação Pontuação Técnica Real & Dinâ
     'Wilson 95% CI must bracket empirical win rate',
   );
   console.log(
-    `[PASS] Teste 7: Regra > 85 rigorosa (exact 85 bloqueado: score=${fxExact85.score}, auth=${fxExact85.entryAuthorized}; >85 autorizado: score=${fxAbove85.score}, auth=${fxAbove85.entryAuthorized}) & Estatística Histórica IC 95% (${validSample.winRatePercent}% [${validSample.ci95LowPercent}%-${validSample.ci95HighPercent}%])`,
+    `[PASS] Teste 7: Autorização direta sem bloqueio > 85 (Binary score=${validSub85.score}, auth=${validSub85.entryAuthorized}; Forex score=${fxValid.score}, auth=${fxValid.entryAuthorized}) & Estatística Histórica IC 95% (${validSample.winRatePercent}% [${validSample.ci95LowPercent}%-${validSample.ci95HighPercent}%])`,
   );
 }
 

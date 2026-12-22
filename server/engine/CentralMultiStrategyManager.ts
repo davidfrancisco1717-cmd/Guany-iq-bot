@@ -1,17 +1,19 @@
 import crypto from 'node:crypto';
-import type {
-  AssetMarketInfo,
-  CentralManagerDecision,
-  ConcreteStrategyId,
-  IndependentStrategyAnalysis,
-  StrategyPerformanceMetric,
-  TradeDirection,
+import {
+  isPrimaryStrategyId,
+  type AccountMode,
+  type AssetMarketInfo,
+  type CentralManagerDecision,
+  type ConcreteStrategyId,
+  type IndependentStrategyAnalysis,
+  type StrategyPerformanceMetric,
+  type TradeDirection,
 } from '../../shared/types.ts';
 import { getStrategyDisplayName } from '../db/database.ts';
 
 export interface CentralRiskConfig {
   maxSimultaneousTrades: number;
-  minScore: number; // Must be > 85
+  minScore?: number; // Informativo apenas — não bloqueia estratégias válidas
   stopLossUsd: number;
   takeProfitUsd: number;
   minBalanceUsd: number;
@@ -24,6 +26,8 @@ export interface CentralRiskConfig {
 
 export interface StrategyExecutionAudit {
   signalId: string;
+  userKey?: string;
+  accountMode?: AccountMode;
   strategyId: ConcreteStrategyId;
   strategyName: string;
   asset: string;
@@ -35,41 +39,76 @@ export interface StrategyExecutionAudit {
   timestamp: number;
 }
 
+interface InternalStrategyStat {
+  strategyId: ConcreteStrategyId;
+  totalSignals: number;
+  authorizedSignals: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  rejected: number;
+  netProfit: number;
+  grossProfit: number;
+  grossLoss: number;
+  scoreSum: number;
+}
+
 export class CentralMultiStrategyManager {
-  private executedSignalsMap = new Map<string, number>(); // key: `${asset}-${candleTime}` -> timestamp
+  private executedSignalsMap = new Map<string, number>(); // key: `${userKey}:${accountMode}:${asset}:${candleTime}:${duration}` -> timestamp
   private auditLog: StrategyExecutionAudit[] = [];
-  private strategyStats = new Map<
-    ConcreteStrategyId,
-    {
-      totalSignals: number;
-      authorizedSignals: number;
-      executedTrades: number;
-      wins: number;
-      losses: number;
-      draws: number;
-      rejected: number;
-      netProfit: number;
-      grossProfit: number;
-      grossLoss: number;
-      scoreSum: number;
-    }
-  >();
+  private strategyStats = new Map<string, InternalStrategyStat>(); // key: `${userKey}:${accountMode}:${strategyId}`
 
   constructor() {
     this.cleanExpiredExecutionKeys();
   }
 
+  private buildExecutionKey(
+    userKey: string,
+    accountMode: AccountMode,
+    asset: string,
+    candleTime: number,
+    durationMinutes: number,
+  ): string {
+    return `${userKey}:${accountMode}:${asset}:${candleTime}:${durationMinutes}`;
+  }
+
+  private buildStatKey(userKey: string, accountMode: AccountMode, strategyId: ConcreteStrategyId): string {
+    return `${userKey}:${accountMode}:${strategyId}`;
+  }
+
   private cleanExpiredExecutionKeys() {
     const now = Date.now();
     for (const [key, ts] of this.executedSignalsMap.entries()) {
-      if (now - ts > 300000) { // 5 minutes retention
+      if (now - ts > 300_000) { // 5 minutes retention
         this.executedSignalsMap.delete(key);
       }
     }
   }
 
   /**
-   * Evaluates a batch of independent strategy signals for a single asset & candle
+   * Releases a previously reserved execution key when pre-order validation or the broker rejects an order,
+   * so valid retries on the same candle are not falsely blocked for 5 minutes.
+   */
+  public releaseExecutionKey(params: {
+    userKey: string;
+    accountMode: AccountMode;
+    asset: string;
+    closedCandleTime: number;
+    durationMinutes: number;
+  }): void {
+    const key = this.buildExecutionKey(
+      params.userKey,
+      params.accountMode,
+      params.asset,
+      params.closedCandleTime,
+      params.durationMinutes,
+    );
+    this.executedSignalsMap.delete(key);
+  }
+
+  /**
+   * Evaluates a batch of independent strategy signals for a single asset & candle.
    * Performs strictly central risk, conflict, and duplicate management without global technical bias.
    */
   public evaluateSignalsForExecution(params: {
@@ -77,18 +116,76 @@ export class CentralMultiStrategyManager {
     riskConfig: CentralRiskConfig;
     assetInfo?: AssetMarketInfo | null;
     userKey: string;
+    accountMode?: AccountMode;
+    strategyAdaptiveAdjustments?: Partial<Record<ConcreteStrategyId, number>>;
+    excludedStrategyReasons?: Partial<Record<ConcreteStrategyId, string>>;
   }): CentralManagerDecision {
-    const { signals, riskConfig, assetInfo, userKey } = params;
+    const {
+      signals,
+      riskConfig,
+      assetInfo,
+      userKey,
+      accountMode = 'PRACTICE',
+      strategyAdaptiveAdjustments,
+      excludedStrategyReasons,
+    } = params;
     this.cleanExpiredExecutionKeys();
 
-    // 1. Record all incoming signals into memory and performance tracking
-    for (const sig of signals) {
-      this.recordIncomingSignal(sig, userKey);
+    // 1. Enforce strictly the 5 primary strategies as autonomous execution motors
+    const primarySignals = signals.filter((sig) => isPrimaryStrategyId(sig.strategyId));
+
+    // Record all incoming primary signals isolated by userKey and accountMode
+    for (const sig of primarySignals) {
+      this.recordIncomingSignal(sig, userKey, accountMode);
     }
 
-    // 2. Filter for signals that are individually authorized (score > 85 and direction != HOLD)
-    const validCandidates = signals.filter(
-      (s) => s.authorized && s.score > (riskConfig.minScore || 85) && (s.direction === 'CALL' || s.direction === 'PUT'),
+    const refSignal = primarySignals[0] ?? signals[0];
+    const resolvedAsset = refSignal?.asset ?? '';
+
+    // Gather critical non-overrideable blockers for transparent reporting
+    const criticalBlockers: string[] = [];
+    if (assetInfo && !assetInfo.isOpen) {
+      criticalBlockers.push(`Ativo ${resolvedAsset} está fechado na corretora.`);
+    } else if (assetInfo) {
+      const payout =
+        assetInfo.payoutPercent ??
+        assetInfo.turboPayoutPercent ??
+        assetInfo.binaryPayoutPercent ??
+        assetInfo.digitalPayoutPercent ??
+        0;
+      const minPayout = Number.isFinite(riskConfig.minPayoutPercent) ? riskConfig.minPayoutPercent : 0;
+      if (minPayout > 0 && payout < minPayout) {
+        criticalBlockers.push(`Payout do ativo ${resolvedAsset} (${payout}%) inferior ao mínimo configurado (${minPayout}%).`);
+      }
+    }
+    if (riskConfig.currentBalanceUsd <= 0 || riskConfig.currentBalanceUsd < riskConfig.minBalanceUsd) {
+      criticalBlockers.push(
+        `Saldo insuficiente (${riskConfig.currentBalanceUsd.toFixed(2)} < mínimo ${riskConfig.minBalanceUsd.toFixed(2)}).`,
+      );
+    }
+    if (riskConfig.stopLossUsd > 0 && riskConfig.sessionProfitUsd <= -Math.abs(riskConfig.stopLossUsd)) {
+      criticalBlockers.push(
+        `Limite de Stop Loss atingido (${riskConfig.sessionProfitUsd.toFixed(2)} <= -${Math.abs(riskConfig.stopLossUsd)}).`,
+      );
+    }
+    if (riskConfig.takeProfitUsd > 0 && riskConfig.sessionProfitUsd >= riskConfig.takeProfitUsd) {
+      criticalBlockers.push(`Meta da sessão alcançada (+${riskConfig.takeProfitUsd}).`);
+    }
+    if (
+      Number.isFinite(riskConfig.maxSimultaneousTrades) &&
+      riskConfig.maxSimultaneousTrades > 0 &&
+      riskConfig.openTradesCount >= riskConfig.maxSimultaneousTrades
+    ) {
+      criticalBlockers.push(
+        `Limite global de operações simultâneas atingido (${riskConfig.openTradesCount}/${riskConfig.maxSimultaneousTrades}).`,
+      );
+    }
+
+    // Autonomous execution path:
+    // Any of the 5 primary strategies that validates CALL or PUT under its own rules can execute
+    // without waiting for majority votes, unanimity, or an > 85 score barrier.
+    const validCandidates = primarySignals.filter(
+      (s) => s.authorized && (s.direction === 'CALL' || s.direction === 'PUT'),
     );
 
     if (validCandidates.length === 0) {
@@ -96,74 +193,51 @@ export class CentralMultiStrategyManager {
         action: 'AGUARDAR',
         selectedSignal: null,
         conflictingSignals: [],
-        allSignals: signals,
-        reason: 'Nenhuma estratégia independente atingiu pontuação superior a 85 com sinal autorizado.',
+        allSignals: primarySignals,
+        decisionSource: 'ESTRATEGIA_INDEPENDENTE',
+        reason: 'Nenhuma das 5 estratégias principais identificou oportunidade válida segundo as suas próprias regras.',
         timestamp: Date.now(),
       };
     }
 
-    // Group by direction
-    const callSignals = validCandidates.filter((s) => s.direction === 'CALL');
-    const putSignals = validCandidates.filter((s) => s.direction === 'PUT');
+    const eligibleCandidates = excludedStrategyReasons
+      ? validCandidates.filter((s) => !excludedStrategyReasons[s.strategyId])
+      : validCandidates;
 
-    // 3. CONFLICT MANAGEMENT
-    // If two strategies produce opposing directions (CALL vs PUT) on the same asset and candle:
-    if (callSignals.length > 0 && putSignals.length > 0) {
-      const topCall = callSignals.reduce((max, s) => (s.score > max.score ? s : max), callSignals[0]);
-      const topPut = putSignals.reduce((max, s) => (s.score > max.score ? s : max), putSignals[0]);
-      const scoreDiff = Math.abs(topCall.score - topPut.score);
-
-      // Record conflict in audit for both
-      for (const sig of validCandidates) {
-        this.logAudit({
-          signalId: crypto.randomUUID(),
-          strategyId: sig.strategyId,
-          strategyName: sig.strategyName,
-          asset: sig.asset,
-          direction: sig.direction as TradeDirection,
-          score: sig.score,
-          candleTime: sig.closedCandleTime,
-          executionDecision: 'BLOQUEAR_CONFLITO',
-          reason: `Conflito de estratégias no ativo ${sig.asset}: ${topCall.strategyName} (CALL ${topCall.score}) vs ${topPut.strategyName} (PUT ${topPut.score}). Operação bloqueada para proteção de capital.`,
-          timestamp: Date.now(),
-        });
-      }
-
-      // If scores are too close, strictly block both to preserve account capital
-      if (scoreDiff < 8) {
-        return {
-          action: 'BLOQUEAR_CONFLITO',
-          selectedSignal: null,
-          conflictingSignals: [topCall, topPut],
-          allSignals: signals,
-          reason: `Conflito direto entre estratégias independentes (${topCall.strategyName} [CALL ${topCall.score}] vs ${topPut.strategyName} [PUT ${topPut.score}] · delta ${scoreDiff} < 8 pts). Exposição cancelada para proteger o saldo.`,
-          timestamp: Date.now(),
-        };
-      }
-
-      // If one strategy overwhelmingly dominates (delta >= 8 pts)
-      const dominant = topCall.score > topPut.score ? topCall : topPut;
-      const suppressed = topCall.score > topPut.score ? topPut : topCall;
-
-      return this.verifyRiskAndSelect({
-        selected: dominant,
-        suppressed,
-        riskConfig,
-        assetInfo,
-        allSignals: signals,
-        userKey,
-      });
+    if (eligibleCandidates.length === 0) {
+      const firstExcluded = validCandidates[0];
+      const shieldReason =
+        (firstExcluded && excludedStrategyReasons?.[firstExcluded.strategyId]) ||
+        'Contexto bloqueado por histórico estatístico comprovadamente desfavorável.';
+      return {
+        action: 'BLOQUEAR_RISCO',
+        selectedSignal: firstExcluded ?? null,
+        conflictingSignals: [],
+        allSignals: primarySignals,
+        decisionSource: 'ESTRATEGIA_INDEPENDENTE',
+        reason: shieldReason,
+        timestamp: Date.now(),
+      };
     }
 
-    // Single direction candidate(s): pick the one with highest independent score
-    const bestCandidate = validCandidates.reduce((max, s) => (s.score > max.score ? s : max), validCandidates[0]);
+    const sortedCandidates = [...eligibleCandidates].sort((a, b) => {
+      const adjA = strategyAdaptiveAdjustments?.[a.strategyId] ?? 0;
+      const adjB = strategyAdaptiveAdjustments?.[b.strategyId] ?? 0;
+      return b.score + adjB - (a.score + adjA);
+    });
+    const bestCandidate = sortedCandidates[0];
+    const oppositeSuppressed =
+      sortedCandidates.find((s) => s.direction !== bestCandidate.direction) ?? null;
+
     return this.verifyRiskAndSelect({
       selected: bestCandidate,
-      suppressed: null,
+      suppressed: oppositeSuppressed,
       riskConfig,
       assetInfo,
-      allSignals: signals,
+      allSignals: primarySignals,
       userKey,
+      accountMode,
+      decisionSource: 'ESTRATEGIA_INDEPENDENTE',
     });
   }
 
@@ -177,119 +251,117 @@ export class CentralMultiStrategyManager {
     assetInfo?: AssetMarketInfo | null;
     allSignals: IndependentStrategyAnalysis[];
     userKey: string;
+    accountMode: AccountMode;
+    decisionSource?: 'ESTRATEGIA_INDEPENDENTE';
   }): CentralManagerDecision {
-    const { selected, suppressed, riskConfig, assetInfo, allSignals } = params;
-    const candleKey = `${selected.asset}-${selected.closedCandleTime}-${selected.durationMinutes}`;
+    const {
+      selected,
+      suppressed,
+      riskConfig,
+      assetInfo,
+      allSignals,
+      userKey,
+      accountMode,
+      decisionSource = 'ESTRATEGIA_INDEPENDENTE',
+    } = params;
+    const candleKey = this.buildExecutionKey(
+      userKey,
+      accountMode,
+      selected.asset,
+      selected.closedCandleTime,
+      selected.durationMinutes,
+    );
 
-    // A. DUPLICATE CHECK
-    if (this.executedSignalsMap.has(candleKey)) {
+    const recordAndReturn = (
+      action: 'BLOQUEAR_DUPLICADO' | 'BLOQUEAR_RISCO' | 'BLOQUEAR_INDISPONIVEL',
+      reason: string,
+    ): CentralManagerDecision => {
       this.logAudit({
         signalId: crypto.randomUUID(),
+        userKey,
+        accountMode,
         strategyId: selected.strategyId,
         strategyName: selected.strategyName,
         asset: selected.asset,
         direction: selected.direction as TradeDirection,
         score: selected.score,
         candleTime: selected.closedCandleTime,
-        executionDecision: 'BLOQUEAR_DUPLICADO',
-        reason: `Ordem duplicada bloqueada: já existe execução para ${selected.asset} na vela ${selected.closedCandleTime}.`,
+        executionDecision: action,
+        reason,
         timestamp: Date.now(),
       });
-
       return {
-        action: 'BLOQUEAR_DUPLICADO',
+        action,
         selectedSignal: selected,
         conflictingSignals: suppressed ? [suppressed] : [],
         allSignals,
-        reason: `Ordem duplicada prevenida: vela ${selected.closedCandleTime} já operada no ativo ${selected.asset}.`,
+        decisionSource,
+        reason,
         timestamp: Date.now(),
       };
+    };
+
+    // A. DUPLICATE CHECK (scoped by userKey + accountMode + asset + candleTime + duration)
+    if (this.executedSignalsMap.has(candleKey)) {
+      return recordAndReturn(
+        'BLOQUEAR_DUPLICADO',
+        `Ordem duplicada prevenida (${accountMode}): vela ${selected.closedCandleTime} já reservada/operada em ${selected.asset}.`,
+      );
     }
 
     // B. ACCOUNT RISK LIMITS CHECK
-    // Stop Loss Check
+    if (riskConfig.currentBalanceUsd <= 0 || riskConfig.currentBalanceUsd < riskConfig.minBalanceUsd) {
+      return recordAndReturn(
+        'BLOQUEAR_RISCO',
+        `Saldo insuficiente (${riskConfig.currentBalanceUsd.toFixed(2)} < mínimo ${riskConfig.minBalanceUsd.toFixed(2)}). Entrada bloqueada pelo Gestor Central.`,
+      );
+    }
+
     if (riskConfig.stopLossUsd > 0 && riskConfig.sessionProfitUsd <= -Math.abs(riskConfig.stopLossUsd)) {
-      this.logAudit({
-        signalId: crypto.randomUUID(),
-        strategyId: selected.strategyId,
-        strategyName: selected.strategyName,
-        asset: selected.asset,
-        direction: selected.direction as TradeDirection,
-        score: selected.score,
-        candleTime: selected.closedCandleTime,
-        executionDecision: 'BLOQUEAR_RISCO',
-        reason: `Stop Loss da sessão atingido (${riskConfig.sessionProfitUsd.toFixed(2)} USD <= -${riskConfig.stopLossUsd} USD).`,
-        timestamp: Date.now(),
-      });
-
-      return {
-        action: 'BLOQUEAR_RISCO',
-        selectedSignal: selected,
-        conflictingSignals: suppressed ? [suppressed] : [],
-        allSignals,
-        reason: `Limite de Stop Loss atingido (-${riskConfig.stopLossUsd} USD). Entrada bloqueada pelo Gestor Central.`,
-        timestamp: Date.now(),
-      };
+      return recordAndReturn(
+        'BLOQUEAR_RISCO',
+        `Limite de Stop Loss atingido (${riskConfig.sessionProfitUsd.toFixed(2)} <= -${Math.abs(riskConfig.stopLossUsd)}). Entrada bloqueada pelo Gestor Central.`,
+      );
     }
 
-    // Take Profit / Meta Check
     if (riskConfig.takeProfitUsd > 0 && riskConfig.sessionProfitUsd >= riskConfig.takeProfitUsd) {
-      return {
-        action: 'BLOQUEAR_RISCO',
-        selectedSignal: selected,
-        conflictingSignals: suppressed ? [suppressed] : [],
-        allSignals,
-        reason: `Meta da sessão alcançada (+${riskConfig.takeProfitUsd} USD). Operações pausadas pelo Gestor Central.`,
-        timestamp: Date.now(),
-      };
+      return recordAndReturn(
+        'BLOQUEAR_RISCO',
+        `Meta da sessão alcançada (+${riskConfig.takeProfitUsd}). Operações pausadas pelo Gestor Central.`,
+      );
     }
 
-    // Simultaneous operations check
-    const assetOpenTrades = riskConfig.openPositionsPerAsset[selected.asset] || 0;
-    if (assetOpenTrades >= 1) {
-      return {
-        action: 'BLOQUEAR_RISCO',
-        selectedSignal: selected,
-        conflictingSignals: suppressed ? [suppressed] : [],
-        allSignals,
-        reason: `Operações simultâneas no mesmo ativo bloqueadas: já existe ${assetOpenTrades} trade aberto em ${selected.asset}.`,
-        timestamp: Date.now(),
-      };
-    }
-
-    if (riskConfig.openTradesCount >= (riskConfig.maxSimultaneousTrades || 3)) {
-      return {
-        action: 'BLOQUEAR_RISCO',
-        selectedSignal: selected,
-        conflictingSignals: suppressed ? [suppressed] : [],
-        allSignals,
-        reason: `Limite global de operações simultâneas atingido (${riskConfig.openTradesCount}/${riskConfig.maxSimultaneousTrades}).`,
-        timestamp: Date.now(),
-      };
+    if (
+      Number.isFinite(riskConfig.maxSimultaneousTrades) &&
+      riskConfig.maxSimultaneousTrades > 0 &&
+      riskConfig.openTradesCount >= riskConfig.maxSimultaneousTrades
+    ) {
+      return recordAndReturn(
+        'BLOQUEAR_RISCO',
+        `Limite global de operações simultâneas atingido (${riskConfig.openTradesCount}/${riskConfig.maxSimultaneousTrades}).`,
+      );
     }
 
     // C. ASSET AVAILABILITY & PAYOUT CHECK
     if (assetInfo) {
       if (!assetInfo.isOpen) {
-        return {
-          action: 'BLOQUEAR_INDISPONIVEL',
-          selectedSignal: selected,
-          conflictingSignals: suppressed ? [suppressed] : [],
-          allSignals,
-          reason: `Ativo ${selected.asset} está fechado na corretora.`,
-          timestamp: Date.now(),
-        };
+        return recordAndReturn(
+          'BLOQUEAR_INDISPONIVEL',
+          `Ativo ${selected.asset} está fechado na corretora.`,
+        );
       }
-      const payout = assetInfo.payoutPercent ?? assetInfo.turboPayoutPercent ?? 0;
-      if (payout < (riskConfig.minPayoutPercent || 70)) {
-        return {
-          action: 'BLOQUEAR_INDISPONIVEL',
-          selectedSignal: selected,
-          conflictingSignals: suppressed ? [suppressed] : [],
-          allSignals,
-          reason: `Payout do ativo ${selected.asset} (${payout}%) inferior ao mínimo configurado (${riskConfig.minPayoutPercent}%).`,
-          timestamp: Date.now(),
-        };
+      const payout =
+        assetInfo.payoutPercent ??
+        assetInfo.turboPayoutPercent ??
+        assetInfo.binaryPayoutPercent ??
+        assetInfo.digitalPayoutPercent ??
+        0;
+      const minPayout = Number.isFinite(riskConfig.minPayoutPercent) ? riskConfig.minPayoutPercent : 0;
+      if (minPayout > 0 && payout < minPayout) {
+        return recordAndReturn(
+          'BLOQUEAR_INDISPONIVEL',
+          `Payout do ativo ${selected.asset} (${payout}%) inferior ao mínimo configurado (${minPayout}%).`,
+        );
       }
     }
 
@@ -297,6 +369,8 @@ export class CentralMultiStrategyManager {
     this.executedSignalsMap.set(candleKey, Date.now());
     this.logAudit({
       signalId: crypto.randomUUID(),
+      userKey,
+      accountMode,
       strategyId: selected.strategyId,
       strategyName: selected.strategyName,
       asset: selected.asset,
@@ -304,11 +378,11 @@ export class CentralMultiStrategyManager {
       score: selected.score,
       candleTime: selected.closedCandleTime,
       executionDecision: 'EXECUTAR',
-      reason: `Sinal da estratégia ${selected.strategyName} aprovado com pontuação ${selected.score}/100.`,
+      reason: `Sinal da estratégia ${selected.strategyName} aprovado com pontuação ${selected.score}/100 (${accountMode}).`,
       timestamp: Date.now(),
     });
 
-    const stat = this.getOrCreateStat(selected.strategyId);
+    const stat = this.getOrCreateStat(userKey, accountMode, selected.strategyId);
     stat.executedTrades += 1;
 
     return {
@@ -316,21 +390,25 @@ export class CentralMultiStrategyManager {
       selectedSignal: selected,
       conflictingSignals: suppressed ? [suppressed] : [],
       allSignals,
-      reason: `Sinal aprovado da estratégia independente ${selected.strategyName} (${selected.direction} · Pontuação ${selected.score}/100).`,
+      decisionSource,
+      reason: `Sinal aprovado da estratégia ${selected.strategyName} (${selected.direction} · ${selected.score}/100).`,
       timestamp: Date.now(),
     };
   }
 
   /**
-   * Records broker outcome (settlement) for an executed trade back to its originating strategy
+   * Records broker outcome (settlement) for an executed trade back to its originating strategy,
+   * strictly isolated by userKey and accountMode.
    */
   public recordTradeSettlement(params: {
     strategyId: ConcreteStrategyId;
     outcome: 'WIN' | 'LOSS' | 'EQUAL';
     profit: number;
+    userKey?: string;
+    accountMode?: AccountMode;
   }) {
-    const { strategyId, outcome, profit } = params;
-    const stat = this.getOrCreateStat(strategyId);
+    const { strategyId, outcome, profit, userKey = 'default', accountMode = 'PRACTICE' } = params;
+    const stat = this.getOrCreateStat(userKey, accountMode, strategyId);
 
     if (outcome === 'WIN') {
       stat.wins += 1;
@@ -345,11 +423,8 @@ export class CentralMultiStrategyManager {
     }
   }
 
-  /**
-   * Tracks incoming strategy evaluations into in-memory counters (avoiding SQLite flooding on idle scans)
-   */
-  private recordIncomingSignal(sig: IndependentStrategyAnalysis, _userKey: string) {
-    const stat = this.getOrCreateStat(sig.strategyId);
+  private recordIncomingSignal(sig: IndependentStrategyAnalysis, userKey: string, accountMode: AccountMode) {
+    const stat = this.getOrCreateStat(userKey, accountMode, sig.strategyId);
     stat.totalSignals += 1;
     stat.scoreSum += sig.score;
     if (sig.authorized) {
@@ -359,10 +434,12 @@ export class CentralMultiStrategyManager {
     }
   }
 
-  private getOrCreateStat(strategyId: ConcreteStrategyId) {
-    let stat = this.strategyStats.get(strategyId);
+  private getOrCreateStat(userKey: string, accountMode: AccountMode, strategyId: ConcreteStrategyId): InternalStrategyStat {
+    const key = this.buildStatKey(userKey, accountMode, strategyId);
+    let stat = this.strategyStats.get(key);
     if (!stat) {
       stat = {
+        strategyId,
         totalSignals: 0,
         authorizedSignals: 0,
         executedTrades: 0,
@@ -375,7 +452,7 @@ export class CentralMultiStrategyManager {
         grossLoss: 0,
         scoreSum: 0,
       };
-      this.strategyStats.set(strategyId, stat);
+      this.strategyStats.set(key, stat);
     }
     return stat;
   }
@@ -388,12 +465,35 @@ export class CentralMultiStrategyManager {
   }
 
   /**
-   * Return individual performance metrics for each strategy
+   * Return individual performance metrics for each strategy, optionally scoped by userKey and accountMode.
    */
-  public getIndividualStrategyMetrics(): StrategyPerformanceMetric[] {
-    const result: StrategyPerformanceMetric[] = [];
+  public getIndividualStrategyMetrics(userKey?: string, accountMode?: AccountMode): StrategyPerformanceMetric[] {
+    const agg = new Map<ConcreteStrategyId, InternalStrategyStat>();
 
-    for (const [strategyId, stat] of this.strategyStats.entries()) {
+    for (const [key, stat] of this.strategyStats.entries()) {
+      if (!isPrimaryStrategyId(stat.strategyId)) continue;
+      if (userKey && !key.startsWith(`${userKey}:`)) continue;
+      if (accountMode && !key.includes(`:${accountMode}:`)) continue;
+      const existing = agg.get(stat.strategyId);
+      if (!existing) {
+        agg.set(stat.strategyId, { ...stat });
+      } else {
+        existing.totalSignals += stat.totalSignals;
+        existing.authorizedSignals += stat.authorizedSignals;
+        existing.executedTrades += stat.executedTrades;
+        existing.wins += stat.wins;
+        existing.losses += stat.losses;
+        existing.draws += stat.draws;
+        existing.rejected += stat.rejected;
+        existing.netProfit += stat.netProfit;
+        existing.grossProfit += stat.grossProfit;
+        existing.grossLoss += stat.grossLoss;
+        existing.scoreSum += stat.scoreSum;
+      }
+    }
+
+    const result: StrategyPerformanceMetric[] = [];
+    for (const [strategyId, stat] of agg.entries()) {
       const decided = stat.wins + stat.losses;
       result.push({
         strategyId,
@@ -418,8 +518,14 @@ export class CentralMultiStrategyManager {
     return result.sort((a, b) => (b.winRatePercent ?? -1) - (a.winRatePercent ?? -1) || b.wins - a.wins);
   }
 
-  public getAuditLog(limit = 50): StrategyExecutionAudit[] {
-    return this.auditLog.slice(0, limit);
+  public getAuditLog(limit = 50, userKey?: string, accountMode?: AccountMode): StrategyExecutionAudit[] {
+    return this.auditLog
+      .filter((e) => {
+        if (userKey && e.userKey !== userKey) return false;
+        if (accountMode && e.accountMode !== accountMode) return false;
+        return true;
+      })
+      .slice(0, limit);
   }
 }
 

@@ -5,6 +5,7 @@ import type {
   AccountMode,
   AssetMarketInfo,
   BrokerBalance,
+  BrokerCapabilities,
   BrokerId,
   Candle,
   ConnectionStatus,
@@ -195,8 +196,10 @@ function fromQuotexAssetSymbol(symbol: string): string {
 
 function inferCategory(assetName: string): AssetMarketInfo['category'] {
   if (assetName.endsWith('-OTC') || assetName.endsWith('_otc')) return 'OTC';
-  if (/BTC|ETH|LTC|XRP|SOL|ADA|BNB|DOGE/i.test(assetName)) return 'CRYPTO';
-  if (/XAU|XAG|OIL|WTI|BRENT|GAS/i.test(assetName)) return 'COMMODITIES';
+  if (/BTC|ETH|LTC|XRP|SOL|ADA|BNB|DOGE|DOT|AVAX|LINK|SHIB|TON|TRX/i.test(assetName)) return 'CRYPTO';
+  if (/XAU|XAG|OIL|WTI|BRENT|GAS|GOLD|SILVER|COPPER/i.test(assetName)) return 'COMMODITIES';
+  if (/SP500|US500|US30|NAS100|US100|UK100|GER30|GER40|DAX|FRA40|CAC|JP225|NIKKEI|IBEX|FTSE|HK50|ASX/i.test(assetName)) return 'INDICES';
+  if (/AAPL|AMZN|GOOGL|MSFT|TSLA|META|NVDA|NFLX|INTC|IBM|BA|MCD|KO|DIS|JPM|PFE|VISA/i.test(assetName)) return 'STOCKS';
   return 'FOREX';
 }
 
@@ -868,12 +871,27 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           assetInfo: info,
         };
       }
+      if (Math.abs(amount - Number(amount.toFixed(2))) > 1e-6) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Valor ${amount} excede a precisão monetária permitida (incremento mínimo 0.01) em ${asset} · Mín: ${minAllowed.toFixed(2)}${maxAllowed !== null ? ` · Máx: ${maxAllowed.toFixed(2)}` : ''}. Valor não foi alterado automaticamente.`,
+          rejectionCategory: 'INVALID_AMOUNT',
+          optionType: 'binary',
+          payoutPercent: info.payoutPercent,
+          checkedAt: now,
+          minAmount: minAllowed,
+          maxAmount: maxAllowed,
+          assetInfo: info,
+        };
+      }
       if (amount < minAllowed) {
         return {
           asset,
           available: false,
           status: 'UNAVAILABLE',
-          reason: `Valor ${amount.toFixed(2)} abaixo do mínimo permitido (${minAllowed.toFixed(2)}) em ${asset}.`,
+          reason: `Valor ${amount.toFixed(2)} abaixo do mínimo permitido (${minAllowed.toFixed(2)}) em ${asset}${maxAllowed !== null ? ` · Máx: ${maxAllowed.toFixed(2)}` : ''} · Incremento: 0.01. Valor não foi alterado automaticamente.`,
           rejectionCategory: 'INVALID_AMOUNT',
           optionType: 'binary',
           payoutPercent: info.payoutPercent,
@@ -888,7 +906,7 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
           asset,
           available: false,
           status: 'UNAVAILABLE',
-          reason: `Valor ${amount.toFixed(2)} acima do máximo permitido (${maxAllowed.toFixed(2)}) em ${asset}.`,
+          reason: `Valor ${amount.toFixed(2)} acima do máximo permitido (${maxAllowed.toFixed(2)}) em ${asset} · Mín: ${minAllowed.toFixed(2)} · Incremento: 0.01. Valor não foi alterado automaticamente.`,
           rejectionCategory: 'INVALID_AMOUNT',
           optionType: 'binary',
           payoutPercent: info.payoutPercent,
@@ -1151,6 +1169,16 @@ export class QuotexClient extends EventEmitter implements BrokerClient {
         optionType: 100,
       });
     });
+  }
+
+  getCapabilities(): BrokerCapabilities {
+    return {
+      supportsOpenPositionQuery: false,
+      supportsClosedHistoryQuery: false,
+      supportsOrderLookup: false,
+      supportsForexCfd: false,
+      syncNote: `A corretora ${this.brokerLabel} não disponibiliza API para consultar posições abertas, histórico fechado ou recuperar ordens perdidas após desconexão. Apenas liquidações recebidas em tempo real via WebSocket enquanto ligado são confirmadas. Forex CFD não é suportado.`,
+    };
   }
 
   queryBetInfo(_orderId: string): Promise<OrderSettlement | null> {

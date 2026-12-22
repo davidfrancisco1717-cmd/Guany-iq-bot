@@ -4,6 +4,7 @@ import type {
   AssetAvailabilityStatus,
   AssetMarketInfo,
   BrokerBalance,
+  BrokerCapabilities,
   BrokerId,
   Candle,
   ConnectionStatus,
@@ -129,6 +130,7 @@ export interface BrokerClient extends EventEmitter {
   readonly brokerLabel: string;
 
   getConnectionStatus(): ConnectionStatus;
+  getCapabilities?(): BrokerCapabilities;
   getServerTimestampSec(): number;
   getServerTimestampMs?(): number;
   getBalancesList(): BrokerBalance[];

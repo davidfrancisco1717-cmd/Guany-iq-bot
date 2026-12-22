@@ -19,6 +19,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { getBrokerLabel, normalizeMarketType } from '../../../shared/market.ts';
+import {
+  isPrimaryStrategyId,
+  PRIMARY_STRATEGY_AUXILIARY_MAP,
+  PRIMARY_STRATEGY_IDS,
+  PRIMARY_STRATEGY_LABELS,
+} from '../../../shared/types.ts';
 import type {
   AccountMode,
   BotConfig,
@@ -45,6 +51,7 @@ import {
   formatTimeframeLabel,
 } from '../../utils/timeframeLabels.ts';
 import { useBrokerTheme } from '../../context/ThemeContext.tsx';
+import { BrokerLogo } from '../ui/BrokerLogo.tsx';
 import { GuanyBotAvatar } from '../ui/GuanyBotAvatar.tsx';
 
 interface MainDashboardSectionProps {
@@ -211,23 +218,36 @@ const ActiveTradeRow = memo(function ActiveTradeRow({
           <span className="block text-[10px] text-[var(--theme-text-secondary)]">Expiração</span>
           <span className="font-mono text-xs text-[var(--theme-text-primary)] tabular-nums block">
             {formatExpirationLabel(trade.durationMinutes)}
+            {trade.timeframeSeconds ? ` · ${formatTimeframeLabel(trade.timeframeSeconds)}` : ''}
           </span>
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 pt-1 text-[11px] font-mono">
-        <span
-          className={`font-bold ${
-            isResultPending || trade.status !== 'OPEN' ? 'text-[#F5C451]' : 'text-[var(--theme-accent-text)]'
-          }`}
-        >
-          {stateLabel}
-        </span>
-        {trade.entryPrice > 0 && (
-          <span className="text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
-            Abertura: {trade.entryPrice}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-mono">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+          <span
+            className={`font-bold ${
+              isResultPending || trade.status !== 'OPEN' ? 'text-[#F5C451]' : 'text-[var(--theme-accent-text)]'
+            }`}
+          >
+            {stateLabel}
           </span>
-        )}
+          {trade.broker && (
+            <span className="inline-flex items-center gap-1 text-[10px] text-[var(--theme-text-secondary)]">
+              <BrokerLogo broker={trade.broker} size="xs" />
+              <span>{getBrokerLabel(trade.broker)}</span>
+            </span>
+          )}
+          {trade.strategyName && (
+            <span className="text-[10px] text-[var(--theme-accent-text)] opacity-85 truncate">
+              {trade.strategyName}
+            </span>
+          )}
+        </div>
+        <span className="text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+          Aberta às {formatClockTime(trade.openedAt)}
+          {trade.entryPrice > 0 ? ` · ${trade.entryPrice}` : ''}
+        </span>
       </div>
     </div>
   );
@@ -302,6 +322,22 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   const [fxLossInput, setFxLossInput] = useState<string>(() =>
     String(fxCfg.dailyLossLimit ?? 25),
   );
+  const [srLearningStats, setSrLearningStats] = useState<{
+    zonesCount: number;
+    thirdTouchStats: {
+      totalTrades: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      winRatePercent: number | null;
+    };
+    fourthTouchStats: {
+      totalObservations: number;
+      breakoutsConfirmed: number;
+      heldCount: number;
+      breakoutRatePercent: number | null;
+    };
+  } | null>(null);
 
   useEffect(() => {
     const serverMs =
@@ -311,6 +347,30 @@ export const MainDashboardSection = memo(function MainDashboardSection({
       setClockOffsetMs(serverMs - Date.now());
     }
   }, [snapshot.serverTimestampMs, snapshot.serverTimestamp]);
+
+  useEffect(() => {
+    let active = true;
+    const targetAsset = snapshot.config.selectedAssets?.[0] || undefined;
+    const fetchSr = async () => {
+      try {
+        const res = await apiClient.getSupportResistanceZones({
+          asset: targetAsset,
+          timeframeSeconds: snapshot.config.timeframeSeconds || undefined,
+        });
+        if (active) setSrLearningStats(res);
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+    void fetchSr();
+    const timer = window.setInterval(() => {
+      void fetchSr();
+    }, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [snapshot.config.selectedAssets, snapshot.config.timeframeSeconds]);
 
   useEffect(() => {
     setStakeInput(String(snapshot.config.stakeAmount ?? 2));
@@ -405,6 +465,32 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   const stopReason =
     executionSnapshot?.lastError ??
     (isForexMode ? snapshot.forexStopReason : snapshot.botStopReason);
+  const stopCauseLabel = useMemo(() => {
+    switch (executionSnapshot?.stopCause) {
+      case 'STOP_LOSS':
+        return 'STOP LOSS';
+      case 'TAKE_PROFIT':
+        return 'META ATINGIDA';
+      case 'CONSECUTIVE_LOSSES':
+        return 'PERDAS CONSECUTIVAS';
+      case 'MAX_TRADES':
+        return 'LIMITE DIÁRIO';
+      case 'CONNECTION_LOSS':
+        return 'FALHA DE LIGAÇÃO';
+      case 'FINANCIAL_DATA_INVALID':
+        return 'DADOS FINANCEIROS INVÁLIDOS';
+      case 'EMERGENCY_STOP':
+        return 'EMERGÊNCIA';
+      case 'USER_PAUSE':
+        return 'PAUSA MANUAL';
+      case 'USER_STOP':
+        return 'PARAGEM MANUAL';
+      case 'INTERNAL_ERROR':
+        return 'ERRO INTERNO';
+      default:
+        return null;
+    }
+  }, [executionSnapshot?.stopCause]);
   const isRunning = operationalState === 'RUNNING' || operationalState === 'STARTING';
   const isPaused = operationalState === 'PAUSED' || operationalState === 'PAUSING';
   const isAllStopped =
@@ -412,17 +498,35 @@ export const MainDashboardSection = memo(function MainDashboardSection({
 
   const diagnostics = snapshot.diagnostics;
 
-  const parsedStake = Math.max(1, Number(stakeInput) || snapshot.config.stakeAmount || 2);
-  const parsedGoal = Math.max(1, Number(goalInput) || snapshot.config.dailyProfitTarget || 40);
+  const parsedStake =
+    Number.isFinite(Number(stakeInput)) && Number(stakeInput) >= 1
+      ? Number(stakeInput)
+      : snapshot.config.stakeAmount;
+  const parsedGoal =
+    Number.isFinite(Number(goalInput)) && Number(goalInput) >= 1
+      ? Number(goalInput)
+      : snapshot.config.dailyProfitTarget;
 
   const parsedFxVol =
     fxCfg.volumeMode === 'FIXED'
-      ? Math.max(1, Number(fxVolInput) || fxCfg.fixedVolumeAmount || 10)
-      : Math.max(0.25, Math.min(10, Number(fxVolInput) || fxCfg.riskPercentPerTrade || 1));
-  const parsedFxGoal = Math.max(1, Number(fxGoalInput) || fxCfg.dailyProfitTarget || 50);
+      ? Number.isFinite(Number(fxVolInput)) && Number(fxVolInput) >= 1
+        ? Number(fxVolInput)
+        : fxCfg.fixedVolumeAmount
+      : Number.isFinite(Number(fxVolInput)) && Number(fxVolInput) >= 0.25 && Number(fxVolInput) <= 10
+        ? Number(fxVolInput)
+        : fxCfg.riskPercentPerTrade;
+  const parsedFxGoal =
+    Number.isFinite(Number(fxGoalInput)) && Number(fxGoalInput) >= 1
+      ? Number(fxGoalInput)
+      : fxCfg.dailyProfitTarget;
 
   const commitStake = () => {
-    const val = Math.max(1, Number(stakeInput) || 2);
+    const raw = Number(stakeInput);
+    if (!Number.isFinite(raw) || raw < 1) {
+      setStakeInput(String(snapshot.config.stakeAmount));
+      return;
+    }
+    const val = Number(raw.toFixed(2));
     setStakeInput(String(val));
     if (val !== snapshot.config.stakeAmount) {
       onUpdateConfig({ stakeAmount: val });
@@ -430,7 +534,12 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   };
 
   const commitGoal = () => {
-    const val = Math.max(1, Number(goalInput) || 40);
+    const raw = Number(goalInput);
+    if (!Number.isFinite(raw) || raw < 1) {
+      setGoalInput(String(snapshot.config.dailyProfitTarget));
+      return;
+    }
+    const val = Number(raw.toFixed(2));
     setGoalInput(String(val));
     if (val !== snapshot.config.dailyProfitTarget) {
       onUpdateConfig({ dailyProfitTarget: val });
@@ -438,7 +547,12 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   };
 
   const commitLoss = () => {
-    const val = Math.max(1, Number(lossInput) || 20);
+    const raw = Number(lossInput);
+    if (!Number.isFinite(raw) || raw < 1) {
+      setLossInput(String(snapshot.config.dailyLossLimit));
+      return;
+    }
+    const val = Number(raw.toFixed(2));
     setLossInput(String(val));
     if (val !== snapshot.config.dailyLossLimit) {
       onUpdateConfig({ dailyLossLimit: val });
@@ -446,14 +560,23 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   };
 
   const commitFxVol = () => {
+    const raw = Number(fxVolInput);
     if (fxCfg.volumeMode === 'FIXED') {
-      const val = Math.max(1, Number(fxVolInput) || 10);
+      if (!Number.isFinite(raw) || raw < 1) {
+        setFxVolInput(String(fxCfg.fixedVolumeAmount));
+        return;
+      }
+      const val = Number(raw.toFixed(2));
       setFxVolInput(String(val));
       if (val !== fxCfg.fixedVolumeAmount) {
         onUpdateConfig({ forexConfig: { ...fxCfg, fixedVolumeAmount: val } });
       }
     } else {
-      const val = Math.max(0.25, Math.min(10, Number(fxVolInput) || 1));
+      if (!Number.isFinite(raw) || raw < 0.25 || raw > 10) {
+        setFxVolInput(String(fxCfg.riskPercentPerTrade));
+        return;
+      }
+      const val = Number(raw.toFixed(2));
       setFxVolInput(String(val));
       if (val !== fxCfg.riskPercentPerTrade) {
         onUpdateConfig({ forexConfig: { ...fxCfg, riskPercentPerTrade: val } });
@@ -462,7 +585,12 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   };
 
   const commitFxGoal = () => {
-    const val = Math.max(1, Number(fxGoalInput) || 50);
+    const raw = Number(fxGoalInput);
+    if (!Number.isFinite(raw) || raw < 1) {
+      setFxGoalInput(String(fxCfg.dailyProfitTarget));
+      return;
+    }
+    const val = Number(raw.toFixed(2));
     setFxGoalInput(String(val));
     if (val !== fxCfg.dailyProfitTarget) {
       onUpdateConfig({ forexConfig: { ...fxCfg, dailyProfitTarget: val } });
@@ -470,7 +598,12 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   };
 
   const commitFxLoss = () => {
-    const val = Math.max(1, Number(fxLossInput) || 25);
+    const raw = Number(fxLossInput);
+    if (!Number.isFinite(raw) || raw < 1) {
+      setFxLossInput(String(fxCfg.dailyLossLimit));
+      return;
+    }
+    const val = Number(raw.toFixed(2));
     setFxLossInput(String(val));
     if (val !== fxCfg.dailyLossLimit) {
       onUpdateConfig({ forexConfig: { ...fxCfg, dailyLossLimit: val } });
@@ -495,7 +628,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   }, [snapshot.availableAssets]);
 
   const cfdOpenCount = useMemo(() => {
-    if (snapshot.broker === 'QUOTEX') return 0;
+    if (snapshot.broker === 'QUOTEX' || snapshot.broker === 'DERIV') return 0;
     const fromAssets = snapshot.availableAssets.filter(
       (a) =>
         a.availabilityStatus === 'AVAILABLE' &&
@@ -531,7 +664,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   const binaryModulesText =
     binaryModulesList.length > 0
       ? binaryModulesList.join(' + ')
-      : 'A Lógica do Preço + Price Action + Vela de Comando + MHI + Primeiro Registo + Dupla Posição + Final de Taxa + Anti Loss Flow';
+      : 'Suporte e Resistência + A Lógica do Preço + Pullback + Velas de Força + Detector de Fraqueza';
 
   const rawEngineDecision =
     snapshot.internalEngineStatus?.decision ??
@@ -588,8 +721,8 @@ export const MainDashboardSection = memo(function MainDashboardSection({
 
   const forexExecutionStatusText = openForex
     ? `Posição ${openForex.direction} aberta (${openForex.asset}${openForex.brokerPositionId ? ` · #${openForex.brokerPositionId}` : ''})`
-    : snapshot.broker === 'QUOTEX'
-      ? 'Quotex não suporta Forex CFD'
+    : snapshot.broker === 'QUOTEX' || snapshot.broker === 'DERIV'
+      ? `${brokerLabel} não suporta Forex CFD`
       : activeForexAnalysis
         ? `${activeForexAnalysis.wyckoffPhaseLabel}${activeForexAnalysis.wyckoffEvent !== 'NENHUM' ? ` · ${activeForexAnalysis.wyckoffEventLabel}` : ''}`
         : isRunning
@@ -609,6 +742,10 @@ export const MainDashboardSection = memo(function MainDashboardSection({
     !isForexMode &&
       (snapshot.riskStats.sessionGoalReached || snapshot.riskStats.goalReachedLabel === 'META ATINGIDA'),
   );
+  const financialDataInvalid = Boolean(snapshot.riskStats.financialDataInvalid);
+  const sessionStartedAtLabel = snapshot.riskStats.sessionStartedAt
+    ? formatClockTime(snapshot.riskStats.sessionStartedAt)
+    : null;
   const galeState = snapshot.riskStats.galeState;
   const investedSession = snapshot.riskStats.investedSession ?? 0;
   const openExposureAmount = snapshot.riskStats.openExposureAmount ?? 0;
@@ -838,13 +975,13 @@ export const MainDashboardSection = memo(function MainDashboardSection({
   ]);
 
   const filteredCatalogSummary = useMemo(() => {
-    const list = snapshot.catalogSummary ?? [];
+    const list = (snapshot.catalogSummary ?? []).filter((s) => isPrimaryStrategyId(s.strategyId));
     if (catalogMarketFilter === 'ALL') return list;
     return list.filter((s) => s.marketCategory === catalogMarketFilter);
   }, [snapshot.catalogSummary, catalogMarketFilter]);
 
   const filteredCatalogEntries = useMemo(() => {
-    const list = snapshot.catalogEntries ?? [];
+    const list = (snapshot.catalogEntries ?? []).filter((e) => isPrimaryStrategyId(e.strategyId));
     if (catalogMarketFilter === 'ALL') return list.slice(0, 8);
     return list.filter((e) => e.marketCategory === catalogMarketFilter).slice(0, 8);
   }, [snapshot.catalogEntries, catalogMarketFilter]);
@@ -944,7 +1081,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
         ? { label: 'A verificar...', tone: 'text-[#F5C451]' }
         : { label: 'Offline', tone: 'text-[#FF4655]' };
 
-  const miSnapshot = activeBinaryAnalysis?.multiIndicators;
+  const pureReading = activeBinaryAnalysis?.purePriceReading;
   const fallbackMotorStatus = isRunning
     ? ('ATIVO' as const)
     : isPaused
@@ -969,25 +1106,18 @@ export const MainDashboardSection = memo(function MainDashboardSection({
         : 'Robô INATIVO: novas ordens bloqueadas.'
       : snapshot.syncStatus?.entryBlockReason ?? null,
     authorizedSignalId: activeBinaryAnalysis?.signalId ?? null,
-    regime: miSnapshot?.regime ?? 'MERCADO INDEFINIDO',
-    trendVote: miSnapshot?.trend.vote ?? 'NEUTRAL',
-    adx14: miSnapshot?.strength.adx14 ?? 0,
-    adxClassification: miSnapshot?.strength.classification ?? 'FRACA',
-    rsi14: miSnapshot?.momentum.rsi14 ?? activeBinaryAnalysis?.indicators.rsi14 ?? 50,
-    stochK: miSnapshot?.momentum.stochK ?? 50,
-    stochD: miSnapshot?.momentum.stochD ?? 50,
-    macdVote: miSnapshot?.impulse.vote ?? 'NEUTRAL',
-    volatilityLabel: miSnapshot
-      ? miSnapshot.volatility.atrAbnormal
-        ? `ANORMAL (${miSnapshot.volatility.atrRatio.toFixed(2)}x)`
-        : miSnapshot.volatility.bbCompressed
-          ? 'COMPRIMIDA'
-          : 'NORMAL'
-      : activeBinaryAnalysis?.indicators.volatilityState ?? 'A aguardar',
-    volatilityAcceptable: miSnapshot?.volatility.acceptable ?? false,
-    agreedFamiliesCount: miSnapshot?.agreedFamiliesCount ?? 0,
-    closedCandlesCount: miSnapshot?.closedCandlesCount ?? 0,
-    requiredCandlesCount: miSnapshot?.requiredCandlesCount ?? 500,
+    regime: pureReading?.structureLabel ?? 'CONSOLIDAÇÃO',
+    trendVote:
+      activeBinaryAnalysis?.indicators.trend === 'ALTA'
+        ? 'BULLISH'
+        : activeBinaryAnalysis?.indicators.trend === 'BAIXA'
+          ? 'BEARISH'
+          : 'NEUTRAL',
+    volatilityLabel: activeBinaryAnalysis?.indicators.volatilityState ?? 'A aguardar',
+    volatilityAcceptable: activeBinaryAnalysis?.indicators.volatilityState === 'IDEAL',
+    agreedFamiliesCount: activeBinaryAnalysis?.independentSignals?.filter((s) => s.authorized && s.direction !== 'HOLD').length ?? 0,
+    closedCandlesCount: activeBinaryAnalysis?.priceAction.moduleReport?.analysisDataUsed.candlesAnalyzed ?? 0,
+    requiredCandlesCount: 40,
     flow: activeBinaryAnalysis?.antiLossFlow?.flow ?? 'NEUTRO',
     antiLossFlowActive: activeBinaryAnalysis?.antiLossFlow?.active ?? true,
     manipulationDetected: activeBinaryAnalysis?.antiLossFlow?.manipulationDetected ?? false,
@@ -1040,7 +1170,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
     conflictingModules: activeBinaryAnalysis?.conflictingModules ?? [],
     reason:
       activeBinaryAnalysis?.antiLossFlow?.reason ||
-      'Motor Multi-Indicadores + Anti Loss Flow ativo.',
+      'Leitura do Preço Puro + Anti Loss Flow ativo.',
     steps: activeBinaryAnalysis?.antiLossFlow?.steps ?? [],
     checkedAt: activeBinaryAnalysis?.timestamp ?? snapshot.serverTimestampMs ?? Date.now(),
   };
@@ -1113,12 +1243,12 @@ export const MainDashboardSection = memo(function MainDashboardSection({
           ? openForexPositions.length > 0
             ? 'ENTRADA EXECUTADA'
             : (activeForexAnalysis?.autoEntryStatus ??
-              (confluenceScoreValue !== null && confluenceScoreValue > 85 ? 'SINAL APROVADO' : 'A ANALISAR'))
+              (rawDirectionDisplay === 'BUY' || rawDirectionDisplay === 'SELL' ? 'SINAL APROVADO' : 'A ANALISAR'))
           : activeTrades.length > 0 || internalEngine.executingTrade
             ? 'ENTRADA EXECUTADA'
             : (internalEngine.autoEntryStatus ??
               activeBinaryAnalysis?.autoEntryStatus ??
-              (confluenceScoreValue !== null && confluenceScoreValue > 85 ? 'SINAL APROVADO' : 'A ANALISAR'));
+              (rawDirectionDisplay === 'CALL' || rawDirectionDisplay === 'PUT' ? 'SINAL APROVADO' : 'A ANALISAR'));
 
   const confluenceBlockReason: string | null =
     wsDisconnected
@@ -1135,14 +1265,10 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                 ? isPaused
                   ? 'Robô em PAUSA: novas entradas bloqueadas.'
                   : 'Robô INATIVO: aguarde iniciar o motor.'
-                : confluenceScoreDisplay <= 85
-                  ? `Pontuação técnica (${confluenceScoreDisplay}/100) <= 85 — entrada não autorizada.`
-                  : null))
+                : null))
             : (internalEngine.entryBlockReason ??
               activeBinaryAnalysis?.entryBlockReason ??
-              (confluenceScoreDisplay <= 85
-                ? `Pontuação técnica (${confluenceScoreDisplay}/100) <= 85 — entrada não autorizada.`
-                : null));
+              null);
 
   const scoreUpdatedAtMs =
     activeScoreEvaluation?.updatedAt ??
@@ -1224,7 +1350,8 @@ export const MainDashboardSection = memo(function MainDashboardSection({
         ? 'TORNEIO'
         : 'DEMO';
 
-  const startBlockedByQuotexForex = isForexMode && snapshot.broker === 'QUOTEX';
+  const startBlockedByQuotexForex =
+    isForexMode && (snapshot.broker === 'QUOTEX' || snapshot.broker === 'DERIV');
 
   return (
     <div className="space-y-3.5">
@@ -1304,10 +1431,13 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                   </div>
                 </div>
 
-                <span className="font-mono text-[11px] text-[var(--theme-text-secondary)] tabular-nums whitespace-nowrap">
-                  {isForexMode
-                    ? `${cfdOpenCount} CFDs abertos · ${brokerLabel}`
-                    : `${playableOpenCount} ativos abertos · ${brokerLabel}`}
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--theme-text-secondary)] tabular-nums whitespace-nowrap">
+                  <BrokerLogo broker={snapshot.broker} size="xs" />
+                  <span>
+                    {isForexMode
+                      ? `${cfdOpenCount} CFDs abertos · ${brokerLabel}`
+                      : `${playableOpenCount} ativos abertos · ${brokerLabel}`}
+                  </span>
                 </span>
               </div>
 
@@ -1325,6 +1455,11 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                 >
                   {engineStatusDisplay.label}
                 </span>
+                {stopCauseLabel && (operationalState === 'STOPPED' || operationalState === 'PAUSED' || operationalState === 'ERROR') && (
+                  <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] text-[var(--theme-text-secondary)]">
+                    {stopCauseLabel}
+                  </span>
+                )}
                 <span className="text-[var(--theme-border-muted)]" aria-hidden="true">
                   ·
                 </span>
@@ -1733,6 +1868,50 @@ export const MainDashboardSection = memo(function MainDashboardSection({
               </div>
             )}
 
+            {!isForexMode && (
+              <div className="pt-1.5 border-t border-[var(--theme-border-muted)]/60 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-[var(--theme-text-secondary)]">
+                <span>
+                  Entrada: <strong className="text-[var(--theme-text-primary)]">{snapshot.config.stakeAmount.toFixed(2)} {currency}</strong>
+                </span>
+                <span>
+                  Simultâneas: <strong className="text-[var(--theme-text-primary)]">{snapshot.config.maxConcurrentTrades}</strong>
+                </span>
+                <span>
+                  Exposição máx.:{' '}
+                  <strong className="text-[var(--theme-text-primary)]">
+                    {(snapshot.config.maxExposureAmount ?? 0) > 0
+                      ? `${Number(snapshot.config.maxExposureAmount).toFixed(2)} ${currency}`
+                      : 'Sem teto adicional'}
+                  </strong>
+                </span>
+                <span>
+                  Perdas seg.: <strong className="text-[var(--theme-text-primary)]">{snapshot.config.maxConsecutiveLosses}</strong>
+                </span>
+                <span>
+                  Gale:{' '}
+                  <strong className="text-[var(--theme-text-primary)]">
+                    {snapshot.config.galeConfig?.enabled
+                      ? `ON (${snapshot.config.galeConfig.maxLevels}x · ${snapshot.config.galeConfig.multiplier}x)`
+                      : 'OFF'}
+                  </strong>
+                </span>
+              </div>
+            )}
+
+            {!isForexMode &&
+              (snapshot.config.maxExposureAmount ?? 0) > 0 &&
+              snapshot.config.stakeAmount > (snapshot.config.maxExposureAmount ?? 0) && (
+                <div
+                  role="alert"
+                  className="pt-2 border-t border-[#FF4655]/35 flex items-center gap-2 text-xs text-[#FF8A94]"
+                >
+                  <ShieldAlert className="w-4 h-4 text-[#FF4655] shrink-0" />
+                  <span>
+                    <strong>Incompatibilidade de Risco:</strong> A entrada configurada ({snapshot.config.stakeAmount.toFixed(2)} {currency}) excede a exposição máxima configurada ({Number(snapshot.config.maxExposureAmount).toFixed(2)} {currency}). Ajuste em Configurações ou aumente a exposição máxima.
+                  </span>
+                </div>
+              )}
+
             {!isAllStopped && (
               <div className="flex items-center gap-1.5 text-[11px] font-mono text-[#F5C451]">
                 <Lock className="w-3 h-3 shrink-0" />
@@ -1740,19 +1919,19 @@ export const MainDashboardSection = memo(function MainDashboardSection({
               </div>
             )}
 
-            {isForexMode && snapshot.broker === 'QUOTEX' && (
+            {isForexMode && (snapshot.broker === 'QUOTEX' || snapshot.broker === 'DERIV') && (
               <div
                 role="alert"
                 className="pt-2 border-t border-[#FF4655]/25 flex items-center gap-2 text-xs text-[#FF8A94]"
               >
                 <ShieldAlert className="w-4 h-4 text-[#FF4655] shrink-0" />
                 <span>
-                  A Quotex suporta exclusivamente Opções Binárias. Operações Forex CFD não são simuladas; selecione Opções Binárias ou ligue uma conta IQ Option com CFDs ativos.
+                  A {brokerLabel} suporta exclusivamente Opções Binárias nesta integração. Operações Forex CFD não são simuladas; selecione Opções Binárias ou ligue uma conta com CFDs ativos.
                 </span>
               </div>
             )}
 
-            {isForexMode && snapshot.broker !== 'QUOTEX' && cfdOpenCount === 0 && (
+            {isForexMode && snapshot.broker !== 'QUOTEX' && snapshot.broker !== 'DERIV' && cfdOpenCount === 0 && (
               <div
                 role="status"
                 className="pt-2 border-t border-[#F5C451]/20 flex items-center gap-2 text-xs text-[#F5C451]"
@@ -2013,7 +2192,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                 -{fxGrossLoss.toFixed(2)} {currency}
               </span>
               <span className="font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
-                SL ATR {fxCfg.stopLossAtrMultiplier}x · R:R 1:{fxCfg.takeProfitRiskReward}
+                SL Amplitude {fxCfg.stopLossAtrMultiplier}x · R:R 1:{fxCfg.takeProfitRiskReward}
               </span>
             </div>
 
@@ -2094,23 +2273,34 @@ export const MainDashboardSection = memo(function MainDashboardSection({
               </span>
               <span className="font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
                 Em aberto: {openExposureAmount.toFixed(2)} {currency}
+                {(snapshot.config.maxExposureAmount ?? 0) > 0
+                  ? ` / Teto ${Number(snapshot.config.maxExposureAmount).toFixed(2)}`
+                  : ''}
               </span>
             </div>
 
             <div className="bg-[var(--theme-bg-panel)] px-4 py-3">
               <div className="flex items-center justify-between gap-1">
                 <span className="block text-[11px] text-[var(--theme-text-secondary)]">Lucro da Sessão</span>
-                {sessionGoalReached && (
+                {financialDataInvalid ? (
+                  <span className="font-mono text-[10px] font-bold text-[#FF4655] whitespace-nowrap">
+                    INDISPONÍVEL
+                  </span>
+                ) : sessionGoalReached ? (
                   <span className="font-mono text-[10px] font-bold text-[#00FF91] whitespace-nowrap">
                     META ATINGIDA
                   </span>
-                )}
+                ) : sessionStartedAtLabel ? (
+                  <span className="font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+                    Desde {sessionStartedAtLabel}
+                  </span>
+                ) : null}
               </div>
               <span className="font-mono text-base font-extrabold text-[#00FF91] tabular-nums mt-0.5 block">
                 +{sessionGrossProfit.toFixed(2)} {currency}
               </span>
               <span className="font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
-                Líquido: {sessionProfit > 0 ? '+' : ''}
+                Líquido sessão: {sessionProfit > 0 ? '+' : ''}
                 {sessionProfit.toFixed(2)} {currency}
               </span>
             </div>
@@ -2125,7 +2315,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                 -{sessionGrossLoss.toFixed(2)} {currency}
               </span>
               <span className="font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
-                Acum: {cumulativeProfitLoss >= 0 ? '+' : ''}
+                Histórico acum.: {cumulativeProfitLoss >= 0 ? '+' : ''}
                 {cumulativeProfitLoss.toFixed(2)} {currency}
               </span>
             </div>
@@ -2352,6 +2542,7 @@ export const MainDashboardSection = memo(function MainDashboardSection({
           <div className="pt-2.5 border-t border-[var(--theme-border-muted)] flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex flex-wrap items-center gap-1.5 text-[var(--theme-text-secondary)]">
               <ShieldCheck className="w-3.5 h-3.5" style={{ color: theme.accentNeon }} aria-hidden="true" />
+              <BrokerLogo broker={snapshot.broker} size="xs" />
               <span>{brokerLabel}:</span>
               <span className={`font-semibold ${brokerConnSummary.tone}`}>
                 {brokerConnSummary.label}
@@ -2404,7 +2595,13 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                 }`}
                 title={internalEngine.entryBlockReason || undefined}
               >
-                {internalEngine.entryAuthorized ? 'AUTORIZADAS' : 'BLOQUEADAS'}
+                {internalEngine.entryAuthorized
+                  ? 'AUTORIZADAS'
+                  : !isRunning
+                    ? 'BLOQUEADAS (Robô inativo)'
+                    : syncHealth.tone !== 'ok'
+                      ? 'BLOQUEADAS (A sincronizar)'
+                      : 'BLOQUEADAS'}
               </span>
             </div>
             <div className="flex items-center gap-2.5">
@@ -2656,7 +2853,18 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                       <tr key={trade.id} className="hover:bg-[var(--theme-bg-elevated)]/60 transition-colors">
                         <td className="py-2 pr-3 font-mono font-semibold text-[var(--theme-text-primary)] whitespace-nowrap">
                           <span>{trade.asset}</span>
-                          <span className="block text-[10px] font-normal text-[var(--theme-text-secondary)]">
+                          {trade.strategyName && (
+                            <span className="block text-[10px] font-normal text-[var(--theme-accent-text)] opacity-90">
+                              {trade.strategyName}
+                            </span>
+                          )}
+                          <span className="flex items-center gap-1 text-[10px] font-normal text-[var(--theme-text-secondary)]">
+                            {trade.broker && (
+                              <>
+                                <BrokerLogo broker={trade.broker} size="xs" />
+                                <span>{getBrokerLabel(trade.broker)} ·</span>
+                              </>
+                            )}
                             {trade.brokerOrderId
                               ? `#${trade.brokerOrderId}`
                               : trade.brokerPositionId
@@ -2667,7 +2875,10 @@ export const MainDashboardSection = memo(function MainDashboardSection({
                             {trade.modality && trade.modality !== 'unknown'
                               ? ` · ${trade.modality.toUpperCase()}`
                               : ''}
-                            {trade.signalId ? ` · sig #${trade.signalId.slice(0, 8)}` : ''}
+                            {trade.timeframeSeconds
+                              ? ` · ${formatTimeframeLabel(trade.timeframeSeconds)}`
+                              : ''}
+                            {` · ${formatExpirationLabel(trade.durationMinutes)}`}
                           </span>
                         </td>
                         <td
@@ -2742,183 +2953,722 @@ export const MainDashboardSection = memo(function MainDashboardSection({
           )}
         </section>
 
-        {/* MHI — MOTOR TOTALMENTE INDEPENDENTE (M1) */}
-        {!isForexMode && (
-          <section
-            aria-label="MHI Motor Autónomo M1"
-            className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
-                  <Clock className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+        {/* TEMPORIZAÇÃO DE ENTRADAS — SINCRONIZADOR CENTRAL */}
+        {!isForexMode && (() => {
+          const entryTiming = snapshot.entryTiming;
+          const activeTimed = entryTiming?.active ?? [];
+          const recentTimed = (entryTiming?.recent ?? []).slice(0, 6);
+          const allTimed = [...activeTimed, ...recentTimed];
+          const primaryTimed = activeTimed[0] ?? recentTimed[0] ?? null;
+          const leadSec = ((entryTiming?.nextCandleLeadMs ?? 1000) / 1000).toFixed(1);
+          const maxWinSec = Math.round((entryTiming?.currentCandleWindowMs ?? 30_000) / 1000);
+
+          const toneForState = (state: string): string => {
+            if (state === 'OPERACAO_CONFIRMADA' || state === 'ENTRADA_VALIDADA') return 'text-[#00FF91]';
+            if (state === 'ZONA_ENTRADA_IDENTIFICADA' || state === 'PREPARANDO_PROXIMA_VELA' || state === 'ORDEM_ENVIADA') return 'text-[#F5C451]';
+            if (state === 'SINAL_INVALIDADO' || state === 'TEMPO_ENTRADA_ESGOTADO') return 'text-[#FF4655]';
+            return 'text-[var(--theme-text-primary)]';
+          };
+
+          return (
+            <section
+              aria-label="Temporização de Entradas — Sincronizador Central"
+              className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
+                    <Crosshair className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
+                        TEMPORIZAÇÃO DE ENTRADAS · Sincronizador Central
+                      </h2>
+                      <span className="text-[10px] font-mono font-bold text-[var(--theme-text-secondary)] uppercase">
+                        PRÓXIMA_VELA (-{leadSec}s) · VELA_ATUAL (máx {maxWinSec}s)
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--theme-text-secondary)]">
+                      Executor único para todas as estratégias com relógio da corretora, zona dinâmica por amplitude e prevenção de duplicações.
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
-                      MHI · Motor Totalmente Independente (M1)
-                    </h2>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#00FF91]/10 text-[#00FF91] border border-[#00FF91]/30">
-                      100% AUTÓNOMO
+
+                <div className="flex items-center gap-2">
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Sinais em Espera</span>
+                    <span className="font-bold text-[var(--theme-text-primary)] tabular-nums">
+                      {activeTimed.length}
                     </span>
                   </div>
-                  <p className="text-xs text-[var(--theme-text-secondary)]">
-                    Quadrantes de 5 min alinhados ao relógio da corretora · Análise estrita das 3 últimas velas (C3, C4, C5) · Gale desligado por padrão (máx 2 níveis)
-                  </p>
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Último Estado</span>
+                    <span className={`font-bold ${primaryTimed ? toneForState(primaryTimed.state) : 'text-[var(--theme-text-secondary)]'}`}>
+                      {primaryTimed ? primaryTimed.statusLabel : 'A AGUARDAR SINAL'}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
-                  <span className="block text-[10px] text-[var(--theme-text-secondary)]">Quadrante Concluído</span>
-                  <span className="font-bold text-[var(--theme-text-primary)]">
-                    {mhiSnapshot?.quadrantLabel || 'A aguardar fechamento'}
+              {primaryTimed && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 text-xs font-mono">
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estratégia / Ativo</span>
+                    <span className="block font-bold text-[var(--theme-text-primary)] truncate mt-0.5" title={primaryTimed.strategyName}>
+                      {primaryTimed.strategyName}
+                    </span>
+                    <span className={`text-[11px] font-bold ${primaryTimed.direction === 'CALL' ? 'text-[#00FF91]' : 'text-[#FF4655]'}`}>
+                      {primaryTimed.asset} · {primaryTimed.direction}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Tipo / Vela Alvo</span>
+                    <span className="block font-bold text-[var(--theme-text-primary)] mt-0.5">
+                      {primaryTimed.opportunityType === 'PROXIMA_VELA' ? 'PRÓXIMA_VELA' : 'VELA_ATUAL'}
+                    </span>
+                    <span className="text-[11px] text-[var(--theme-text-secondary)] tabular-nums">
+                      {formatClockTime(primaryTimed.candleOpenTime * 1000)}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Preço Abertura</span>
+                    <span className="block text-sm font-extrabold text-[var(--theme-text-primary)] tabular-nums mt-0.5">
+                      {formatPrice(primaryTimed.candleOpenPrice)}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Preço Atual</span>
+                    <span className="block text-sm font-extrabold text-[var(--theme-accent-text)] tabular-nums mt-0.5">
+                      {formatPrice(primaryTimed.currentPrice)}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Zona Ideal de Entrada</span>
+                    <span className="block font-bold text-[var(--theme-text-primary)] tabular-nums mt-0.5 text-[11px]">
+                      {formatPrice(primaryTimed.idealZoneMin)} – {formatPrice(primaryTimed.idealZoneMax)}
+                    </span>
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+                      Margem ±{formatPrice(primaryTimed.margin)}
+                    </span>
+                  </div>
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                    <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Tempo Restante</span>
+                    <span className="block text-sm font-extrabold text-[var(--theme-text-primary)] tabular-nums mt-0.5">
+                      {primaryTimed.remainingWindowMs > 0
+                        ? `${(primaryTimed.remainingWindowMs / 1000).toFixed(1)}s`
+                        : '0.0s'}
+                    </span>
+                    <span className={`text-[10px] font-bold block truncate ${toneForState(primaryTimed.state)}`}>
+                      {primaryTimed.statusLabel}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {allTimed.length === 0 ? (
+                <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 text-xs text-[var(--theme-text-secondary)] font-mono">
+                  Nenhuma oportunidade temporizada em fila. Assim que uma estratégia identificar um sinal válido, o sincronizador central gere o envio (~1s antes do fecho para PRÓXIMA_VELA ou até 30s junto à abertura para VELA_ATUAL).
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-[var(--theme-border-muted)] rounded-lg">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-[var(--theme-bg-surface)] text-[10px] uppercase text-[var(--theme-text-secondary)] border-b border-[var(--theme-border-muted)]">
+                      <tr>
+                        <th className="py-2 px-3">Estratégia</th>
+                        <th className="py-2 px-3">Ativo / Dir</th>
+                        <th className="py-2 px-3">Tipo</th>
+                        <th className="py-2 px-3">Vela Alvo</th>
+                        <th className="py-2 px-3 text-right">Abertura / Atual</th>
+                        <th className="py-2 px-3 text-right">Zona Ideal</th>
+                        <th className="py-2 px-3 text-right">Janela</th>
+                        <th className="py-2 px-3">Estado</th>
+                        <th className="py-2 px-3">Detalhe / Execução</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--theme-border-muted)]">
+                      {allTimed.slice(0, 8).map((item) => (
+                        <tr key={item.signalId} className="hover:bg-[var(--theme-bg-elevated)]/50">
+                          <td className="py-2 px-3 font-semibold text-[var(--theme-text-primary)] whitespace-nowrap">
+                            {item.strategyName}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className="text-[var(--theme-text-primary)]">{item.asset}</span>{' '}
+                            <span className={item.direction === 'CALL' ? 'text-[#00FF91] font-bold' : 'text-[#FF4655] font-bold'}>
+                              {item.direction}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-[11px] whitespace-nowrap text-[var(--theme-text-secondary)]">
+                            {item.opportunityType}
+                          </td>
+                          <td className="py-2 px-3 tabular-nums whitespace-nowrap text-[var(--theme-text-primary)]">
+                            {formatClockTime(item.candleOpenTime * 1000)}
+                          </td>
+                          <td className="py-2 px-3 text-right tabular-nums whitespace-nowrap">
+                            <span className="text-[var(--theme-text-secondary)]">{formatPrice(item.candleOpenPrice)}</span>
+                            <span className="text-[var(--theme-text-secondary)] mx-1">/</span>
+                            <span className="text-[var(--theme-text-primary)] font-bold">{formatPrice(item.currentPrice)}</span>
+                          </td>
+                          <td className="py-2 px-3 text-right tabular-nums whitespace-nowrap text-[11px] text-[var(--theme-text-primary)]">
+                            {formatPrice(item.idealZoneMin)} – {formatPrice(item.idealZoneMax)}
+                          </td>
+                          <td className="py-2 px-3 text-right tabular-nums whitespace-nowrap text-[var(--theme-text-primary)]">
+                            {item.remainingWindowMs > 0 ? `${(item.remainingWindowMs / 1000).toFixed(1)}s` : '—'}
+                          </td>
+                          <td className={`py-2 px-3 font-bold whitespace-nowrap ${toneForState(item.state)}`}>
+                            {item.statusLabel}
+                          </td>
+                          <td className="py-2 px-3 text-[11px] text-[var(--theme-text-secondary)] max-w-[320px] truncate" title={item.detail}>
+                            {item.detail}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          );
+        })()}
+
+        {/* LEITURA DO PREÇO PURO — SEM INDICADORES TÉCNICOS */}
+        {!isForexMode && (() => {
+          const ppr = activeBinaryAnalysis?.purePriceReading;
+          const knowledgeCount = snapshot.tradingKnowledge?.length ?? 0;
+          const dirTone =
+            ppr?.direction === 'CALL'
+              ? 'text-[#00FF91]'
+              : ppr?.direction === 'PUT'
+                ? 'text-[#FF4655]'
+                : 'text-[#F5C451]';
+          return (
+            <section
+              aria-label="Leitura do Preço Puro — Sem Indicadores"
+              className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
+                    <TrendingUp className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
+                        LEITURA DO PREÇO PURO · Conhecimento de Trading (Sem Indicadores)
+                      </h2>
+                      <span className="text-[10px] font-mono font-bold text-[#00FF91]">
+                        {activeTimeframeLabel} · OHLC REAL
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--theme-text-secondary)]">
+                      Análise direta de abertura, fecho, máxima, mínima, corpo, pavios, estrutura, defesas e espaço livre. Zero EMA/SMA/RSI/MACD/ADX/ATR/Bollinger.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 font-mono text-xs">
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Score Evidências</span>
+                    <span className={`font-bold tabular-nums ${(ppr?.direction ?? 'HOLD') !== 'HOLD' ? 'text-[#00FF91]' : 'text-[#F5C451]'}`}>
+                      {ppr ? `${ppr.evidenceScore}/100` : '—'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Direção</span>
+                    <span className={`font-bold ${dirTone}`}>
+                      {ppr?.direction ?? 'HOLD'}
+                    </span>
+                  </div>
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Memória Persistida</span>
+                    <span className="font-bold text-[var(--theme-text-primary)] tabular-nums">
+                      {knowledgeCount} reg.
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {!ppr ? (
+                <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 text-xs text-[var(--theme-text-secondary)] font-mono">
+                  A aguardar velas fechadas OHLC da corretora para leitura direta do preço.
+                </div>
+              ) : (
+                <>
+                  {/* OHLC & Estrutura */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3 text-xs font-mono">
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Vela Atual</span>
+                      <span className="block font-bold text-[var(--theme-text-primary)] mt-0.5 truncate" title={ppr.candleClassLabel}>
+                        {ppr.candleClassLabel}
+                      </span>
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+                        Corpo {ppr.ohlc.bodyPercent}% · Sup {ppr.ohlc.upperWickPercent}% · Inf {ppr.ohlc.lowerWickPercent}%
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estrutura</span>
+                      <span className="block font-bold text-[var(--theme-text-primary)] mt-0.5 truncate" title={ppr.structureLabel}>
+                        {ppr.structureLabel}
+                      </span>
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] truncate block" title={ppr.breakoutState}>
+                        {ppr.breakoutState === 'NENHUM' ? 'Sem rompimento' : ppr.breakoutState}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Padrão</span>
+                      <span className="block font-bold text-[var(--theme-text-primary)] mt-0.5 truncate" title={ppr.patternIdentified}>
+                        {ppr.patternIdentified}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estratégia Líder</span>
+                      <span className="block font-bold text-[var(--theme-accent-text)] mt-0.5 truncate">
+                        {ppr.responsibleStrategy ?? 'A aguardar'}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Defesas Próximas</span>
+                      <span className="block text-[11px] font-bold text-[var(--theme-text-primary)] tabular-nums mt-0.5">
+                        Sup: {ppr.defenseAbove ? formatPrice(ppr.defenseAbove) : 'Livre'}
+                      </span>
+                      <span className="block text-[11px] font-bold text-[var(--theme-text-primary)] tabular-nums">
+                        Inf: {ppr.defenseBelow ? formatPrice(ppr.defenseBelow) : 'Livre'}
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3">
+                      <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Espaço Livre</span>
+                      <span className="block font-bold text-[#00FF91] tabular-nums mt-0.5">
+                        ↑ {ppr.freeSpaceUpPercent}% livre
+                      </span>
+                      <span className="block font-bold text-[#FF4655] tabular-nums">
+                        ↓ {ppr.freeSpaceDownPercent}% livre
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 9 Perguntas do Trader */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px] font-mono">
+                    {[
+                      { q: '1. O que o preço está a fazer?', a: ppr.traderAnswers.q1WhatPriceDoing },
+                      { q: '2. Estrutura atual', a: ppr.traderAnswers.q2CurrentStructure },
+                      { q: '3. Tendência / consolidação / indefinição', a: ppr.traderAnswers.q3TrendOrConsolidation },
+                      { q: '4. Padrão em desenvolvimento', a: ppr.traderAnswers.q4DevelopingPattern },
+                      { q: '5. Estratégia responsável', a: ppr.traderAnswers.q5StrategyRecognized },
+                      { q: '6. Direção provável', a: ppr.traderAnswers.q6ProbableDirection },
+                      { q: '7. O que confirma a entrada', a: ppr.traderAnswers.q7WhatConfirmsEntry },
+                      { q: '8. O que invalida a entrada', a: ppr.traderAnswers.q8WhatInvalidatesEntry },
+                      { q: '9. Momento correto de entrada', a: ppr.traderAnswers.q9CorrectEntryTiming },
+                    ].map((item, idx) => (
+                      <div key={idx} className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-2.5">
+                        <span className="text-[10px] text-[var(--theme-text-secondary)] block font-bold">{item.q}</span>
+                        <span className={`block mt-0.5 leading-snug ${idx === 5 ? `font-extrabold ${dirTone}` : 'text-[var(--theme-text-primary)]'}`}>
+                          {item.a}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* 8 Pilares do Score Baseado em Evidências */}
+                  <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 text-xs font-mono space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase font-bold text-[var(--theme-text-secondary)]">
+                        Evidências do Score ({ppr.evidenceScore}/100)
+                      </span>
+                      <span className="text-[10px] text-[var(--theme-text-secondary)]">
+                        {ppr.evidenceScoreDisclaimer}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                      {ppr.evidencePillars.map((pillar) => (
+                        <div key={pillar.key} className="border border-[var(--theme-border-muted)] rounded p-2">
+                          <div className="flex justify-between gap-1 font-bold tabular-nums">
+                            <span className="truncate">{pillar.label}</span>
+                            <span className="text-[var(--theme-accent-text)]">{pillar.score}/{pillar.maxScore}</span>
+                          </div>
+                          <span className="text-[10px] text-[var(--theme-text-secondary)] block truncate mt-0.5" title={pillar.detail}>
+                            {pillar.detail}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          );
+        })()}
+
+        {/* PULLBACK — MOTOR INDEPENDENTE (ESTRUTURA DE PREÇO PURA OHLC) */}
+        {!isForexMode && (() => {
+          const pb = activeBinaryAnalysis?.independentSignals?.find((s) => s.strategyId === 'PULLBACK');
+          const pprStruct = activeBinaryAnalysis?.purePriceReading?.structureLabel ?? 'A analisar estrutura OHLC';
+          return (
+            <section
+              aria-label="Pullback Motor Independente"
+              className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
+                    <Activity className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
+                        PULLBACK · Continuação por Estrutura de Preço (OHLC)
+                      </h2>
+                      <span className="text-[10px] font-mono font-bold text-[#00FF91]">
+                        MOTOR INDEPENDENTE · ZERO INDICADORES
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--theme-text-secondary)]">
+                      Identificação de tendência por topos/fundos (HH/HL ou LH/LL), recuo na zona estrutural anterior, rejeição de pavio e retoma.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Direção / Score</span>
+                    <span
+                      className={`font-bold ${
+                        pb?.direction === 'CALL'
+                          ? 'text-[#00FF91]'
+                          : pb?.direction === 'PUT'
+                            ? 'text-[#FF4655]'
+                            : 'text-[var(--theme-text-secondary)]'
+                      }`}
+                    >
+                      {pb?.direction ?? 'HOLD'} ({pb?.score ?? 40}/100)
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg p-3">
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estrutura OHLC</span>
+                  <span className="text-[var(--theme-text-primary)] font-semibold mt-0.5 block truncate">
+                    {pprStruct}
                   </span>
                 </div>
-                <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
-                  <span className="block text-[10px] text-[var(--theme-text-secondary)]">Direção / Score MHI</span>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estado do Recuo & Confirmação</span>
+                  <span className="text-[var(--theme-text-primary)] font-semibold mt-0.5 block truncate" title={pb?.rationale}>
+                    {pb?.rationale ?? 'A aguardar recuo na zona estrutural OHLC'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Regras de Execução</span>
+                  <span className="text-[var(--theme-text-primary)] font-semibold mt-0.5 block">
+                    Entrada Fixa · Gale Desligado · Sem Indicadores
+                  </span>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
+
+        {/* SUPORTE E RESISTÊNCIA — MOTOR INDEPENDENTE (3º TOQUE EM MERCADO LATERALIZADO · ZERO INDICADORES) */}
+        {!isForexMode && (() => {
+          const sr = activeBinaryAnalysis?.supportResistance;
+          const activeZone = sr?.activeZone;
+          const confirmation = sr?.confirmation ?? 'AGUARDANDO';
+          const direction = sr?.direction ?? 'HOLD';
+          const marketCond = sr?.marketCondition ?? 'LATERALIZADO';
+          const marketCondLabel =
+            marketCond === 'LATERALIZADO'
+              ? 'LATERALIZADO'
+              : marketCond === 'TENDENCIA_ALTA'
+                ? 'TENDÊNCIA DE ALTA'
+                : 'TENDÊNCIA DE BAIXA';
+          const marketCondColor =
+            marketCond === 'LATERALIZADO' ? 'text-[#00FF91]' : 'text-[#FFB800]';
+          const stageLabel =
+            activeZone?.touchStage === 'PRIMEIRO_TOQUE'
+              ? '1º TOQUE (Registo)'
+              : activeZone?.touchStage === 'SEGUNDO_TOQUE'
+                ? '2º TOQUE (Reação)'
+                : activeZone?.touchStage === 'TERCEIRO_TOQUE'
+                  ? '3º TOQUE (Entrada)'
+                  : activeZone?.touchStage === 'QUARTO_TOQUE_OU_MAIS'
+                    ? `${activeZone.distinctTouches}º+ TOQUE (Bloqueado)`
+                    : 'Sem toque';
+          const regionLabel = activeZone
+            ? `${activeZone.regionLow.toFixed(5)} – ${activeZone.regionHigh.toFixed(5)}`
+            : 'Sem região validada';
+          const confirmationColor =
+            confirmation === 'CONFIRMADA'
+              ? 'text-[#00FF91]'
+              : confirmation === 'INVALIDADA'
+                ? 'text-[#FF4655]'
+                : 'text-[#FFB800]';
+          const directionColor =
+            direction === 'CALL'
+              ? 'text-[#00FF91]'
+              : direction === 'PUT'
+                ? 'text-[#FF4655]'
+                : 'text-[var(--theme-text-secondary)]';
+          const newsNote =
+            sr?.protectionFilters.highImpactNewsStatus === 'BLOQUEADO'
+              ? 'Notícia Alto Impacto Ativa'
+              : sr?.protectionFilters.highImpactNewsStatus === 'OK'
+                ? 'Calendário OK'
+                : 'Sem calendário externo';
+          const t3 = srLearningStats?.thirdTouchStats;
+          const f4 = srLearningStats?.fourthTouchStats;
+          const distancesText =
+            activeZone && activeZone.touchDistancesBars.length > 0
+              ? `${activeZone.touchDistancesBars.join(' / ')} velas`
+              : '—';
+          const reactionsText =
+            activeZone && activeZone.touchReactions.length > 0
+              ? activeZone.touchReactions
+                  .map((r, i) => `${i + 1}º:${r === 'REJEICAO' ? 'REJ' : r === 'ROMPIMENTO' ? 'ROMP' : r === 'NEUTRA' ? 'NEU' : 'PEND'}`)
+                  .join(' · ')
+              : '—';
+
+          return (
+            <section
+              aria-label="Suporte e Resistência Motor Independente"
+              className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
+                    <Crosshair className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
+                        SUPORTE E RESISTÊNCIA
+                      </h2>
+                      <span className="text-[10px] font-mono font-bold text-[#00FF91]">
+                        3º TOQUE · MERCADO LATERALIZADO · ZERO INDICADORES
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--theme-text-secondary)]">
+                      Contagem individual com afastamento obrigatório entre visitas (1º registo, 2º reação, 3º entrada na próxima vela, 4º+ bloqueado por risco de rompimento).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="rounded-lg bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] px-3 py-1.5 text-right font-mono text-xs">
+                    <span className="block text-[10px] text-[var(--theme-text-secondary)]">Direção / Score</span>
+                    <span className={`font-bold ${directionColor}`}>
+                      {direction} ({sr?.score ?? 0}/100)
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 text-xs font-mono bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg p-3">
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Mercado</span>
+                  <span className={`font-bold mt-0.5 block ${marketCondColor}`}>
+                    {marketCondLabel}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Zona Identificada</span>
                   <span
-                    className={`font-bold ${
-                      mhiSnapshot?.alternationType === 'CALL'
+                    className={`font-semibold mt-0.5 block ${
+                      sr?.zoneType === 'SUPORTE'
                         ? 'text-[#00FF91]'
-                        : mhiSnapshot?.alternationType === 'PUT'
+                        : sr?.zoneType === 'RESISTENCIA'
                           ? 'text-[#FF4655]'
                           : 'text-[var(--theme-text-secondary)]'
                     }`}
                   >
-                    {mhiSnapshot?.alternationType || 'HOLD'} ({mhiSnapshot?.score ?? 40}/100)
+                    {sr?.zoneType ?? 'NENHUMA'}
+                    {activeZone ? ` · ${activeZone.timeframeSource}` : ''}
+                    {activeZone?.zigzagConfirmed ? ' · ZZ' : ''}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Limites da Região</span>
+                  <span className="text-[var(--theme-text-primary)] font-semibold mt-0.5 block truncate" title={regionLabel}>
+                    {regionLabel}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estágio do Toque</span>
+                  <span className={`font-bold mt-0.5 block ${
+                    activeZone?.touchStage === 'TERCEIRO_TOQUE'
+                      ? 'text-[#00FF91]'
+                      : activeZone?.touchStage === 'QUARTO_TOQUE_OU_MAIS'
+                        ? 'text-[#FF4655]'
+                        : 'text-[var(--theme-text-primary)]'
+                  }`}>
+                    {stageLabel}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Expiração</span>
+                  <span className="text-[var(--theme-text-primary)] font-semibold mt-0.5 block">
+                    Próxima vela ({formatExpirationLabel(snapshot.config.durationMinutes)})
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Confirmação</span>
+                  <span className={`font-bold mt-0.5 block ${confirmationColor}`}>
+                    {confirmation}
                   </span>
                 </div>
               </div>
-            </div>
 
-            {/* MHI Live Grid */}
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs font-mono">
-              {/* 3 Reference Candles */}
-              <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 space-y-2">
-                <span className="text-[10px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider block">
-                  3 Últimas Velas (C3, C4, C5)
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono">
+                <div className="bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg p-3 space-y-1">
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Distância & Reações dos Toques</span>
+                  <span className="text-[var(--theme-text-primary)] block">
+                    Distância: {distancesText}
+                  </span>
+                  <span className="text-[11px] text-[var(--theme-text-secondary)] block">
+                    {reactionsText}
+                  </span>
+                </div>
+                <div className="bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg p-3 space-y-1">
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Aprendizagem · 3º Toque (Entradas)</span>
+                  <span className="text-[var(--theme-text-primary)] block">
+                    {t3 && t3.totalTrades > 0
+                      ? `${t3.wins}W / ${t3.losses}L / ${t3.draws}E (${t3.winRatePercent ?? 0}%)`
+                      : 'Sem operações registadas ainda'}
+                  </span>
+                  <span className="text-[11px] text-[var(--theme-text-secondary)] block">
+                    Zonas memorizadas: {srLearningStats?.zonesCount ?? 0}
+                  </span>
+                </div>
+                <div className="bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg p-3 space-y-1">
+                  <span className="text-[10px] text-[var(--theme-text-secondary)] uppercase block">Estudo · 4º Toque (Rompimentos)</span>
+                  <span className="text-[var(--theme-text-primary)] block">
+                    {f4 && f4.totalObservations > 0
+                      ? `${f4.breakoutsConfirmed} romp. / ${f4.totalObservations} obs. (${f4.breakoutRatePercent ?? 0}%)`
+                      : 'Sem observações de 4º toque ainda'}
+                  </span>
+                  <span className="text-[11px] text-[var(--theme-text-secondary)] block">
+                    ZigZag opcional: {sr?.optionalZigZagPoints ?? 0} pivôs ref.
+                  </span>
+                </div>
+              </div>
+
+              {sr?.complementaryCandleNote && (
+                <div className="text-[11px] font-mono bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg px-3 py-2 text-[var(--theme-text-secondary)]">
+                  <strong className="text-[var(--theme-text-primary)] mr-1.5">Vela (complementar):</strong>
+                  {sr.complementaryCandleNote}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] rounded-lg px-3 py-2">
+                <span className="text-[var(--theme-text-primary)] truncate" title={sr?.reason}>
+                  <strong className="text-[var(--theme-text-secondary)] mr-1.5">MOTIVO:</strong>
+                  {sr?.reason ?? 'A aguardar histórico suficiente para identificar regiões e toques de suporte e resistência.'}
                 </span>
-                <div className="flex items-center gap-2 pt-1">
-                  {(mhiSnapshot?.referenceCandles && mhiSnapshot.referenceCandles.length > 0
-                    ? mhiSnapshot.referenceCandles
-                    : [
-                        { color: 'NEUTRA', open: 0, close: 0 },
-                        { color: 'NEUTRA', open: 0, close: 0 },
-                        { color: 'NEUTRA', open: 0, close: 0 },
-                      ]
-                  ).map((c, idx) => {
-                    const isGreen = c.color === 'VERDE';
-                    const isRed = c.color === 'VERMELHA';
-                    return (
-                      <div
-                        key={idx}
-                        className={`flex-1 rounded-md border p-2 text-center transition-all ${
-                          isGreen
-                            ? 'bg-[#00FF91]/10 border-[#00FF91]/40 text-[#00FF91]'
-                            : isRed
-                              ? 'bg-[#FF4655]/10 border-[#FF4655]/40 text-[#FF4655]'
-                              : 'bg-[var(--theme-bg-elevated)] border-[var(--theme-border-muted)] text-[var(--theme-text-secondary)]'
-                        }`}
-                      >
-                        <span className="block text-[10px] font-bold">Vela {idx + 3}</span>
-                        <span className="text-xs font-extrabold">{c.color}</span>
-                        {c.open > 0 && (
-                          <span className="block text-[9px] opacity-75 tabular-nums">
-                            {formatPrice(c.close)}
+                <span className="text-[10px] text-[var(--theme-text-secondary)] shrink-0">
+                  M15: {sr?.multiTimeframe.m15ZonesCount ?? 0} · H1: {sr?.multiTimeframe.h1ZonesCount ?? 0} · {newsNote}
+                  {sr?.protectionFilters.nonRangingMarketBlocked ? ' · Bloq. tendência' : ''}
+                  {sr?.protectionFilters.regionBrokenBlocked ? ' · Região rompida' : ''}
+                  {sr?.protectionFilters.fourthTouchBlocked ? ' · Bloq. 4º toque' : ''}
+                  {sr?.protectionFilters.thirdTouchExpiredBlocked ? ' · 3º toque expirado' : ''}
+                  {sr?.protectionFilters.uncertainTouchCountBlocked ? ' · Contagem incerta' : ''}
+                  {sr?.protectionFilters.postBreakoutLossBlocked ? ' · Quarentena rompimento' : ''}
+                </span>
+              </div>
+            </section>
+          );
+        })()}
+
+        {/* OS 5 MOTORES PRINCIPAIS AUTÓNOMOS (COM RECURSOS AUXILIARES INTERNOS) */}
+        {!isForexMode && (() => {
+          const signals = activeBinaryAnalysis?.independentSignals ?? [];
+          const metricsMap = new Map(
+            (snapshot.strategyMetrics ?? [])
+              .filter((m) => isPrimaryStrategyId(m.strategyId))
+              .map((m) => [m.strategyId, m]),
+          );
+          return (
+            <section
+              aria-label="5 Estratégias Principais"
+              className="xl:col-span-12 guany-auto-panel rounded-xl p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--theme-border-muted)] pb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] flex items-center justify-center">
+                    <Zap className="w-4 h-4" style={{ color: theme.accentNeon }} aria-hidden="true" />
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display text-sm font-bold tracking-wide" style={{ color: theme.textAccent }}>
+                        Motores Principais · 5 Estratégias Autónomas
+                      </h2>
+                      <span className="text-[10px] font-mono font-bold text-[#00FF91]">
+                        AUTONOMIA TOTAL · SEM VOTAÇÃO CRUZADA
+                      </span>
+                    </div>
+                    <p className="text-xs text-[var(--theme-text-secondary)]">
+                      Apenas os 5 motores principais executam ordens independentes. Módulos auxiliares permanecem ativos internamente como recursos de conhecimento não bloqueantes.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 text-xs">
+                {PRIMARY_STRATEGY_IDS.map((strategyId) => {
+                  const sig = signals.find((s) => s.strategyId === strategyId);
+                  const metric = metricsMap.get(strategyId);
+                  const auxList = PRIMARY_STRATEGY_AUXILIARY_MAP[strategyId] ?? [];
+                  const direction = sig?.direction ?? 'HOLD';
+                  const score = sig?.score ?? 0;
+                  const authorized = Boolean(sig?.authorized && (direction === 'CALL' || direction === 'PUT'));
+                  const dirColor =
+                    direction === 'CALL'
+                      ? 'text-[#00FF91]'
+                      : direction === 'PUT'
+                        ? 'text-[#FF4655]'
+                        : 'text-[var(--theme-text-secondary)]';
+                  return (
+                    <div
+                      key={strategyId}
+                      className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 flex flex-col justify-between gap-2.5"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-bold text-[var(--theme-text-primary)] leading-snug">
+                            {PRIMARY_STRATEGY_LABELS[strategyId]}
                           </span>
-                        )}
+                          <span className={`font-mono text-[10px] font-bold shrink-0 ${authorized ? 'text-[#00FF91]' : 'text-[var(--theme-text-secondary)]'}`}>
+                            {authorized ? 'ATIVA' : 'AGUARDA'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between font-mono text-xs border-t border-[var(--theme-border-muted)] pt-1.5">
+                          <span className={`font-extrabold ${dirColor}`}>{direction}</span>
+                          <span className="tabular-nums text-[var(--theme-text-primary)] font-semibold">{score}/100</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--theme-text-secondary)] line-clamp-2" title={sig?.rationale}>
+                          {sig?.rationale ?? 'A aguardar fechamento de vela para análise.'}
+                        </p>
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
 
-              {/* Color Counts & Minority */}
-              <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 space-y-2">
-                <span className="text-[10px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider block">
-                  Contagem & Minoria Apurada
-                </span>
-                <div className="grid grid-cols-3 gap-1.5 pt-1 text-center">
-                  <div className="rounded bg-[#00FF91]/10 border border-[#00FF91]/20 py-1 text-[#00FF91]">
-                    <span className="block text-[9px]">Verdes</span>
-                    <span className="text-sm font-black">{mhiSnapshot?.greenCount ?? 0}</span>
-                  </div>
-                  <div className="rounded bg-[#FF4655]/10 border border-[#FF4655]/20 py-1 text-[#FF4655]">
-                    <span className="block text-[9px]">Vermelhas</span>
-                    <span className="text-sm font-black">{mhiSnapshot?.redCount ?? 0}</span>
-                  </div>
-                  <div className="rounded bg-[var(--theme-bg-elevated)] border border-[var(--theme-border-muted)] py-1 text-[var(--theme-text-secondary)]">
-                    <span className="block text-[9px]">Neutras</span>
-                    <span className="text-sm font-black">{mhiSnapshot?.neutralCount ?? 0}</span>
-                  </div>
-                </div>
-                <div className="text-[11px] text-center pt-0.5">
-                  <span className="text-[var(--theme-text-secondary)]">Minoria: </span>
-                  <span
-                    className={`font-bold ${
-                      mhiSnapshot?.minorityColor === 'VERDE'
-                        ? 'text-[#00FF91]'
-                        : mhiSnapshot?.minorityColor === 'VERMELHA'
-                          ? 'text-[#FF4655]'
-                          : 'text-[#F5C451]'
-                    }`}
-                  >
-                    {mhiSnapshot?.minorityColor || 'NENHUMA / EMPATE (HOLD)'}
-                  </span>
-                </div>
+                      <div className="space-y-1.5 border-t border-[var(--theme-border-muted)] pt-2">
+                        <div className="flex items-center justify-between font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+                          <span>Histórico: {metric ? `${metric.wins}V/${metric.losses}D` : '0V/0D'}</span>
+                          <span className="font-semibold text-[var(--theme-text-primary)]">
+                            {metric && metric.winRatePercent !== null ? `${metric.winRatePercent.toFixed(1)}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[var(--theme-text-secondary)] leading-tight">
+                          <span className="font-semibold text-[var(--theme-text-primary)]">Auxiliares: </span>
+                          {auxList.slice(0, 4).join(', ')}
+                          {auxList.length > 4 ? ` +${auxList.length - 4}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-
-              {/* Telemetry Aberto vs OTC */}
-              <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 space-y-2">
-                <span className="text-[10px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider block">
-                  Mercado Aberto vs OTC
-                </span>
-                <div className="space-y-1.5 pt-1 text-[11px]">
-                  <div className="flex justify-between items-center">
-                    <span className="text-[#00FF91] font-semibold">Mercado Aberto:</span>
-                    <span className="font-bold tabular-nums text-[var(--theme-text-primary)]">
-                      {mhiStats?.byMarketCategory?.OPEN_MARKET?.winRatePercent !== undefined &&
-                      mhiStats.byMarketCategory.OPEN_MARKET.winRatePercent !== null
-                        ? `${mhiStats.byMarketCategory.OPEN_MARKET.winRatePercent.toFixed(1)}% (${mhiStats.byMarketCategory.OPEN_MARKET.wins}V/${mhiStats.byMarketCategory.OPEN_MARKET.losses}D)`
-                        : 'Sem registos'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-[#F5C451] font-semibold">Mercado OTC:</span>
-                    <span className="font-bold tabular-nums text-[var(--theme-text-primary)]">
-                      {mhiStats?.byMarketCategory?.OTC?.winRatePercent !== undefined &&
-                      mhiStats.byMarketCategory.OTC.winRatePercent !== null
-                        ? `${mhiStats.byMarketCategory.OTC.winRatePercent.toFixed(1)}% (${mhiStats.byMarketCategory.OTC.wins}V/${mhiStats.byMarketCategory.OTC.losses}D)`
-                        : 'Sem registos'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* MHI Execution & Rule status */}
-              <div className="rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] p-3 space-y-2">
-                <span className="text-[10px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider block">
-                  Regra Operacional & Autonomia
-                </span>
-                <div className="space-y-1 pt-1 text-[11px]">
-                  <div className="flex justify-between items-center">
-                    <span className="text-[var(--theme-text-secondary)]">Timeframe Obrigatório:</span>
-                    <span className="font-bold text-[var(--theme-text-primary)]">M1 (1 minuto)</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-[var(--theme-text-secondary)]">Janela de Entrada:</span>
-                    <span className="font-bold text-[var(--theme-text-primary)]">1ª vela (:00 a :48s)</span>
-                  </div>
-                  <div className="flex justify-between items-center">
-                    <span className="text-[var(--theme-text-secondary)]">Gale MHI:</span>
-                    <span className="font-bold text-[#F5C451]">Desligado (ou máx 2 níveis)</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
+            </section>
+          );
+        })()}
 
         {/* CATALOGAÇÃO AUTOMÁTICA (MERCADO ABERTO VS OTC) */}
         <section

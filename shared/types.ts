@@ -1,4 +1,11 @@
-export type BrokerId = 'IQ_OPTION' | 'EXNOVA' | 'POLARIUM' | 'QUOTEX' | 'BULLEX' | 'POCKET_OPTION';
+export type BrokerId =
+  | 'IQ_OPTION'
+  | 'EXNOVA'
+  | 'POLARIUM'
+  | 'QUOTEX'
+  | 'BULLEX'
+  | 'POCKET_OPTION'
+  | 'DERIV';
 export type AccountMode = 'PRACTICE' | 'REAL' | 'TOURNAMENT';
 export type MarketType = 'BINARY' | 'FOREX';
 export type TradingEngineMode = MarketType;
@@ -36,6 +43,19 @@ export interface ExecutionTransitionLog {
   detail: string;
 }
 
+export type ExecutionStopCause =
+  | 'USER_STOP'
+  | 'USER_PAUSE'
+  | 'TAKE_PROFIT'
+  | 'STOP_LOSS'
+  | 'CONSECUTIVE_LOSSES'
+  | 'MAX_TRADES'
+  | 'CONNECTION_LOSS'
+  | 'FINANCIAL_DATA_INVALID'
+  | 'INTERNAL_ERROR'
+  | 'BROKER_ERROR'
+  | 'EMERGENCY_STOP';
+
 export interface ExecutionManagerSnapshot {
   selectedMarket: MarketType;
   activeMotor: ExecutionMotorName;
@@ -44,6 +64,7 @@ export interface ExecutionManagerSnapshot {
   startedAt: number | null;
   updatedAt: number;
   lastError: string | null;
+  stopCause?: ExecutionStopCause | null;
   emergencyActive: boolean;
   openTradesCount: number;
   openForexPositionsCount: number;
@@ -140,8 +161,135 @@ export type StrategyId =
   | 'SMC_ESTRUTURA_LIQUIDEZ'
   | 'ROMPIMENTO_RETESTE'
   | 'TENDENCIA_CONFIRMACAO'
-  | 'WYCKOFF';
+  | 'WYCKOFF'
+  | 'PULLBACK'
+  | 'SUPORTE_RESISTENCIA';
 export type ConcreteStrategyId = Exclude<StrategyId, 'AUTO'>;
+
+/**
+ * Os únicos 5 motores principais do GUANY IQ BOT.
+ * Os demais módulos permanecem preservados como recursos auxiliares de análise/conhecimento.
+ */
+export type PrimaryStrategyId =
+  | 'SUPORTE_RESISTENCIA'
+  | 'LOGICA_DO_PRECO'
+  | 'PULLBACK'
+  | 'VELAS_DE_FORCA'
+  | 'DETECTOR_FRAQUEZA';
+
+export const PRIMARY_STRATEGY_IDS: readonly PrimaryStrategyId[] = [
+  'SUPORTE_RESISTENCIA',
+  'LOGICA_DO_PRECO',
+  'PULLBACK',
+  'VELAS_DE_FORCA',
+  'DETECTOR_FRAQUEZA',
+] as const;
+
+export const PRIMARY_STRATEGY_LABELS: Record<PrimaryStrategyId, string> = {
+  SUPORTE_RESISTENCIA: 'Suporte e Resistência',
+  LOGICA_DO_PRECO: 'A Lógica do Preço',
+  PULLBACK: 'Pullback',
+  VELAS_DE_FORCA: 'Velas de Força',
+  DETECTOR_FRAQUEZA: 'Detector de Fraqueza',
+};
+
+/**
+ * Módulos auxiliares preservados (não executam nem aparecem como estratégias principais independentes).
+ */
+export const AUXILIARY_MODULE_IDS: readonly ConcreteStrategyId[] = [
+  'MHI',
+  'PRIMEIRO_REGISTO',
+  'DUPLA_POSICAO',
+  'VELA_DE_COMANDO',
+  'FINAL_DE_TAXA',
+  'ANTI_LOSS_FLOW',
+  'TERCEIRA_VELA',
+  'CONEXAO_LOTES',
+  'CONTEXTO_GRAFICO',
+  'TRAVAMENTO_PAVIO',
+  'REGIOES_DEFESA',
+  'ESPACO_LIVRE',
+  'PADROES_REPETITIVOS',
+] as const;
+
+/**
+ * Organização funcional dos módulos auxiliares em cada estratégia principal.
+ * Referência não obrigatória: módulos auxiliares enriquecem o contexto sem bloquear entradas válidas.
+ */
+export const PRIMARY_STRATEGY_AUXILIARY_MAP: Record<PrimaryStrategyId, readonly string[]> = {
+  LOGICA_DO_PRECO: [
+    'Vela de Comando',
+    'Final de Taxa',
+    'Primeiro Registo',
+    'Dupla Posição',
+    'Continuação na Terceira Vela',
+    'Conexão de Lotes',
+    'Contexto Geral',
+    'Travamento de Pavio',
+    'Regiões de Defesa',
+    'Espaço Livre',
+    'Padrões Repetitivos',
+    'MHI',
+    'Anti Loss Flow',
+  ],
+  SUPORTE_RESISTENCIA: [
+    'Regiões de Defesa',
+    'Rejeições',
+    'Rompimentos',
+    'Retestes',
+  ],
+  PULLBACK: [
+    'Continuação na Terceira Vela',
+    'Primeiro Registo',
+    'Identificação de retrações',
+  ],
+  VELAS_DE_FORCA: [
+    'Vela de Comando',
+    'Identificação de impulso',
+    'Força compradora e vendedora',
+  ],
+  DETECTOR_FRAQUEZA: [
+    'Travamento de Pavio',
+    'Final de Taxa',
+    'Perda de força',
+    'Sinais de exaustão',
+  ],
+};
+
+/**
+ * Associação histórica para preservar o conhecimento já aprendido em registos antigos
+ * sem perder dados nem exibir módulos auxiliares como motores principais independentes.
+ */
+export const LEGACY_AUXILIARY_TO_PRIMARY_MAP: Partial<Record<ConcreteStrategyId, PrimaryStrategyId>> = {
+  PRICE_ACTION: 'LOGICA_DO_PRECO',
+  MHI: 'LOGICA_DO_PRECO',
+  PRIMEIRO_REGISTO: 'LOGICA_DO_PRECO',
+  DUPLA_POSICAO: 'LOGICA_DO_PRECO',
+  VELA_DE_COMANDO: 'VELAS_DE_FORCA',
+  FINAL_DE_TAXA: 'DETECTOR_FRAQUEZA',
+  ANTI_LOSS_FLOW: 'LOGICA_DO_PRECO',
+  TERCEIRA_VELA: 'PULLBACK',
+  CONEXAO_LOTES: 'LOGICA_DO_PRECO',
+  CONTEXTO_GRAFICO: 'LOGICA_DO_PRECO',
+  TRAVAMENTO_PAVIO: 'DETECTOR_FRAQUEZA',
+  REGIOES_DEFESA: 'SUPORTE_RESISTENCIA',
+  ESPACO_LIVRE: 'LOGICA_DO_PRECO',
+  PADROES_REPETITIVOS: 'LOGICA_DO_PRECO',
+};
+
+export function isPrimaryStrategyId(id: string | null | undefined): id is PrimaryStrategyId {
+  return (
+    typeof id === 'string' &&
+    (PRIMARY_STRATEGY_IDS as readonly string[]).includes(id)
+  );
+}
+
+export function resolvePrimaryStrategyId(id: string | null | undefined): PrimaryStrategyId | null {
+  if (!id) return null;
+  if (isPrimaryStrategyId(id)) return id;
+  return LEGACY_AUXILIARY_TO_PRIMARY_MAP[id as ConcreteStrategyId] ?? null;
+}
+
 export type ExecutionStage =
   | 'SINAL_IDENTIFICADO'
   | 'AGUARDANDO_ENVIO'
@@ -158,7 +306,7 @@ export type MarketModality = 'turbo' | 'binary' | 'digital' | 'forex';
 export interface AssetMarketInfo {
   id: number;
   name: string;
-  category: 'FOREX' | 'OTC' | 'CRYPTO' | 'COMMODITIES';
+  category: 'FOREX' | 'OTC' | 'CRYPTO' | 'COMMODITIES' | 'INDICES' | 'STOCKS';
   isOpen: boolean;
   payoutPercent: number | null;
   optionType: 'turbo' | 'binary' | 'digital' | 'closed' | 'unknown';
@@ -232,23 +380,44 @@ export interface Candle {
   volume: number;
 }
 
+export interface MovingAveragesItemSnapshot {
+  value: number;
+  direction: 'ALTA' | 'BAIXA' | 'LATERAL';
+  slope: number;
+}
+
+export interface MovingAveragesSnapshot {
+  ema9: MovingAveragesItemSnapshot;
+  ema21: MovingAveragesItemSnapshot;
+  ema50: MovingAveragesItemSnapshot;
+  ema100: MovingAveragesItemSnapshot;
+  ema200: MovingAveragesItemSnapshot;
+  sma20: MovingAveragesItemSnapshot;
+  dominantTrend: 'ALTA' | 'BAIXA' | 'LATERAL';
+  alignment: 'ALINHADO_ALTA' | 'ALINHADO_BAIXA' | 'MISTO' | 'LATERAL';
+  lastCrossover: string;
+  slopeStatus: 'POSITIVA' | 'NEGATIVA' | 'NEUTRA';
+  state: 'ALTA' | 'BAIXA' | 'LATERAL';
+}
+
 export interface IndicatorSnapshot {
-  ema9: number;
-  ema21: number;
-  rsi14: number;
-  macdLine: number;
-  macdSignal: number;
-  macdHistogram: number;
-  bbUpper: number;
-  bbMiddle: number;
-  bbLower: number;
-  bbBandwidthPercent: number;
+  ema9?: number;
+  ema21?: number;
+  rsi14?: number;
+  macdLine?: number;
+  macdSignal?: number;
+  macdHistogram?: number;
+  bbUpper?: number;
+  bbMiddle?: number;
+  bbLower?: number;
+  bbBandwidthPercent?: number;
   atr14: number;
   supportLevel: number;
   resistanceLevel: number;
   trend: 'ALTA' | 'BAIXA' | 'LATERAL';
   structure: string;
   volatilityState: 'IDEAL' | 'BAIXA' | 'EXTREMA';
+  movingAverages?: MovingAveragesSnapshot;
 }
 
 export interface OrderBlockZone {
@@ -1066,6 +1235,133 @@ export interface LogicaDoPrecoSnapshot {
   expirationCompatible: boolean;
   timingNote: string;
   explanation: string;
+  contextWeaknessExhaustion?: ContextWeaknessExhaustionSnapshot;
+}
+
+export type ContextualDecisionClassification =
+  | 'CONTEXTO_FAVORAVEL'
+  | 'FRAQUEZA_IDENTIFICADA'
+  | 'EXAUSTAO_PROVAVEL'
+  | 'CONFIRMACAO_IDENTIFICADA'
+  | 'ESPAÇO_INSUFICIENTE'
+  | 'ESTRUTURA_INVALIDADA'
+  | 'NAO_ENTRAR';
+
+export interface ContextWeaknessExhaustionSnapshot {
+  classification: ContextualDecisionClassification;
+  classificationLabel: string;
+  marketCategory: MarketCategory;
+  chartContext: {
+    trendStructure: 'HH_HL' | 'LH_LL' | 'LATERAL' | 'MISTA';
+    dominantMovement: 'ALTA' | 'BAIXA' | 'EQUILIBRIO';
+    freeSpaceStatus: 'ESPAÇO_LIVRE' | 'ESPAÇO_INSUFICIENTE' | 'ZONA_PROXIMA';
+    freeSpaceRatioAtr: number;
+    nearestOpposingZonePrice: number | null;
+    isolatedSingleCandleRejected: boolean;
+    notes: string[];
+  };
+  weakness: {
+    detected: boolean;
+    side: 'COMPRA' | 'VENDA' | 'NENHUM';
+    decreasingBodyCount: number;
+    upperRejectionCount: number;
+    lowerRejectionCount: number;
+    failedContinuation: boolean;
+    postCommandShift: boolean;
+    reasons: string[];
+  };
+  exhaustion: {
+    probable: boolean;
+    side: 'COMPRA' | 'VENDA' | 'NENHUM';
+    consecutiveLegCount: number;
+    stretchedWithoutProgress: boolean;
+    reasons: string[];
+  };
+  confirmation: {
+    confirmed: boolean;
+    direction: 'CALL' | 'PUT' | 'NENHUM';
+    opposingPressure: boolean;
+    structureShift: boolean;
+    newPricePosition: boolean;
+    continuationAfterRejection: boolean;
+    reasons: string[];
+  };
+  doubleExtremity: {
+    detected: boolean;
+    pattern: 'FUNDO_DUPLO' | 'TOPO_DUPLO' | 'NENHUM';
+    stage:
+      | 'INATIVO'
+      | 'PRIMEIRO_EXTREMO'
+      | 'REACAO_AFASTAMENTO'
+      | 'RETORNO_TESTE'
+      | 'REJEICAO_ATUAL'
+      | 'CONFIRMACAO_ROMPIMENTO';
+    firstExtremityPrice: number | null;
+    reactionAwayAtr: number | null;
+    secondExtremityPrice: number | null;
+    rejectionConfirmed: boolean;
+    structureShiftConfirmed: boolean;
+    note: string;
+  };
+  validationStatus: 'EXPERIMENTAL' | 'VALIDATED';
+  summary: string;
+}
+
+export type ScannerAssetStatus =
+  | 'ANALISANDO'
+  | 'ANALISADO'
+  | 'OPORTUNIDADE'
+  | 'INDISPONIVEL_TEMP'
+  | 'FECHADO'
+  | 'COOLDOWN';
+
+export interface ScannerAssetRecord {
+  asset: string;
+  category: AssetMarketInfo['category'];
+  marketCategory: MarketCategory;
+  isOpen: boolean;
+  payoutPercent: number | null;
+  status: ScannerAssetStatus;
+  reason: string | null;
+  responsibleStrategy: string | null;
+  direction: TradeDirection | 'AGUARDAR' | null;
+  lastAnalyzedAt: number | null;
+  auxiliarySummary: string | null;
+  contextualLabel: string | null;
+}
+
+export interface ScannerTelemetrySnapshot {
+  scanningState: 'VARRENDO' | 'OCIOSO' | 'PAUSADO';
+  totalAssetsDetected: number;
+  openAvailableCount: number;
+  currentlyAnalyzingAsset: string | null;
+  currentlyAnalyzingBatch: string[];
+  scannedAssetsCount: number;
+  opportunitiesFoundCount: number;
+  temporarilyUnavailableCount: number;
+  lastAssetCatalogUpdatedAt: number | null;
+  lastScanCycleFinishedAt: number | null;
+  lastScanDurationMs: number | null;
+  categoryCounts: Record<string, { total: number; open: number }>;
+  opportunities: ScannerAssetRecord[];
+  temporarilyUnavailable: ScannerAssetRecord[];
+  analyzedAssets: ScannerAssetRecord[];
+}
+
+export interface MarketSeparatedStat {
+  marketCategory: MarketCategory;
+  asset: string;
+  timeframeSeconds: number;
+  strategyId: string;
+  indicatorOrPatternTag: string;
+  validationStatus: 'EXPERIMENTAL' | 'VALIDATED';
+  observationsCount: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
 }
 
 export interface KnowledgeConceptEntry {
@@ -1256,7 +1552,594 @@ export interface TradeSignalAnalysis {
   chartContextWickTrap?: ChartContextWickTrapAnalysis;
   lotForceDefense?: LotForceDefenseAnalysis;
   independentSignals?: IndependentStrategyAnalysis[];
+  majorityConfluence?: MajorityConfluenceSnapshot;
+  purePriceReading?: PurePriceReadingSnapshot;
+  supportResistance?: SupportResistanceSnapshot;
+  opportunityType?: EntryOpportunityType;
   diagnosticsSummary?: string;
+}
+
+export type SupportResistanceZoneType = 'SUPORTE' | 'RESISTENCIA';
+export type SupportResistanceOpportunityType = 'REVERSAO' | 'PULLBACK' | 'TERCEIRO_TOQUE' | 'RETRACAO' | 'NENHUMA';
+export type SupportResistanceConfirmationState = 'AGUARDANDO' | 'CONFIRMADA' | 'INVALIDADA';
+export type SupportResistanceTimeframeSource = 'M15' | 'H1' | 'M15+H1' | 'OPERACIONAL';
+export type SupportResistanceMarketCondition =
+  | 'LATERALIZADO'
+  | 'TENDENCIA_ALTA'
+  | 'TENDENCIA_BAIXA';
+export type SupportResistanceMarketContextClass =
+  | 'LATERALIZACAO'
+  | 'TENDENCIA_DE_ALTA'
+  | 'TENDENCIA_DE_BAIXA'
+  | 'TRANSICAO'
+  | 'VOLATILIDADE_ELEVADA'
+  | 'CONTEXTO_INDEFINIDO';
+export type SupportResistanceZoneHealthState =
+  | 'ZONA_FRESCA'
+  | 'PRIMEIRO_RETESTE'
+  | 'SEGUNDO_RETESTE'
+  | 'ZONA_EM_DESGASTE'
+  | 'ZONA_FRAGILIZADA'
+  | 'ZONA_ROMPIDA';
+export type SupportResistanceOtcPatternType =
+  | 'BATEU_VOLTOU_TESTOU'
+  | 'ESCADINHA_DESGASTE'
+  | 'DUPLA_REJEICAO'
+  | 'TREM_DE_VELAS'
+  | 'TRAVAMENTO_CORPO'
+  | 'APROXIMACAO_EM_V';
+export type SupportResistanceOtcCycleClass =
+  | 'REVERSAO_FREQUENTE'
+  | 'LATERALIZACAO'
+  | 'TENDENCIA_PROLONGADA'
+  | 'ROMPIMENTOS_SUCESSIVOS'
+  | 'FALSOS_ROMPIMENTOS'
+  | 'MUDANCA_DE_COMPORTAMENTO';
+export type SupportResistanceChecklistAnswer = 'SIM' | 'NAO' | 'INDEFINIDO';
+export type SupportResistanceDecisionClassification =
+  | 'CALL — REJEIÇÃO NO SUPORTE'
+  | 'PUT — REJEIÇÃO NA RESISTÊNCIA'
+  | 'CALL — PULLBACK APÓS ROMPIMENTO'
+  | 'PUT — PULLBACK APÓS ROMPIMENTO'
+  | 'POSSÍVEL ROMPIMENTO'
+  | 'ZONA EM DESGASTE'
+  | 'PRESSÃO DIRECIONAL'
+  | 'AGUARDAR CONFIRMAÇÃO'
+  | 'NÃO ENTRAR';
+export type SupportResistanceTradingSession =
+  | 'LONDRES'
+  | 'NOVA_IORQUE'
+  | 'LONDRES_NY'
+  | 'ASIA'
+  | 'FORA_SESSAO'
+  | 'OTC_CONTINUO';
+export type SupportResistanceTouchReaction = 'REJEICAO' | 'ROMPIMENTO' | 'NEUTRA' | 'PENDENTE';
+export type SupportResistanceTouchStage =
+  | 'SEM_TOQUE'
+  | 'PRIMEIRO_TOQUE'
+  | 'SEGUNDO_TOQUE'
+  | 'TERCEIRO_TOQUE'
+  | 'QUARTO_TOQUE_OU_MAIS';
+
+export interface SupportResistanceTouchEvent {
+  touchNumber: number;
+  startCandleIndex: number;
+  endCandleIndex: number;
+  startTime: number;
+  endTime: number;
+  candleCountInCluster: number;
+  distanceFromPreviousBars: number | null;
+  departureDistanceRatio?: number;
+  invasionDepthRatio?: number;
+  reactionIntensity?: number;
+  closedInsideZone?: boolean;
+  touchPrice: number;
+  reaction: SupportResistanceTouchReaction;
+  brokeOutByBody: boolean;
+}
+
+export interface SupportResistanceChewedStats {
+  visits: number;
+  intervalsBars: number[];
+  departureDistances: number[];
+  invasionDepths: number[];
+  reactionTrend: 'AUMENTANDO' | 'DIMINUINDO' | 'ESTAVEL';
+  closesInsideCount: number;
+  closesOutsideCount: number;
+  isChewed: boolean;
+}
+
+export interface SupportResistanceRejectionTrigger {
+  direction: 'CALL' | 'PUT';
+  approached: boolean;
+  wickRejected: boolean;
+  wickToBodyRatio: number;
+  wickRelativeToRecent: number;
+  closedOutsideZone: boolean;
+  noConvincingContinuation: boolean;
+  triggered: boolean;
+  summary: string;
+}
+
+export interface SupportResistanceIntracandleRetraction {
+  evaluated: boolean;
+  valid: boolean;
+  direction: 'CALL' | 'PUT' | null;
+  stretchedApproach: boolean;
+  intrabarRejectionRatio: number;
+  velocitySlowing: boolean;
+  structureValid: boolean;
+  reason: string;
+}
+
+export interface SupportResistancePressureInfo {
+  elephantCandleDetected: boolean;
+  elephantDirection: 'CALL' | 'PUT' | null;
+  consecutiveStrongBars: number;
+  consecutiveDirection: 'CALL' | 'PUT' | null;
+  directionalPressureActive: boolean;
+  breakoutPullbackWatch: boolean;
+  summary: string;
+}
+
+export interface SupportResistanceOtcPatternHit {
+  pattern: SupportResistanceOtcPatternType;
+  label: string;
+  evidence: string;
+  bias: 'REVERSAO' | 'CONTINUACAO' | 'CAUTELA';
+}
+
+export interface SupportResistanceOtcCycleWindow {
+  windowMinutes: 5 | 15 | 30 | 45;
+  barsEvaluated: number;
+  classification: SupportResistanceOtcCycleClass;
+  reversalRate: number;
+  breakoutCount: number;
+  falseBreakoutCount: number;
+  sufficientData: boolean;
+}
+
+export interface SupportResistanceChecklist3 {
+  respeitandoZonasAnteriores: SupportResistanceChecklistAnswer;
+  chegadaComFraquezaOuRejeicao: SupportResistanceChecklistAnswer;
+  zonaComCondicoesDeDefesa: SupportResistanceChecklistAnswer;
+  summary: string;
+}
+
+export interface SupportResistanceZoneSnapshot {
+  zoneKey: string;
+  zoneType: SupportResistanceZoneType;
+  timeframeSource: SupportResistanceTimeframeSource;
+  timeframeSources?: string[];
+  regionLow: number;
+  regionHigh: number;
+  upperBound?: number;
+  lowerBound?: number;
+  zoneWidth?: number;
+  formedAt?: number;
+  centerPrice: number;
+  touches: number;
+  distinctTouches: number;
+  consecutiveTouches: number;
+  rejections: number;
+  breakouts: number;
+  pullbacks: number;
+  recencyHours: number;
+  qualityScore: number;
+  reactionIntensity?: number;
+  zoneHealthState?: SupportResistanceZoneHealthState;
+  chewedStats?: SupportResistanceChewedStats;
+  lastTouchTime: number;
+  lastTouchCandleIndex?: number;
+  lastBreakoutTime: number | null;
+  brokenDirection: 'ACIMA' | 'ABAIXO' | null;
+  coolingDownAfterBreakoutLoss: boolean;
+  touchDistancesBars: number[];
+  touchReactions: SupportResistanceTouchReaction[];
+  touchEvents: SupportResistanceTouchEvent[];
+  touchStage: SupportResistanceTouchStage;
+  touchCountUncertain: boolean;
+  activeTouchInProgress: boolean;
+  fourthTouchBreakoutObserved: boolean;
+  zigzagConfirmed?: boolean;
+}
+
+export interface SupportResistanceScoreBreakdown {
+  zoneQuality: number;
+  priorRejections: number;
+  recency: number;
+  wickQuality: number;
+  approachStrength: number;
+  rejectionConfirmation: number;
+  marketStructure: number;
+  freeSpace: number;
+  trendCompatibility: number;
+}
+
+export interface SupportResistanceProtectionFilters {
+  strongCounterTrendBlocked: boolean;
+  nonRangingMarketBlocked: boolean;
+  fourthTouchBlocked: boolean;
+  postBreakoutLossBlocked: boolean;
+  undefinedStructureBlocked: boolean;
+  regionBrokenBlocked: boolean;
+  thirdTouchExpiredBlocked: boolean;
+  uncertainTouchCountBlocked: boolean;
+  highImpactNewsStatus: 'OK' | 'BLOQUEADO' | 'SEM_FONTE_CONFIAVEL';
+}
+
+export interface SupportResistanceLearningBreakdown {
+  thirdTouch: {
+    totalTrades: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    winRatePercent: number | null;
+  };
+  fourthTouch: {
+    totalObservations: number;
+    breakoutsConfirmed: number;
+    heldCount: number;
+    breakoutRatePercent: number | null;
+  };
+}
+
+export interface SupportResistanceSnapshot {
+  strategyId: 'SUPORTE_RESISTENCIA';
+  strategyName: 'Suporte e Resistência';
+  asset: string;
+  marketCategory?: MarketCategory;
+  tradingSession?: SupportResistanceTradingSession;
+  otcObservationWindowMinutes?: number;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  marketCondition: SupportResistanceMarketCondition;
+  marketConditionLabel: string;
+  marketContextClass?: SupportResistanceMarketContextClass;
+  zoneType: SupportResistanceZoneType | null;
+  activeZone: SupportResistanceZoneSnapshot | null;
+  zones: SupportResistanceZoneSnapshot[];
+  opportunityType: SupportResistanceOpportunityType;
+  entryMode: EntryOpportunityType | null;
+  recommendedEntryMode?: EntryOpportunityType;
+  confirmation: SupportResistanceConfirmationState;
+  direction: MajorityDirection;
+  decisionClassification?: SupportResistanceDecisionClassification;
+  decisionEvidence?: string[];
+  validationStatus?: 'EXPERIMENTAL' | 'VALIDATED';
+  rejectionTrigger?: SupportResistanceRejectionTrigger | null;
+  intracandleRetraction?: SupportResistanceIntracandleRetraction;
+  pressureInfo?: SupportResistancePressureInfo;
+  otcPatternsDetected?: SupportResistanceOtcPatternHit[];
+  otcCycles?: SupportResistanceOtcCycleWindow[];
+  otcCycleChangeDetected?: boolean;
+  checklist3Questions?: SupportResistanceChecklist3;
+  score: number;
+  authorized: boolean;
+  reason: string;
+  blockingReasons: string[];
+  complementaryCandleNote: string | null;
+  optionalZigZagPoints: number;
+  protectionFilters: SupportResistanceProtectionFilters;
+  scoreBreakdown: SupportResistanceScoreBreakdown;
+  multiTimeframe: {
+    h1ZonesCount: number;
+    m15ZonesCount: number;
+    operationalZonesCount: number;
+    h1Loaded: boolean;
+    m15Loaded: boolean;
+  };
+  closedCandleTime: number;
+  timestamp: number;
+}
+
+export type PureCandleClass =
+  | 'VELA_FORCA_ALTA'
+  | 'VELA_FORCA_BAIXA'
+  | 'REJEICAO_COMPRADORA'
+  | 'REJEICAO_VENDEDORA'
+  | 'INDECISAO_DOJI'
+  | 'EQUILIBRIO';
+
+export type PureMarketStructure =
+  | 'TENDENCIA_ALTA'
+  | 'TENDENCIA_BAIXA'
+  | 'CONSOLIDACAO'
+  | 'INDEFINICAO';
+
+export interface PurePriceEvidencePillar {
+  key:
+    | 'estrutura'
+    | 'padrao'
+    | 'confirmacao'
+    | 'regiao_entrada'
+    | 'espaco_livre'
+    | 'contexto_velas'
+    | 'historico_validado'
+    | 'concordancia_estrategias';
+  label: string;
+  score: number;
+  maxScore: number;
+  detail: string;
+}
+
+export interface TraderQuestionsAnswers {
+  q1WhatPriceDoing: string;
+  q2CurrentStructure: string;
+  q3TrendOrConsolidation: string;
+  q4DevelopingPattern: string;
+  q5StrategyRecognized: string;
+  q6ProbableDirection: MajorityDirection;
+  q7WhatConfirmsEntry: string;
+  q8WhatInvalidatesEntry: string;
+  q9CorrectEntryTiming: string;
+}
+
+export interface PurePriceReadingSnapshot {
+  asset: string;
+  timeframeSeconds: number;
+  candleTime: number;
+  dataFresh: boolean;
+  ohlc: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    range: number;
+    body: number;
+    upperWick: number;
+    lowerWick: number;
+    bodyPercent: number;
+    upperWickPercent: number;
+    lowerWickPercent: number;
+    bodyToWickRatio: number;
+  };
+  candleClass: PureCandleClass;
+  candleClassLabel: string;
+  sequenceSummary: string;
+  structure: PureMarketStructure;
+  structureLabel: string;
+  structureDetail: string;
+  behaviorShift: string;
+  breakoutState: 'ROMPIMENTO_ALTA' | 'ROMPIMENTO_BAIXA' | 'FALSO_ROMPIMENTO' | 'NENHUM';
+  pullbackState: 'PULLBACK_ALTA' | 'PULLBACK_BAIXA' | 'NENHUM';
+  defenseAbove: number | null;
+  defenseBelow: number | null;
+  freeSpaceUpPercent: number;
+  freeSpaceDownPercent: number;
+  direction: MajorityDirection;
+  patternIdentified: string;
+  responsibleStrategy: string | null;
+  evidences: string[];
+  invalidations: string[];
+  evidenceScore: number;
+  evidenceScoreDisclaimer: string;
+  evidencePillars: PurePriceEvidencePillar[];
+  traderAnswers: TraderQuestionsAnswers;
+  timestamp: number;
+}
+
+export type TradingKnowledgeCategory =
+  | 'ENSINAMENTO'
+  | 'EXEMPLO'
+  | 'OPERACAO_VENCEDORA'
+  | 'OPERACAO_PERDEDORA'
+  | 'OPERACAO_REJEITADA'
+  | 'OPORTUNIDADE_NAO_ENTRADA'
+  | 'COMPORTAMENTO_REPETITIVO'
+  | 'COMBINACAO_NATURAL';
+
+export interface TradingKnowledgeEntry {
+  id: string;
+  category: TradingKnowledgeCategory;
+  strategyId: ConcreteStrategyId | 'GERAL';
+  asset: string;
+  timeframeSeconds: number;
+  context: string;
+  title: string;
+  content: string;
+  direction?: MajorityDirection | null;
+  outcome?: 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'NOT_EXECUTED' | null;
+  tradeId?: string | null;
+  source: 'USER' | 'SYSTEM_CONFIRMED';
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type MajorityDirection = 'CALL' | 'PUT' | 'HOLD';
+
+export type MovingAverageVoteId =
+  | 'EMA_9'
+  | 'EMA_21'
+  | 'EMA_50'
+  | 'EMA_100'
+  | 'EMA_200'
+  | 'SMA_20';
+
+export interface MovingAverageVote {
+  id: MovingAverageVoteId;
+  label: string;
+  value: number;
+  priceRelation: 'ACIMA' | 'ABAIXO' | 'NA_MEDIA';
+  slopeDirection: 'ALTA' | 'BAIXA' | 'LATERAL';
+  vote: MajorityDirection;
+  valid: boolean;
+  reason: string;
+}
+
+export interface StrategyMajorityVote {
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  vote: MajorityDirection;
+  score: number;
+  authorized: boolean;
+  valid: boolean;
+  reason: string;
+}
+
+export interface MajorityConfluenceSnapshot {
+  callVotes: number;
+  putVotes: number;
+  holdCount: number;
+  invalidExcludedCount: number;
+  totalValidVotes: number;
+  strategyCallVotes: number;
+  strategyPutVotes: number;
+  strategyHoldCount: number;
+  maCallVotes: number;
+  maPutVotes: number;
+  maHoldCount: number;
+  majorityDirection: MajorityDirection;
+  majorityLabel: string;
+  marginVotes: number;
+  hasClearMajority: boolean;
+  finalScore: number;
+  scoreDisclaimer: string;
+  authorized: boolean;
+  decisionReason: string;
+  criticalBlockers: string[];
+  contraryCriteria: string[];
+  agreeingStrategyIds: ConcreteStrategyId[];
+  contraryStrategyIds: ConcreteStrategyId[];
+  strategyVotes: StrategyMajorityVote[];
+  movingAverageVotes: MovingAverageVote[];
+  evidencePillars?: PurePriceEvidencePillar[];
+  strategyOnly?: boolean;
+  leadStrategyId: ConcreteStrategyId | null;
+  leadStrategyName: string | null;
+  asset: string;
+  timeframeSeconds: number;
+  candleTime: number;
+  dataFresh: boolean;
+  timestamp: number;
+}
+
+export interface MajorityStatBucket {
+  key: string;
+  label: string;
+  settled: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
+}
+
+export interface MajorityVoteLearningStats {
+  totalRecorded: number;
+  settledTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number | null;
+  netProfit: number;
+  byDirection: MajorityStatBucket[];
+  byAsset: MajorityStatBucket[];
+  byTimeframe: MajorityStatBucket[];
+  topCombinations: MajorityStatBucket[];
+  toleratedContraryStats: MajorityStatBucket[];
+  recentOutcomes: Array<{
+    id: string;
+    asset: string;
+    timeframeSeconds: number;
+    majorityDirection: MajorityDirection;
+    callVotes: number;
+    putVotes: number;
+    holdCount: number;
+    finalScore: number;
+    contraryCount: number;
+    authorized: boolean;
+    outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'NOT_EXECUTED';
+    profit: number;
+    createdAt: number;
+  }>;
+}
+
+export type EntryOpportunityType = 'PROXIMA_VELA' | 'VELA_ATUAL';
+
+export type EntryTimingState =
+  | 'ANALISE_IDENTIFICADA'
+  | 'PREPARANDO_PROXIMA_VELA'
+  | 'AGUARDANDO_RECUO'
+  | 'ZONA_ENTRADA_IDENTIFICADA'
+  | 'ENTRADA_VALIDADA'
+  | 'ORDEM_ENVIADA'
+  | 'OPERACAO_CONFIRMADA'
+  | 'SINAL_INVALIDADO'
+  | 'TEMPO_ENTRADA_ESGOTADO';
+
+export interface EntryZoneCalculation {
+  openPrice: number;
+  idealMin: number;
+  idealMax: number;
+  margin: number;
+  maxDistance: number;
+  recentAmplitude: number;
+  currentCandleRange: number;
+  structureFloor: number | null;
+  structureCeiling: number | null;
+  inZone: boolean;
+  tooFar: boolean;
+  structureBroken: boolean;
+  continuationConfirmed: boolean;
+  reason: string;
+}
+
+export interface TimedEntrySignal {
+  signalId: string;
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  asset: string;
+  direction: TradeDirection;
+  timeframeSeconds: number;
+  referenceCandleTime: number;
+  candleOpenTime: number;
+  opportunityType: EntryOpportunityType;
+  candleOpenPrice: number;
+  identifiedAt: number;
+  expiresAt: number;
+  invalidationConditions: string[];
+  score: number;
+  rationale: string;
+}
+
+export interface EntryTimingOpportunitySnapshot {
+  signalId: string;
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  asset: string;
+  direction: TradeDirection;
+  timeframeSeconds: number;
+  opportunityType: EntryOpportunityType;
+  referenceCandleTime: number;
+  candleOpenTime: number;
+  candleOpenPrice: number;
+  currentPrice: number;
+  idealZoneMin: number;
+  idealZoneMax: number;
+  margin: number;
+  maxDistance: number;
+  remainingWindowMs: number;
+  windowMaxMs: number;
+  identifiedAt: number;
+  expiresAt: number;
+  state: EntryTimingState;
+  statusLabel: string;
+  detail: string;
+  executedAt: number | null;
+  executedPrice: number | null;
+  brokerOrderId: string | null;
+  executedAtOpenMatch: boolean | null;
+  delayMs: number | null;
+  updatedAt: number;
+}
+
+export interface EntryTimingSnapshot {
+  active: EntryTimingOpportunitySnapshot[];
+  recent: EntryTimingOpportunitySnapshot[];
+  serverClockMs: number;
+  nextCandleLeadMs: number;
+  currentCandleWindowMs: number;
 }
 
 export interface IndependentStrategyAnalysis {
@@ -1268,6 +2151,7 @@ export interface IndependentStrategyAnalysis {
   direction: 'CALL' | 'PUT' | 'HOLD';
   score: number; // 0 to 100 dynamic
   authorized: boolean; // score > 85 && operational rules satisfied
+  opportunityType?: EntryOpportunityType;
   rejectionReason?: string;
   rationale: string;
   details?: Record<string, unknown>;
@@ -1280,6 +2164,8 @@ export interface CentralManagerDecision {
   selectedSignal: IndependentStrategyAnalysis | null;
   conflictingSignals: IndependentStrategyAnalysis[];
   allSignals: IndependentStrategyAnalysis[];
+  majorityConfluence?: MajorityConfluenceSnapshot;
+  decisionSource?: 'MAIORIA_CONFLUENCIAS' | 'ESTRATEGIA_INDEPENDENTE';
   reason: string;
   timestamp: number;
 }
@@ -1372,9 +2258,55 @@ export interface CatalogStrategySummary {
   lastSeenAt: number;
 }
 
+export interface BrokerCapabilities {
+  supportsOpenPositionQuery: boolean;
+  supportsClosedHistoryQuery: boolean;
+  supportsOrderLookup: boolean;
+  supportsForexCfd: boolean;
+  syncNote: string;
+}
+
+export interface TradeConfigSnapshot {
+  broker: BrokerId;
+  accountMode: AccountMode;
+  market: MarketType;
+  assetSelectionMode: AssetSelectionMode;
+  selectedAssets: string[];
+  allowedMarketCategories: AllowedMarketFilter;
+  preferredStrategy: StrategyId;
+  enabledStrategies: ConcreteStrategyId[];
+  stakeAmount: number;
+  stakeApplied?: number;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  dailyProfitTarget: number;
+  dailyLossLimit: number;
+  maxConcurrentTrades: number;
+  maxDailyTrades: number;
+  maxConsecutiveLosses: number;
+  maxExposureAmount?: number;
+  galeEnabled: boolean;
+  galeMaxLevels: number;
+  galeMultiplier: number;
+  galeLevelApplied: number;
+  capturedAt: number;
+}
+
+export interface TradeSyncEvent {
+  timestamp: number;
+  source: SyncSource;
+  fromStatus?: TradeStatus | null;
+  toStatus: TradeStatus;
+  executionState?: TradeExecutionState;
+  brokerOrderId?: string | null;
+  brokerPositionId?: string | null;
+  note: string;
+}
+
 export interface TradeRecord {
   id: string;
   signalId?: string | null;
+  broker?: BrokerId | null;
   brokerOrderId: string | null;
   brokerPositionId?: string | null;
   clientOrderKey?: string | null;
@@ -1405,14 +2337,26 @@ export interface TradeRecord {
   timeframeSeconds?: number | null;
   strategyId?: string | null;
   strategyName?: string | null;
+  configSnapshot?: TradeConfigSnapshot | null;
+  syncHistory?: TradeSyncEvent[];
+  reconciliationStatus?: ReconciliationStatus | null;
+  entryOpportunityType?: EntryOpportunityType | null;
+  targetCandleOpenTime?: number | null;
+  targetCandleOpenPrice?: number | null;
+  executedAtPrice?: number | null;
+  entryTimingState?: EntryTimingState | null;
+  majorityDecisionId?: string | null;
   openedAt: number; // ms
   closedAt: number | null; // ms
 }
+
+export type ReconciliationStatus = 'CONFIRMED' | 'UNCONFIRMED' | 'PENDING';
 
 export type SyncSource =
   | 'IQ_OPTION_WS'
   | 'IQ_OPTION_REST'
   | 'QUOTEX_WS'
+  | 'DERIV_WS'
   | 'RECONCILIATION'
   | 'ENGINE_RUNTIME'
   | 'LOCAL_CACHE';
@@ -1517,6 +2461,7 @@ export interface SyncStatus {
   reconnectSyncPending?: boolean;
   entrySyncReady?: boolean;
   entryBlockReason?: string | null;
+  brokerCapabilities?: BrokerCapabilities;
 }
 
 export interface AnalysisHistoryItem {
@@ -1656,6 +2601,7 @@ export interface BotConfig {
   tradingMode?: TradingEngineMode;
   assetSelectionMode?: AssetSelectionMode;
   preferredStrategy?: StrategyId;
+  enabledStrategies?: ConcreteStrategyId[];
   allowedMarketCategories?: AllowedMarketFilter;
   minPayoutPercent?: number;
   allowDigitalFallback?: boolean;
@@ -1771,6 +2717,7 @@ export interface BotDiagnostics {
   mhiStatus?: MhiSnapshot | null;
   pairDiagnostics: PairDiagnosticEntry[];
   recentLifecycle: ExecutionLifecycleRecord[];
+  scannerTelemetry?: ScannerTelemetrySnapshot;
 }
 
 export interface OperationalMemoryEntry {
@@ -1962,6 +2909,8 @@ export interface RiskStats {
   pausedByConsecutiveLosses?: boolean;
   consecutiveLossPauseReason?: string | null;
   criticalIntegrityError?: string | null;
+  financialDataInvalid?: boolean;
+  financialDataInvalidReason?: string | null;
   openTradesCount: number;
   dailyLossRemaining: number;
   dailyProfitRemaining: number;
@@ -2300,12 +3249,12 @@ export interface InternalEngineStatus {
   authorizedSignalId?: string | null;
   regime: MarketRegimeType;
   trendVote: IndicatorFamilyVote;
-  adx14: number;
-  adxClassification: 'FRACA' | 'INTERMEDIA' | 'FORTE';
-  rsi14: number;
-  stochK: number;
-  stochD: number;
-  macdVote: IndicatorFamilyVote;
+  adx14?: number;
+  adxClassification?: 'FRACA' | 'INTERMEDIA' | 'FORTE';
+  rsi14?: number;
+  stochK?: number;
+  stochD?: number;
+  macdVote?: IndicatorFamilyVote;
   volatilityLabel: string;
   volatilityAcceptable: boolean;
   agreedFamiliesCount: number;
@@ -2396,6 +3345,510 @@ export interface SessionSnapshot {
   syncEventId?: string;
   syncSource?: SyncSource;
   syncUpdatedAt?: number;
+  brokerCapabilities?: BrokerCapabilities;
+  totalTradesCount?: number;
+  entryTiming?: EntryTimingSnapshot;
+  majorityStats?: MajorityVoteLearningStats;
+  tradingKnowledge?: TradingKnowledgeEntry[];
+  scannerTelemetry?: ScannerTelemetrySnapshot;
+  marketSeparatedStats?: MarketSeparatedStat[];
   serverTimestamp: number;
   serverTimestampMs?: number;
 }
+
+// ============================================================
+// GUANY AI — CONTINUOUS LEARNING & PATTERN DISCOVERY SYSTEM
+// ============================================================
+
+export type AiPatternStatus = 'EXPERIMENTAL' | 'VALIDATED' | 'DEGRADING' | 'RETIRED';
+
+export type AiDataSplit = 'TRAIN' | 'VALIDATION';
+
+export type AiDecisionOutcome = 'AUTHORIZED' | 'REJECTED' | 'HOLD';
+
+export type AiEnvironment = 'REAL' | 'DEMO' | 'BACKTEST' | 'SIMULATION';
+
+export interface AiFeatureVector {
+  bodyRatio: number;
+  upperWickRatio: number;
+  lowerWickRatio: number;
+  directionNumeric: number; // -1, 0, 1
+  momentumSlope: number; // normalized -1..1
+  volatilityNorm: number; // 0..1
+  consecutiveSameColor: number; // 0..1 normalized (count / 6)
+  breakoutScore: number; // 0..1
+  fakeBreakoutFlag: number; // 0 or 1
+  rejectionScore: number; // 0..1
+  strengthLossScore: number; // 0..1
+  reversalScore: number; // 0..1
+  lateralizationScore: number; // 0..1
+  distToHighNorm: number; // 0..1
+  distToLowNorm: number; // 0..1
+  freeSpaceNorm: number; // 0..1
+  lotPresentScore: number; // 0..1
+  defenseProximityScore: number; // 0..1
+  hourBucket: number; // 0..1 (hourUtc / 23)
+  marketRegimeNumeric: number; // 0 = lateral, 0.5 = bearish, 1 = bullish
+}
+
+export interface AiObservationRecord {
+  id: string;
+  environment?: AiEnvironment;
+  asset: string;
+  marketCategory: MarketCategory;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  candleTime: number;
+  hourUtc: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  color: 'VERDE' | 'VERMELHA' | 'NEUTRA';
+  bodySize: number;
+  bodyRatio: number;
+  upperWickRatio: number;
+  lowerWickRatio: number;
+  sequenceTag: string;
+  velocity: number;
+  strengthLabel: string;
+  breakoutDetected: boolean;
+  fakeBreakoutDetected: boolean;
+  priceRejectionDetected: boolean;
+  continuationDetected: boolean;
+  strengthLossDetected: boolean;
+  reversalDetected: boolean;
+  lateralizationDetected: boolean;
+  prevHigh: number;
+  prevLow: number;
+  defenseRegion: string | null;
+  lotContext: string | null;
+  freeSpaceRatio: number;
+  volatility: number;
+  marketContext: string;
+  participatingStrategies: ConcreteStrategyId[];
+  potentialDirection: TradeDirection | 'HOLD';
+  decision: AiDecisionOutcome;
+  tradeId: string | null;
+  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'PENDING' | 'UNTRADED';
+  observedOutcome: 'WIN' | 'LOSS' | 'EQUAL' | null;
+  scenarioId: string | null;
+  similarityScore: number;
+  comboKey: string | null;
+  pullbackDetected?: boolean;
+  priceRegion?: string | null;
+  supportResistanceJson?: string | null;
+  rejectionReason?: string | null;
+  featureVector: AiFeatureVector;
+  dataSplit: AiDataSplit;
+  observedAt: number;
+}
+
+export interface AiScenarioRecord {
+  id: string;
+  environment?: AiEnvironment;
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  sequenceTag: string;
+  marketContext: string;
+  priceRegion?: string | null;
+  confirmations?: string[];
+  invalidations?: string[];
+  lastOutcome?: 'WIN' | 'LOSS' | 'EQUAL' | null;
+  observedAssets?: string[];
+  observedTimeframes?: number[];
+  knowledgeVersion?: number;
+  potentialDirection: TradeDirection | 'HOLD';
+  participatingStrategies: ConcreteStrategyId[];
+  centroidFeatures: AiFeatureVector;
+  sampleDifferences: string[];
+  status: AiPatternStatus;
+  occurrences: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  rejectedCount: number;
+  observedWins: number;
+  observedLosses: number;
+  winRatePercent: number;
+  observedWinRatePercent: number;
+  recentWinRatePercent: number;
+  trainWins: number;
+  trainTotal: number;
+  valWins: number;
+  valTotal: number;
+  cumulativeProfit: number;
+  statisticalConfidence: number; // Wilson lower bound 0..100
+  isDegrading: boolean;
+  discoveredByAi: boolean;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+export interface AiCombinationRecord {
+  id: string;
+  environment?: AiEnvironment;
+  strategyKey: string;
+  strategyIds: ConcreteStrategyId[];
+  strategyNames: string[];
+  direction: TradeDirection;
+  asset: string;
+  timeframeSeconds: number;
+  occurrences: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  observedWins: number;
+  observedLosses: number;
+  winRatePercent: number;
+  baselineMaxIndividualWinRate: number;
+  synergyDelta: number;
+  correlationWarning: boolean;
+  correlationNote: string | null;
+  cumulativeProfit: number;
+  statisticalConfidence: number;
+  status: AiPatternStatus;
+  lastSeenAt: number;
+}
+
+export interface AiStrategyInsightRecord {
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  totalObservations: number;
+  totalTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number;
+  recentWinRatePercent: number;
+  cumulativeProfit: number;
+  statisticalConfidence: number;
+  bestAssets: Array<{ asset: string; trades: number; winRate: number }>;
+  worstAssets: Array<{ asset: string; trades: number; winRate: number }>;
+  bestTimeframes: Array<{ timeframeSeconds: number; trades: number; winRate: number }>;
+  bestHoursUtc: Array<{ hourUtc: number; trades: number; winRate: number }>;
+  worstConditions: string[];
+  consistentPatterns: string[];
+  degradingPatterns: string[];
+  learnedRejectConditions: string[];
+  needsMoreObservations: boolean;
+  driftDetected: boolean;
+  sampleWarning: string | null;
+}
+
+export interface AiDecisionLogRecord {
+  id: string;
+  environment?: AiEnvironment;
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  direction: TradeDirection | 'HOLD';
+  technicalScore: number;
+  historicalWinRate: number | null;
+  statisticalConfidence: number;
+  sampleSize: number;
+  sampleStatus: 'INSUFICIENTE' | 'MODERADA' | 'CONFIAVEL';
+  similarityScore: number;
+  recognizedScenarioId: string | null;
+  recognizedComboKey: string | null;
+  participatingStrategies: ConcreteStrategyId[];
+  decision: AiDecisionOutcome;
+  reasons: string[];
+  historicalReference: string;
+  tradeId: string | null;
+  outcome: 'WIN' | 'LOSS' | 'EQUAL' | 'PENDING' | null;
+  createdAt: number;
+}
+
+export interface AiModelVersionRecord {
+  id: string;
+  environment?: AiEnvironment;
+  version: number;
+  source: 'ONLINE_LEARNING' | 'HISTORICAL_TRAINING' | 'ROLLBACK';
+  isActive: boolean;
+  trainSamples: number;
+  valSamples: number;
+  trainWinRate: number;
+  valWinRate: number;
+  recentWinRate: number;
+  driftDetected: boolean;
+  weights: Record<string, number>;
+  notes: string;
+  createdAt: number;
+}
+
+export type AiImaginedScenarioType =
+  | 'REJEICAO_REVERSAO'
+  | 'ROMPIMENTO_CONTINUACAO'
+  | 'FALSO_ROMPIMENTO_RETORNO'
+  | 'LATERALIZACAO';
+
+export type AiImaginedScenarioStatus = 'IMAGINADO' | 'CONFIRMADO' | 'INVALIDADO' | 'PARCIAL';
+
+export interface AiImaginedScenarioRecord {
+  id: string;
+  environment: AiEnvironment;
+  asset: string;
+  timeframeSeconds: number;
+  candleTime: number;
+  priceRegion: string | null;
+  scenarioType: AiImaginedScenarioType;
+  title: string;
+  predictedDirection: TradeDirection | 'HOLD';
+  evidences: string[];
+  confirmations: string[];
+  invalidations: string[];
+  matchedScenarioIds: string[];
+  historicalWinRate: number | null;
+  historicalOccurrences: number;
+  similarityScore: number;
+  isCertainty: false;
+  status: AiImaginedScenarioStatus;
+  actualDirection: TradeDirection | 'EQUAL' | null;
+  resolvedClose: number | null;
+  comparisonNote: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface AiLiveTradeTrackingRecord {
+  id: string;
+  environment: AiEnvironment;
+  tradeId: string;
+  asset: string;
+  timeframeSeconds: number;
+  durationMinutes: number;
+  strategyId: ConcreteStrategyId | null;
+  direction: TradeDirection;
+  entryPrice: number;
+  currentPrice: number | null;
+  maxFavorableExcursion: number;
+  maxAdverseExcursion: number;
+  stillValid: boolean;
+  entryConditions: string[];
+  invalidationConditions: string[];
+  checkpoints: Array<{ timestamp: number; price: number; delta: number; stillValid: boolean; note: string }>;
+  imaginedScenarioIds: string[];
+  scenarioId: string | null;
+  predictedThesis: string;
+  confirmedOutcome: 'WIN' | 'LOSS' | 'EQUAL' | null;
+  profit: number | null;
+  whatWorked: string[];
+  whatFailed: string[];
+  lessonSummary: string | null;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface AiStrategyMemoryRecord {
+  id: string;
+  strategyId: ConcreteStrategyId;
+  strategyName: string;
+  version: number;
+  totalObservations: number;
+  executedTrades: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePercent: number;
+  bestContexts: string[];
+  worstContexts: string[];
+  learnedLessons: string[];
+  confirmedRules: string[];
+  observedAssets: string[];
+  observedTimeframes: number[];
+  lastTradeOutcome: 'WIN' | 'LOSS' | 'EQUAL' | null;
+  lastUpdatedAt: number;
+}
+
+export interface AiKnowledgeVersionRecord {
+  id: string;
+  entityType: 'SCENARIO' | 'STRATEGY' | 'PATTERN' | 'MODEL' | 'BACKUP';
+  entityId: string;
+  version: number;
+  changeReason: string;
+  previousState: Record<string, unknown> | null;
+  newState: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface AiBackupRecord {
+  id: string;
+  filePath: string;
+  sizeBytes: number;
+  status: 'OK' | 'ERROR';
+  errorMessage: string | null;
+  summaryJson: {
+    candles: number;
+    observations: number;
+    scenarios: number;
+    imaginedScenarios: number;
+    strategyMemories: number;
+    knowledgeVersions: number;
+  };
+  createdAt: number;
+}
+
+export interface AiDatabaseHealth {
+  available: boolean;
+  status: 'SAUDAVEL' | 'ATENCAO' | 'INDISPONIVEL';
+  dbPath: string;
+  sizeBytes: number;
+  lastWriteAt: number | null;
+  lastError: string | null;
+  lastBackupAt: number | null;
+  lastBackupStatus: 'OK' | 'ERROR' | 'PENDENTE';
+  lastBackupPath: string | null;
+}
+
+export interface AiKnowledgeConsultationResult {
+  asset: string;
+  timeframeSeconds: number;
+  priceReading: string;
+  activeStrategy: ConcreteStrategyId | null;
+  similarScenarios: Array<{
+    scenario: AiScenarioRecord;
+    similarityScore: number;
+    differences: string[];
+  }>;
+  strategyMemory: AiStrategyMemoryRecord | null;
+  imaginedScenarios: AiImaginedScenarioRecord[];
+  confirmations: string[];
+  invalidations: string[];
+  advisoryNotes: string[];
+  savedExperienceId: string | null;
+}
+
+export interface AiEvaluationResult {
+  allowed: boolean;
+  decision: AiDecisionOutcome;
+  technicalScore: number;
+  historicalWinRate: number | null;
+  statisticalConfidence: number;
+  sampleSize: number;
+  sampleStatus: 'INSUFICIENTE' | 'MODERADA' | 'CONFIAVEL';
+  similarityScore: number;
+  recognizedScenarioId: string | null;
+  recognizedComboKey: string | null;
+  comboSynergyDelta: number | null;
+  unfavorableConditions: string[];
+  reasons: string[];
+  historicalReference: string;
+  observationId: string | null;
+  decisionLogId: string;
+}
+
+export interface AiAuditSnapshot {
+  authorizedCount: number;
+  rejectedCount: number;
+  holdCount: number;
+  rejectedCounterfactualWins: number;
+  rejectedCounterfactualLosses: number;
+  rejectionReasons: Array<{ reason: string; count: number }>;
+  executionErrors: Array<{ timestamp: number; asset: string; message: string; category?: string | null }>;
+  syncIssues: Array<{ timestamp: number; asset: string; status: string; message: string }>;
+  persistedCandlesCount: number;
+}
+
+export interface AiDashboardSnapshot {
+  environmentFilter: AiEnvironment | 'ALL';
+  environmentBreakdown: Record<AiEnvironment, { observations: number; trades: number; winRatePercent: number }>;
+  learning: {
+    state: 'ATIVA' | 'EM_APRENDIZAGEM' | 'DERIVA_DETETADA' | 'AGUARDANDO_DADOS';
+    totalObservations: number;
+    untradedObservations: number;
+    catalogedScenarios: number;
+    newExperimentalPatterns: number;
+    validatedPatterns: number;
+    combinationsIdentified: number;
+    activeModelVersion: number;
+    trainSamples: number;
+    valSamples: number;
+    lastObservationAt: number | null;
+    accumulatedExperiences: number;
+    recoveredPastScenariosCount: number;
+    activeStrategyMemoriesCount: number;
+    imaginedScenariosCount: number;
+    evolutionSeries: Array<{
+      bucketLabel: string;
+      observations: number;
+      trades: number;
+      winRatePercent: number;
+    }>;
+  };
+  performance: {
+    favorableScenarios: AiScenarioRecord[];
+    unfavorableScenarios: AiScenarioRecord[];
+    observedWinRatePercent: number;
+    executedWinRatePercent: number;
+    executedTradesTotal: number;
+    executedWins: number;
+    executedLosses: number;
+    executedDraws: number;
+    cumulativeProfit: number;
+    byStrategy: AiStrategyInsightRecord[];
+    byAsset: Array<{ asset: string; trades: number; wins: number; losses: number; draws: number; winRatePercent: number; profit: number }>;
+    byTimeframe: Array<{ timeframeSeconds: number; trades: number; wins: number; losses: number; draws: number; winRatePercent: number; profit: number }>;
+  };
+  discoveries: {
+    workingPatterns: AiScenarioRecord[];
+    failingPatterns: AiScenarioRecord[];
+    bestCombinations: AiCombinationRecord[];
+    experimentalScenarios: AiScenarioRecord[];
+    degradingPatterns: AiScenarioRecord[];
+  };
+  decisions: AiDecisionLogRecord[];
+  imaginedScenarios: AiImaginedScenarioRecord[];
+  liveTradeLessons: AiLiveTradeTrackingRecord[];
+  strategyMemories: AiStrategyMemoryRecord[];
+  knowledgeVersions: AiKnowledgeVersionRecord[];
+  backups: AiBackupRecord[];
+  databaseHealth: AiDatabaseHealth;
+  audit: AiAuditSnapshot;
+  modelVersions: AiModelVersionRecord[];
+  activeModel: AiModelVersionRecord | null;
+}
+
+export type AiVideoStudyStatus =
+  | 'AGUARDANDO_ESTUDO'
+  | 'EM_ANALISE'
+  | 'ESTUDADO'
+  | 'CONHECIMENTO_EXTRAIDO'
+  | 'A_VALIDAR'
+  | 'VALIDADO'
+  | 'COM_ERROS_LEITURA';
+
+export interface AiVideoStudyRecord {
+  id: string;
+  userKey: string;
+  environment: AiEnvironment;
+  title: string;
+  sourceType: 'FILE' | 'URL' | 'TEXT_NOTE';
+  sourceUrlOrPath: string;
+  strategyCategory: ConcreteStrategyId | 'OUTROS';
+  status: AiVideoStudyStatus;
+  professorOrSource: string;
+  durationSeconds: number;
+  transcriptJson: Array<{ timestampSec: number; speaker?: string; text: string }>;
+  extractedRules: {
+    entryRules: string[];
+    exitRules: string[];
+    confirmations: string[];
+    invalidations: string[];
+    timeframes: string[];
+    examples: Array<{ scenario: string; outcome: string; note: string }>;
+    mistakesToAvoid: string[];
+    keyTimestamps: Array<{ timeSec: number; title: string; notes: string }>;
+  };
+  visualAnalysisNotes: string[];
+  comprehensionScorePercent: number;
+  validatedByUser: boolean;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+

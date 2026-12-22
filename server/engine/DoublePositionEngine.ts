@@ -417,7 +417,7 @@ export function identifyDoublePosition(
 
   if (dpType === 'COMPRA') {
     if (openBuyLiquidity && openBuyLiquidity.distanceAtr <= 3.0) {
-      relevantLiquidity = `Liquidez pendente compradora acima em ${fmtPrice(openBuyLiquidity.price)} (${openBuyLiquidity.distanceAtr.toFixed(2)} ATR)`;
+      relevantLiquidity = `Liquidez pendente compradora acima em ${fmtPrice(openBuyLiquidity.price)} (${openBuyLiquidity.distanceAtr.toFixed(2)}x range)`;
       pendingLiquidityAligned = true;
     } else if (c2.max < c1.max - wickTol) {
       relevantLiquidity = `Liquidez imediata na ponta do pavio superior da 1ª vela (${fmtPrice(c1.max)}) a ser buscada`;
@@ -427,7 +427,7 @@ export function identifyDoublePosition(
     }
   } else {
     if (openSellLiquidity && openSellLiquidity.distanceAtr <= 3.0) {
-      relevantLiquidity = `Liquidez pendente vendedora abaixo em ${fmtPrice(openSellLiquidity.price)} (${openSellLiquidity.distanceAtr.toFixed(2)} ATR)`;
+      relevantLiquidity = `Liquidez pendente vendedora abaixo em ${fmtPrice(openSellLiquidity.price)} (${openSellLiquidity.distanceAtr.toFixed(2)}x range)`;
       pendingLiquidityAligned = true;
     } else if (c2.min > c1.min + wickTol) {
       relevantLiquidity = `Liquidez imediata na ponta do pavio inferior da 1ª vela (${fmtPrice(c1.min)}) a ser buscada`;

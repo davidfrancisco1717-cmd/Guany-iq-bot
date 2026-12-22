@@ -22,9 +22,14 @@ import type {
 import {
   decryptSecret,
   deleteSessionByToken,
+  deleteTradingKnowledgeEntry,
   getPatternPerformanceStats,
   getSessionByToken,
+  getSupportResistanceLearningStats,
+  listTradesPaginated,
+  listTradingKnowledgeEntries,
   saveSession,
+  saveTradingKnowledgeEntry,
 } from './server/db/database.ts';
 import type { BrokerClient } from './server/broker/BrokerClient.ts';
 import { BotManager, UserBotRuntime } from './server/engine/BotManager.ts';
@@ -35,6 +40,8 @@ import { ExnovaClient } from './server/exnova/ExnovaClient.ts';
 import { PolariumClient } from './server/polarium/PolariumClient.ts';
 import { BullexClient } from './server/bullex/BullexClient.ts';
 import { PocketOptionClient } from './server/pocketoption/PocketOptionClient.ts';
+import { DerivClient } from './server/deriv/DerivClient.ts';
+import { mountPlatformRoutes } from './server/routes/platformRoutes.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -64,6 +71,7 @@ function parseBrokerId(raw: unknown): BrokerId {
   if (raw === 'QUOTEX') return 'QUOTEX';
   if (raw === 'BULLEX') return 'BULLEX';
   if (raw === 'POCKET_OPTION') return 'POCKET_OPTION';
+  if (raw === 'DERIV') return 'DERIV';
   return 'IQ_OPTION';
 }
 
@@ -79,6 +87,8 @@ function createBrokerClient(broker: BrokerId): BrokerClient {
       return new BullexClient();
     case 'POCKET_OPTION':
       return new PocketOptionClient();
+    case 'DERIV':
+      return new DerivClient();
     case 'IQ_OPTION':
     default:
       return new IQOptionClient();
@@ -151,7 +161,12 @@ async function createConnectedSession(params: {
   const client = createBrokerClient(params.broker);
   const profile = await client.connect(params.ssid, 'PRACTICE');
 
-  const defaultEmail = params.broker === 'QUOTEX' ? 'utilizador@quotex' : 'utilizador@iqoption';
+  const defaultEmail =
+    params.broker === 'QUOTEX'
+      ? 'utilizador@quotex'
+      : params.broker === 'DERIV'
+        ? 'utilizador@deriv'
+        : 'utilizador@iqoption';
   const userEmail = profile.email || params.fallbackEmail || defaultEmail;
   const userName = profile.name || userEmail;
   const userKey = crypto
@@ -255,6 +270,9 @@ async function bootstrapServer() {
         case 'POCKET_OPTION':
           authRes = await PocketOptionClient.authenticateWithCredentials(email, password);
           break;
+        case 'DERIV':
+          authRes = await DerivClient.authenticateWithCredentials(email, password);
+          break;
         case 'IQ_OPTION':
         default:
           authRes = await IQOptionClient.authenticateWithCredentials(email, password);
@@ -328,6 +346,9 @@ async function bootstrapServer() {
           break;
         case 'POCKET_OPTION':
           verifyRes = await PocketOptionClient.verifyTwoFactor(twoFactorToken, code);
+          break;
+        case 'DERIV':
+          verifyRes = await DerivClient.verifyTwoFactor(twoFactorToken, code);
           break;
         case 'IQ_OPTION':
         default:
@@ -420,11 +441,75 @@ async function bootstrapServer() {
     }
   });
 
+  app.get('/api/bot/config', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const snap = req.runtime!.getSnapshot();
+      res.json({
+        config: req.runtime!.getConfig(),
+        isConfigLocked: req.runtime!.isConfigLocked(),
+        stateVersion: snap.stateVersion,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.put('/api/bot/config', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
+      if (req.runtime!.isConfigLocked()) {
+        res.status(409).json({ error: 'Pare o robô antes de alterar as configurações.' });
+        return;
+      }
       const body = (req.body || {}) as Partial<BotConfig>;
-      req.runtime!.updateConfig({ ...body, preferredStrategy: 'AUTO' });
-      res.json(req.runtime!.getSnapshot());
+      const savedConfig = req.runtime!.updateConfig(body);
+      res.json({
+        ...req.runtime!.getSnapshot(),
+        config: savedConfig,
+        configConfirmed: true,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const statusCode = msg.includes('Pare o robô') ? 409 : 400;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  app.get('/api/trades', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const rawLimit = Number(req.query.limit ?? 100);
+      const rawOffset = Number(req.query.offset ?? 0);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.round(rawLimit))) : 100;
+      const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.round(rawOffset)) : 0;
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : 'ALL';
+      const allowedStatuses = new Set(['ALL', 'OPEN', 'WIN', 'LOSS', 'EQUAL', 'REJECTED', 'UNKNOWN']);
+      const status = (allowedStatuses.has(rawStatus) ? rawStatus : 'ALL') as
+        | 'ALL'
+        | 'OPEN'
+        | 'WIN'
+        | 'LOSS'
+        | 'EQUAL'
+        | 'REJECTED'
+        | 'UNKNOWN';
+      const rawMode = typeof req.query.accountMode === 'string' ? req.query.accountMode.toUpperCase() : '';
+      const accountMode: AccountMode | undefined =
+        rawMode === 'PRACTICE' || rawMode === 'REAL' || rawMode === 'TOURNAMENT' ? rawMode : undefined;
+      const strategyId =
+        typeof req.query.strategyId === 'string' && req.query.strategyId.trim()
+          ? req.query.strategyId.trim()
+          : undefined;
+      const search =
+        typeof req.query.search === 'string' && req.query.search.trim()
+          ? req.query.search.trim().slice(0, 80)
+          : undefined;
+      const { trades, total } = listTradesPaginated(req.runtime!.userKey, {
+        limit,
+        offset,
+        status,
+        accountMode,
+        strategyId,
+        search,
+      });
+      res.json({ trades, total, limit, offset });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -621,6 +706,7 @@ async function bootstrapServer() {
         asset?: unknown;
         timeframeSeconds?: unknown;
         durationMinutes?: unknown;
+        strategyFilter?: unknown;
       };
       const asset = typeof body.asset === 'string' && body.asset.trim() ? body.asset.trim() : undefined;
       const rawTf = Number(body.timeframeSeconds);
@@ -631,15 +717,19 @@ async function bootstrapServer() {
           : undefined;
       const rawDur = Number(body.durationMinutes);
       const durationMinutes =
-        body.durationMinutes !== undefined && [1, 5, 15, 30, 60].includes(rawDur)
+        body.durationMinutes !== undefined && [1, 2, 5, 15, 30, 60].includes(rawDur)
           ? rawDur
           : undefined;
+      const strategyFilter =
+        typeof body.strategyFilter === 'string' && body.strategyFilter.trim()
+          ? (body.strategyFilter.trim() as BotConfig['preferredStrategy'])
+          : req.runtime!.getSnapshot().config.preferredStrategy ?? 'AUTO';
 
       const report = await req.runtime!.runBacktest({
         asset,
         timeframeSeconds,
         durationMinutes,
-        strategyFilter: 'AUTO',
+        strategyFilter,
       });
 
       res.json({ report, snapshot: req.runtime!.getSnapshot() });
@@ -684,6 +774,203 @@ async function bootstrapServer() {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  app.get('/api/ai/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const rawEnv = typeof req.query.environment === 'string' ? req.query.environment.trim().toUpperCase() : 'ALL';
+      const validEnvs = ['ALL', 'REAL', 'DEMO', 'BACKTEST', 'SIMULATION'];
+      const environmentFilter = (validEnvs.includes(rawEnv) ? rawEnv : 'ALL') as
+        | 'ALL'
+        | 'REAL'
+        | 'DEMO'
+        | 'BACKTEST'
+        | 'SIMULATION';
+      res.json(req.runtime!.getAiDashboard(environmentFilter));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ai/train-history', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        asset?: unknown;
+        timeframeSeconds?: unknown;
+        durationMinutes?: unknown;
+        candleCount?: unknown;
+      };
+      const asset = typeof body.asset === 'string' && body.asset.trim() ? body.asset.trim() : undefined;
+      const rawTf = Number(body.timeframeSeconds);
+      const timeframeSeconds =
+        body.timeframeSeconds !== undefined && [60, 300, 900, 1800, 3600, 14400].includes(rawTf)
+          ? rawTf
+          : undefined;
+      const rawDur = Number(body.durationMinutes);
+      const durationMinutes =
+        body.durationMinutes !== undefined && [1, 2, 5, 15, 30, 60].includes(rawDur)
+          ? rawDur
+          : undefined;
+      const rawCount = Number(body.candleCount);
+      const candleCount =
+        body.candleCount !== undefined && Number.isFinite(rawCount)
+          ? Math.min(1000, Math.max(120, Math.floor(rawCount)))
+          : undefined;
+
+      const out = await req.runtime!.trainAiFromHistory({
+        asset,
+        timeframeSeconds,
+        durationMinutes,
+        candleCount,
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ai/models/rollback', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { version?: unknown };
+      const version = Number(body.version);
+      if (!Number.isInteger(version) || version < 1) {
+        res.status(400).json({ error: 'Versão de modelo inválida.' });
+        return;
+      }
+      const out = req.runtime!.rollbackAiModel(version);
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ai/scenarios/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const scenarioId = String(req.params.id || '').trim();
+      const body = (req.body || {}) as { status?: unknown };
+      const status = typeof body.status === 'string' ? body.status.trim() : '';
+      if (!scenarioId) {
+        res.status(400).json({ error: 'ID de cenário inválido.' });
+        return;
+      }
+      if (!['EXPERIMENTAL', 'VALIDATED', 'DEGRADING', 'RETIRED'].includes(status)) {
+        res.status(400).json({ error: 'Estado de padrão inválido.' });
+        return;
+      }
+      const out = req.runtime!.setAiScenarioStatus(
+        scenarioId,
+        status as 'EXPERIMENTAL' | 'VALIDATED' | 'DEGRADING' | 'RETIRED',
+      );
+      if (!out.ok) {
+        res.status(404).json({ error: 'Cenário não encontrado.' });
+        return;
+      }
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/ai/backup', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const out = req.runtime!.createAiBackup();
+      res.json(out);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/knowledge', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const strategyId = typeof req.query.strategyId === 'string' ? req.query.strategyId : undefined;
+      const asset = typeof req.query.asset === 'string' ? req.query.asset : undefined;
+      const tfRaw = Number(req.query.timeframeSeconds);
+      const timeframeSeconds = Number.isFinite(tfRaw) && tfRaw > 0 ? tfRaw : undefined;
+      const entries = listTradingKnowledgeEntries(req.runtime!.userKey, {
+        strategyId,
+        asset,
+        timeframeSeconds,
+        limit: 100,
+      });
+      res.json({ entries });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/support-resistance/zones', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const asset = typeof req.query.asset === 'string' && req.query.asset.trim() ? req.query.asset.trim() : undefined;
+      const tfRaw = Number(req.query.timeframeSeconds);
+      const timeframeSeconds = Number.isFinite(tfRaw) && tfRaw > 0 ? tfRaw : undefined;
+      const stats = getSupportResistanceLearningStats(req.runtime!.userKey, asset, timeframeSeconds);
+      res.json(stats);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/knowledge', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (!title || !content) {
+        res.status(400).json({ error: 'Título e conteúdo do ensinamento são obrigatórios.' });
+        return;
+      }
+      const allowedCategories = new Set([
+        'ENSINAMENTO',
+        'EXEMPLO',
+        'OPERACAO_VENCEDORA',
+        'OPERACAO_PERDEDORA',
+        'OPERACAO_REJEITADA',
+        'OPORTUNIDADE_NAO_ENTRADA',
+        'COMPORTAMENTO_REPETITIVO',
+        'COMBINACAO_NATURAL',
+      ]);
+      const category =
+        typeof body.category === 'string' && allowedCategories.has(body.category)
+          ? (body.category as Parameters<typeof saveTradingKnowledgeEntry>[1]['category'])
+          : 'ENSINAMENTO';
+      const direction =
+        body.direction === 'CALL' || body.direction === 'PUT' || body.direction === 'HOLD'
+          ? body.direction
+          : null;
+      const entry = saveTradingKnowledgeEntry(req.runtime!.userKey, {
+        category,
+        strategyId: (typeof body.strategyId === 'string' && body.strategyId.trim()
+          ? body.strategyId.trim()
+          : 'GERAL') as Parameters<typeof saveTradingKnowledgeEntry>[1]['strategyId'],
+        asset: typeof body.asset === 'string' ? body.asset : 'GERAL',
+        timeframeSeconds: Number(body.timeframeSeconds) || 60,
+        context: typeof body.context === 'string' ? body.context : 'GERAL',
+        title,
+        content,
+        direction,
+        outcome: null,
+        tradeId: null,
+        source: 'USER',
+      });
+      res.status(201).json({ entry });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/knowledge/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const ok = deleteTradingKnowledgeEntry(req.runtime!.userKey, String(req.params.id || ''));
+      if (!ok) {
+        res.status(404).json({ error: 'Registo de conhecimento não encontrado.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  mountPlatformRoutes(app);
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

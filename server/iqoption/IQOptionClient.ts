@@ -4,6 +4,7 @@ import type {
   AccountMode,
   AssetMarketInfo,
   BrokerBalance,
+  BrokerCapabilities,
   BrokerId,
   Candle,
   ConnectionStatus,
@@ -267,6 +268,8 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
   readonly brokerId: BrokerId = 'IQ_OPTION';
   readonly brokerLabel: string = 'IQ Option';
   private readonly wsUrl: string;
+  private readonly wsOrigin: string;
+  private readonly clientPlatformId: number;
   private ws: WebSocket | null = null;
   private ssid: string | null = null;
   private status: ConnectionStatus = 'DISCONNECTED';
@@ -275,9 +278,13 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
   private lastTimeSyncAt = 0;
   private balances: BrokerBalance[] = [];
 
-  constructor(options?: { wsUrl?: string }) {
+  constructor(options?: { wsUrl?: string; wsOrigin?: string; clientPlatformId?: number }) {
     super();
     this.wsUrl = options?.wsUrl || 'wss://iqoption.com/echo/websocket';
+    this.wsOrigin = options?.wsOrigin || 'https://iqoption.com';
+    this.clientPlatformId = Number.isFinite(Number(options?.clientPlatformId))
+      ? Number(options?.clientPlatformId)
+      : 9;
   }
   private activeBalanceId: number | null = null;
   private userId: number | null = null;
@@ -318,8 +325,10 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       durationMinutes: number;
       modality: 'turbo' | 'binary' | 'digital';
       activeIdUsed: number;
+      requestedAmount: number;
     }
   > = new Map();
+  private knownBinaryOrderStakes: Map<string, number> = new Map();
   private forexOrderWaiters: Map<
     string,
     PendingWaiter<ForexOrderResult> & { asset: string }
@@ -331,14 +340,238 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     }
   > = new Map();
   private forexPositionsWaiter: PendingWaiter<BrokerForexPositionUpdate[]> | null = null;
-  private optionPositionsWaiter: PendingWaiter<BrokerOptionPositionRecord[]> | null = null;
-  private historyPositionsWaiter: PendingWaiter<BrokerOptionPositionRecord[]> | null = null;
+  private optionPositionsWaiters: Map<string, PendingWaiter<BrokerOptionPositionRecord[]>> = new Map();
+  private historyPositionsWaiters: Map<string, PendingWaiter<BrokerOptionPositionRecord[]>> = new Map();
   private betInfoWaiters: Map<string, PendingWaiter<OrderSettlement | null>> = new Map();
   private betInfoPositionWaiters: Map<string, PendingWaiter<BrokerOptionPositionRecord | null>> = new Map();
   private profileWaiter: PendingWaiter<{ balances: BrokerBalance[]; email: string; name: string }> | null = null;
   private balancesWaiter: PendingWaiter<BrokerBalance[]> | null = null;
   private initDataWaiter: PendingWaiter<AssetMarketInfo[]> | null = null;
   private subscribedCandles = new Set<string>();
+
+  private recordKnownBinaryOrderStake(
+    ids: Array<string | number | null | undefined>,
+    stake: number | null | undefined,
+  ): void {
+    if (stake === null || stake === undefined || !Number.isFinite(stake) || stake <= 0 || stake >= 100_000) {
+      return;
+    }
+    const cleanStake = Number(stake.toFixed(2));
+    for (const rawId of ids) {
+      if (rawId === null || rawId === undefined) continue;
+      const cleanId = String(rawId).trim().replace(/^#/, '');
+      if (!cleanId || cleanId === '0') continue;
+      this.knownBinaryOrderStakes.set(cleanId, cleanStake);
+    }
+    while (this.knownBinaryOrderStakes.size > 600) {
+      const oldest = this.knownBinaryOrderStakes.keys().next().value;
+      if (!oldest) break;
+      this.knownBinaryOrderStakes.delete(oldest);
+    }
+  }
+
+  private getKnownBinaryOrderStake(ids: Array<string | number | null | undefined>): number | null {
+    for (const rawId of ids) {
+      if (rawId === null || rawId === undefined) continue;
+      const cleanId = String(rawId).trim().replace(/^#/, '');
+      if (!cleanId || cleanId === '0') continue;
+      const found = this.knownBinaryOrderStakes.get(cleanId);
+      if (found !== undefined && Number.isFinite(found) && found > 0) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  private resolveNormalizedStakeAmount(params: {
+    idCandidates: Array<string | number | null | undefined>;
+    enrolledRaw?: number | null;
+    rawAmount?: number | null;
+    payoutHint?: number | null;
+  }): number | null {
+    const knownStake = this.getKnownBinaryOrderStake(params.idCandidates);
+    const enrolled =
+      params.enrolledRaw !== null &&
+      params.enrolledRaw !== undefined &&
+      Number.isFinite(params.enrolledRaw) &&
+      params.enrolledRaw > 0 &&
+      params.enrolledRaw < 100_000
+        ? Number(params.enrolledRaw.toFixed(2))
+        : null;
+
+    if (enrolled !== null) {
+      if (knownStake === null || Math.abs(enrolled - knownStake) <= Math.max(0.05, knownStake * 0.05)) {
+        return enrolled;
+      }
+      return knownStake;
+    }
+
+    const raw =
+      params.rawAmount !== null &&
+      params.rawAmount !== undefined &&
+      Number.isFinite(params.rawAmount) &&
+      params.rawAmount > 0
+        ? params.rawAmount
+        : null;
+
+    if (raw === null) {
+      return knownStake;
+    }
+
+    const microScaled = raw >= 100_000 ? Number((raw / 1_000_000).toFixed(2)) : null;
+
+    if (knownStake !== null) {
+      if (Math.abs(raw - knownStake) <= Math.max(0.05, knownStake * 0.05)) {
+        return Number(raw.toFixed(2));
+      }
+      if (
+        microScaled !== null &&
+        Math.abs(microScaled - knownStake) <= Math.max(0.05, knownStake * 0.05)
+      ) {
+        return knownStake;
+      }
+      if (raw >= 100_000) {
+        return knownStake;
+      }
+      return Number(raw.toFixed(2));
+    }
+
+    if (microScaled !== null && microScaled >= 0.5 && microScaled <= 50_000) {
+      const payoutHint = params.payoutHint;
+      if (
+        payoutHint !== null &&
+        payoutHint !== undefined &&
+        Number.isFinite(payoutHint) &&
+        payoutHint > 0 &&
+        payoutHint < 100_000
+      ) {
+        // Legacy Bullex/IQ Option frames send `amount` in 1e6 micro-units while `profit_amount`/`win_enrolled_amount` is in USD
+        if (microScaled <= payoutHint * 1.1) {
+          return microScaled;
+        }
+      }
+      // Retail binary option stakes never reach >= 500,000 USD in one order; normalize 1e6 micro-units safely
+      if (raw >= 500_000) {
+        return microScaled;
+      }
+      return null;
+    }
+
+    return raw < 100_000 ? Number(raw.toFixed(2)) : null;
+  }
+
+  private sanitizeOptionOutcome(params: {
+    winStr: string;
+    amount: number | null;
+    rawPayout: number | null;
+    explicitNetPnl?: number | null;
+  }): {
+    status: BrokerOptionPositionRecord['status'];
+    profit: number | null;
+    payoutAmount: number | null;
+    resultPending: boolean;
+  } {
+    const { winStr, amount, rawPayout, explicitNetPnl } = params;
+    const payout =
+      rawPayout !== null &&
+      Number.isFinite(rawPayout) &&
+      rawPayout >= 0 &&
+      rawPayout < 500_000
+        ? Number(rawPayout.toFixed(2))
+        : null;
+    const netFromExplicit =
+      explicitNetPnl !== undefined &&
+      explicitNetPnl !== null &&
+      Number.isFinite(explicitNetPnl) &&
+      Math.abs(explicitNetPnl) < 500_000
+        ? Number(explicitNetPnl.toFixed(2))
+        : null;
+
+    if (winStr === 'equal') {
+      return {
+        status: 'EQUAL',
+        profit: 0,
+        payoutAmount: amount !== null ? Number(amount.toFixed(2)) : payout,
+        resultPending: false,
+      };
+    }
+
+    if (winStr === 'win') {
+      const candidateProfit =
+        netFromExplicit !== null
+          ? netFromExplicit
+          : payout !== null && amount !== null && amount > 0
+            ? Number((payout - amount).toFixed(2))
+            : null;
+      if (candidateProfit !== null && candidateProfit > 0 && candidateProfit < 500_000) {
+        return {
+          status: 'WIN',
+          profit: candidateProfit,
+          payoutAmount:
+            payout !== null
+              ? payout
+              : amount !== null
+                ? Number((amount + candidateProfit).toFixed(2))
+                : null,
+          resultPending: false,
+        };
+      }
+      return { status: 'OPEN', profit: null, payoutAmount: null, resultPending: true };
+    }
+
+    if (winStr === 'loose' || winStr === 'loss') {
+      if (amount !== null && amount > 0) {
+        const candidateProfit =
+          netFromExplicit !== null && netFromExplicit <= 0 && netFromExplicit >= -(amount + 0.05)
+            ? netFromExplicit
+            : payout !== null && payout >= 0 && payout <= amount + 0.05
+              ? Number((payout - amount).toFixed(2))
+              : Number((-amount).toFixed(2));
+        if (candidateProfit <= 0 && candidateProfit >= -(amount + 0.05)) {
+          return {
+            status: 'LOSS',
+            profit: candidateProfit,
+            payoutAmount:
+              payout !== null && payout <= amount + 0.05
+                ? payout
+                : Number(Math.max(0, amount + candidateProfit).toFixed(2)),
+            resultPending: false,
+          };
+        }
+      }
+      return { status: 'OPEN', profit: null, payoutAmount: null, resultPending: true };
+    }
+
+    if (netFromExplicit !== null) {
+      const status = netFromExplicit > 0 ? 'WIN' : netFromExplicit < 0 ? 'LOSS' : 'EQUAL';
+      if (status === 'LOSS' && amount !== null && netFromExplicit < -(amount + 0.05)) {
+        return { status: 'OPEN', profit: null, payoutAmount: null, resultPending: true };
+      }
+      return {
+        status,
+        profit: netFromExplicit,
+        payoutAmount:
+          payout !== null
+            ? payout
+            : amount !== null
+              ? Number(Math.max(0, amount + netFromExplicit).toFixed(2))
+              : null,
+        resultPending: false,
+      };
+    }
+
+    if (payout !== null && amount !== null && amount > 0) {
+      const net = Number((payout - amount).toFixed(2));
+      return {
+        status: net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL',
+        profit: net,
+        payoutAmount: payout,
+        resultPending: false,
+      };
+    }
+
+    return { status: 'OPEN', profit: null, payoutAmount: null, resultPending: true };
+  }
 
   static async authenticateWithCredentials(email: string, password: string): Promise<LoginResult> {
     try {
@@ -495,6 +728,17 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     return this.status;
   }
 
+  getCapabilities(): BrokerCapabilities {
+    return {
+      supportsOpenPositionQuery: true,
+      supportsClosedHistoryQuery: true,
+      supportsOrderLookup: true,
+      supportsForexCfd: true,
+      syncNote:
+        'Sincronização bidirecional completa disponível (consulta de posições abertas, histórico fechado, consulta por ID e eventos em tempo real).',
+    };
+  }
+
   getServerTimestampSec(): number {
     if (this.lastTimeSyncAt > 0) {
       return Math.floor((Date.now() + this.serverTimeOffsetMs) / 1000);
@@ -617,14 +861,16 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       clearTimeout(this.forexPositionsWaiter.timer);
       this.forexPositionsWaiter = null;
     }
-    if (this.optionPositionsWaiter) {
-      clearTimeout(this.optionPositionsWaiter.timer);
-      this.optionPositionsWaiter = null;
+    for (const w of this.optionPositionsWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve([]);
     }
-    if (this.historyPositionsWaiter) {
-      clearTimeout(this.historyPositionsWaiter.timer);
-      this.historyPositionsWaiter = null;
+    this.optionPositionsWaiters.clear();
+    for (const w of this.historyPositionsWaiters.values()) {
+      clearTimeout(w.timer);
+      w.resolve([]);
     }
+    this.historyPositionsWaiters.clear();
     for (const w of this.betInfoWaiters.values()) {
       clearTimeout(w.timer);
       w.resolve(null);
@@ -669,7 +915,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
 
       const ws = new WebSocket(this.wsUrl, {
         headers: {
-          Origin: 'https://iqoption.com',
+          Origin: this.wsOrigin,
           'User-Agent': BROWSER_USER_AGENT,
         },
       });
@@ -679,7 +925,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       const timeout = setTimeout(() => {
         if (!settled) {
           settled = true;
-          reject(new Error('Tempo limite esgotado ao ligar ao WebSocket da IQ Option.'));
+          reject(new Error(`Tempo limite esgotado ao ligar ao WebSocket da ${this.brokerLabel}.`));
         }
       }, 12000);
 
@@ -696,7 +942,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           if (silentMs > 40_000) {
             this.emit(
               'brokerError',
-              `WebSocket IQ Option sem resposta há ${Math.round(silentMs / 1000)}s — a forçar reconexão.`,
+              `WebSocket ${this.brokerLabel} sem resposta há ${Math.round(silentMs / 1000)}s — a forçar reconexão.`,
             );
             try {
               ws.terminate();
@@ -738,7 +984,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         if (!settled) {
           settled = true;
           clearTimeout(timeout);
-          reject(new Error(`Erro WebSocket IQ Option: ${err.message}`));
+          reject(new Error(`Erro WebSocket ${this.brokerLabel}: ${err.message}`));
         } else {
           this.emit('brokerError', err.message);
         }
@@ -755,7 +1001,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           w.resolve({
             success: false,
             ambiguous: true,
-            rejectionReason: 'Ligação WebSocket encerrada antes da confirmação da ordem na IQ Option.',
+            rejectionReason: `Ligação WebSocket encerrada antes da confirmação da ordem na ${this.brokerLabel}.`,
             rejectionCategory: 'COMMUNICATION_ERROR',
             activeIdUsed: w.activeIdUsed,
             modality: w.modality,
@@ -771,10 +1017,20 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           this.betInfoPositionWaiters.delete(idKey);
           w.resolve(null);
         }
+        for (const [reqKey, w] of this.optionPositionsWaiters.entries()) {
+          clearTimeout(w.timer);
+          this.optionPositionsWaiters.delete(reqKey);
+          w.resolve([]);
+        }
+        for (const [reqKey, w] of this.historyPositionsWaiters.entries()) {
+          clearTimeout(w.timer);
+          this.historyPositionsWaiters.delete(reqKey);
+          w.resolve([]);
+        }
         if (!settled) {
           settled = true;
           clearTimeout(timeout);
-          reject(new Error('Ligação WebSocket encerrada pela IQ Option antes da autenticação.'));
+          reject(new Error(`Ligação WebSocket encerrada pela ${this.brokerLabel} antes da autenticação.`));
           return;
         }
         if (!this.manualClose && this.ssid) {
@@ -1303,17 +1559,24 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           };
         }
         const effectiveMin = minAllowed ?? 1;
+        if (Math.abs(amount - Number(amount.toFixed(2))) > 1e-6) {
+          return {
+            ok: false,
+            reason: `Valor ${amount} excede a precisão monetária permitida (incremento mínimo 0.01) para ${cleanAsset} em ${selectedModality}. Mín: ${effectiveMin.toFixed(2)}${maxAllowed !== null ? ` · Máx: ${maxAllowed.toFixed(2)}` : ''}. Valor não foi alterado automaticamente.`,
+            category: 'INVALID_AMOUNT',
+          };
+        }
         if (amount < effectiveMin) {
           return {
             ok: false,
-            reason: `Valor ${amount.toFixed(2)} abaixo do mínimo permitido (${effectiveMin.toFixed(2)}) para ${cleanAsset} em ${selectedModality}.`,
+            reason: `Valor ${amount.toFixed(2)} abaixo do mínimo permitido (${effectiveMin.toFixed(2)}) para ${cleanAsset} em ${selectedModality}${maxAllowed !== null ? ` · Máx: ${maxAllowed.toFixed(2)}` : ''} · Incremento: 0.01. Valor não foi alterado automaticamente.`,
             category: 'INVALID_AMOUNT',
           };
         }
         if (maxAllowed !== null && amount > maxAllowed) {
           return {
             ok: false,
-            reason: `Valor ${amount.toFixed(2)} acima do máximo permitido (${maxAllowed.toFixed(2)}) para ${cleanAsset} em ${selectedModality}.`,
+            reason: `Valor ${amount.toFixed(2)} acima do máximo permitido (${maxAllowed.toFixed(2)}) para ${cleanAsset} em ${selectedModality} · Mín: ${effectiveMin.toFixed(2)} · Incremento: 0.01. Valor não foi alterado automaticamente.`,
             category: 'INVALID_AMOUNT',
           };
         }
@@ -2088,14 +2351,19 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         durationMinutes: params.durationMinutes,
         modality: 'digital',
         activeIdUsed: params.activeId,
-        resolve: (res) =>
+        requestedAmount: params.amount,
+        resolve: (res) => {
+          if (res.success) {
+            this.recordKnownBinaryOrderStake([res.orderId, res.brokerPositionId], params.amount);
+          }
           resolve({
             ...res,
             expirationTimestamp: res.expirationTimestamp ?? bestInstrument.expiration,
             openedAtSec: res.openedAtSec ?? this.getServerTimestampSec(),
             activeIdUsed: params.activeId,
             modality: 'digital',
-          }),
+          });
+        },
         reject: (err) =>
           resolve({
             success: false,
@@ -2247,14 +2515,19 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         durationMinutes: params.durationMinutes,
         modality,
         activeIdUsed: orderActiveId,
-        resolve: (res) =>
+        requestedAmount: params.amount,
+        resolve: (res) => {
+          if (res.success) {
+            this.recordKnownBinaryOrderStake([res.orderId, res.brokerPositionId], params.amount);
+          }
           resolve({
             ...res,
             expirationTimestamp: res.expirationTimestamp ?? expTimestamp,
             openedAtSec: res.openedAtSec ?? this.getServerTimestampSec(),
             activeIdUsed: orderActiveId,
             modality,
-          }),
+          });
+        },
         reject: (err) =>
           resolve({
             success: false,
@@ -2350,7 +2623,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           version: '4.0',
           body: {
             user_balance_id: this.activeBalanceId,
-            client_platform_id: 9,
+            client_platform_id: this.clientPlatformId,
             instrument_type: 'forex',
             instrument_id: active.name,
             side: params.direction.toLowerCase(),
@@ -2568,20 +2841,18 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeBalanceId) {
       return [];
     }
+    const reqId = this.nextRequestId('optpos');
     return new Promise((resolve) => {
-      if (this.optionPositionsWaiter) {
-        clearTimeout(this.optionPositionsWaiter.timer);
-      }
       const timer = setTimeout(() => {
-        this.optionPositionsWaiter = null;
+        this.optionPositionsWaiters.delete(reqId);
         resolve([]);
       }, 4500);
 
-      this.optionPositionsWaiter = {
+      this.optionPositionsWaiters.set(reqId, {
         resolve,
         reject: () => resolve([]),
         timer,
-      };
+      });
 
       try {
         this.sendRaw(
@@ -2594,34 +2865,35 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
               instrument_types: ['turbo-option', 'binary-option', 'digital-option'],
             },
           },
-          this.nextRequestId('optpos'),
+          reqId,
         );
       } catch {
         clearTimeout(timer);
-        this.optionPositionsWaiter = null;
+        this.optionPositionsWaiters.delete(reqId);
         resolve([]);
       }
     });
   }
 
-  async queryClosedOptionPositions(limit = 30): Promise<BrokerOptionPositionRecord[]> {
+  private queryClosedOptionPositionsBatch(
+    limit: number,
+    offset: number,
+  ): Promise<BrokerOptionPositionRecord[]> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeBalanceId) {
-      return [];
+      return Promise.resolve([]);
     }
+    const reqId = this.nextRequestId('opthist');
     return new Promise((resolve) => {
-      if (this.historyPositionsWaiter) {
-        clearTimeout(this.historyPositionsWaiter.timer);
-      }
       const timer = setTimeout(() => {
-        this.historyPositionsWaiter = null;
+        this.historyPositionsWaiters.delete(reqId);
         resolve([]);
-      }, 4500);
+      }, 5000);
 
-      this.historyPositionsWaiter = {
+      this.historyPositionsWaiters.set(reqId, {
         resolve,
         reject: () => resolve([]),
         timer,
-      };
+      });
 
       try {
         this.sendRaw(
@@ -2634,17 +2906,50 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
               user_balance_id: this.activeBalanceId,
               instrument_types: ['turbo-option', 'binary-option', 'digital-option'],
               limit,
-              offset: 0,
+              offset,
             },
           },
-          this.nextRequestId('opthist'),
+          reqId,
         );
       } catch {
         clearTimeout(timer);
-        this.historyPositionsWaiter = null;
+        this.historyPositionsWaiters.delete(reqId);
         resolve([]);
       }
     });
+  }
+
+  async queryClosedOptionPositions(limit = 30): Promise<BrokerOptionPositionRecord[]> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeBalanceId) {
+      return [];
+    }
+    const targetLimit = Math.max(1, Math.min(200, Math.round(Number(limit) || 30)));
+    const pageSize = Math.min(30, targetLimit);
+    const collected: BrokerOptionPositionRecord[] = [];
+    const seenIds = new Set<string>();
+    let offset = 0;
+
+    while (collected.length < targetLimit) {
+      const batchSize = Math.min(pageSize, targetLimit - collected.length);
+      const batch = await this.queryClosedOptionPositionsBatch(batchSize, offset);
+      if (batch.length === 0) break;
+
+      let addedInBatch = 0;
+      for (const item of batch) {
+        const key = String(item.positionId || item.orderId || '');
+        if (key && seenIds.has(key)) continue;
+        if (key) seenIds.add(key);
+        collected.push(item);
+        addedInBatch += 1;
+      }
+
+      if (batch.length < batchSize || addedInBatch === 0) {
+        break;
+      }
+      offset += batch.length;
+    }
+
+    return collected;
   }
 
   private normalizeEpochMs(val: unknown): number | null {
@@ -2733,9 +3038,31 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           ? 'PUT'
           : null;
 
-    const amount = parsePositiveNumber(
-      p.invest ?? p.amount ?? p.price ?? rawEvent?.amount ?? rawEvent?.invest,
+    const enrolledHint = parsePositiveNumber(
+      p.enrolled_amount ?? rawEvent?.enrolled_amount ?? p.invest ?? rawEvent?.invest,
     );
+    const rawAmountHint = parsePositiveNumber(
+      p.amount ?? p.price ?? rawEvent?.amount ?? rawEvent?.deposit ?? rawEvent?.price,
+    );
+    const closeProfitRaw = Number(
+      p.close_profit ??
+        p.win_enrolled_amount ??
+        rawEvent?.win_enrolled_amount ??
+        p.win_amount ??
+        p.profit_amount ??
+        rawEvent?.profit_amount ??
+        rawEvent?.win_amount ??
+        NaN,
+    );
+    const amount = this.resolveNormalizedStakeAmount({
+      idCandidates: [positionId, orderId, ...linkedIds],
+      enrolledRaw: enrolledHint,
+      rawAmount: rawAmountHint,
+      payoutHint: Number.isFinite(closeProfitRaw) ? closeProfitRaw : null,
+    });
+    if (amount !== null) {
+      this.recordKnownBinaryOrderStake([positionId, orderId, ...linkedIds], amount);
+    }
 
     const rawStatus = String(p.status || '').toLowerCase();
     const winFlag = String(rawEvent?.win ?? p.win ?? p.result ?? '').toLowerCase();
@@ -2756,69 +3083,22 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
       profit = 0;
       payoutAmount = 0;
     } else if (isClosed) {
-      const investVal = amount ?? Number(p.invest ?? p.amount ?? 0);
-      const closeProfit = Number(
-        p.close_profit ?? p.win_amount ?? p.profit_amount ?? rawEvent?.profit_amount ?? rawEvent?.win_amount ?? NaN,
-      );
       const explicitPnl =
         p.pnl_net !== undefined && Number.isFinite(Number(p.pnl_net))
           ? Number(p.pnl_net)
           : p.pnl !== undefined && Number.isFinite(Number(p.pnl))
             ? Number(p.pnl)
-            : Number.isFinite(closeProfit) && investVal > 0
-              ? closeProfit - investVal
-              : NaN;
-
-      if (winFlag === 'equal') {
-        status = 'EQUAL';
-        profit = 0;
-        payoutAmount = investVal > 0 ? Number(investVal.toFixed(2)) : Number.isFinite(closeProfit) ? Number(closeProfit.toFixed(2)) : null;
-      } else if (winFlag === 'win') {
-        if (Number.isFinite(explicitPnl)) {
-          status = 'WIN';
-          profit = Number(explicitPnl.toFixed(2));
-          payoutAmount = Number.isFinite(closeProfit)
-            ? Number(closeProfit.toFixed(2))
-            : investVal > 0
-              ? Number((investVal + profit).toFixed(2))
-              : null;
-        } else {
-          // Broker signaled closure without official payout yet: keep pending for betinfo/history verification
-          status = 'OPEN';
-          profit = null;
-          payoutAmount = null;
-          resultPending = true;
-        }
-      } else if (winFlag === 'loose' || winFlag === 'loss') {
-        if (Number.isFinite(explicitPnl)) {
-          status = 'LOSS';
-          profit = Number((-Math.abs(explicitPnl)).toFixed(2));
-          payoutAmount = Number.isFinite(closeProfit)
-            ? Number(Math.max(0, closeProfit).toFixed(2))
-            : investVal > 0
-              ? Number(Math.max(0, investVal + profit).toFixed(2))
-              : 0;
-        } else if (investVal > 0) {
-          status = 'LOSS';
-          profit = Number((-investVal).toFixed(2));
-          payoutAmount = 0;
-        } else {
-          status = 'OPEN';
-          profit = null;
-          payoutAmount = null;
-          resultPending = true;
-        }
-      } else if (Number.isFinite(explicitPnl)) {
-        status = explicitPnl > 0 ? 'WIN' : explicitPnl < 0 ? 'LOSS' : 'EQUAL';
-        profit = Number(explicitPnl.toFixed(2));
-        payoutAmount = Number.isFinite(closeProfit)
-          ? Number(Math.max(0, closeProfit).toFixed(2))
-          : investVal > 0
-            ? Number(Math.max(0, investVal + profit).toFixed(2))
             : null;
-      } else {
-        resultPending = true;
-      }
+      const sanitized = this.sanitizeOptionOutcome({
+        winStr: winFlag,
+        amount,
+        rawPayout: Number.isFinite(closeProfitRaw) ? closeProfitRaw : null,
+        explicitNetPnl: explicitPnl,
+      });
+      status = sanitized.status;
+      profit = sanitized.profit;
+      payoutAmount = sanitized.payoutAmount;
+      resultPending = sanitized.resultPending;
     }
 
     const openPriceRaw = Number(p.open_quote ?? rawEvent?.open_value ?? rawEvent?.open_quote ?? rawEvent?.value ?? p.value ?? NaN);
@@ -3138,6 +3418,17 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
         const optType = Number(body.option_type_id ?? 0);
         const dirRaw = String(body.direction ?? '').toLowerCase();
+        const openedAmount = this.resolveNormalizedStakeAmount({
+          idCandidates: [buyId, body.position_id !== undefined ? String(body.position_id) : null],
+          enrolledRaw: parsePositiveNumber(body.enrolled_amount ?? body.invest),
+          rawAmount: parsePositiveNumber(body.amount ?? body.price),
+        });
+        if (openedAmount !== null) {
+          this.recordKnownBinaryOrderStake(
+            [buyId, body.position_id !== undefined ? String(body.position_id) : null],
+            openedAmount,
+          );
+        }
         const posUpdate: BrokerOptionPositionRecord = {
           positionId: String(body.position_id ?? buyId),
           orderId: buyId,
@@ -3145,7 +3436,7 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           asset: activeDef?.name ?? (typeof body.active === 'string' ? normalizeIQSymbol(body.active) : undefined),
           modality: optType === 3 ? 'turbo' : optType === 1 ? 'binary' : 'unknown',
           direction: dirRaw === 'call' ? 'CALL' : dirRaw === 'put' ? 'PUT' : null,
-          amount: parsePositiveNumber(body.amount ?? body.price),
+          amount: openedAmount,
           status: 'OPEN',
           openPrice: body.value !== undefined ? Number(body.value) : null,
           openedAtMs: this.normalizeEpochMs(body.created ?? body.open_time) ?? Date.now(),
@@ -3193,9 +3484,17 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
               ? 'PUT'
               : null;
         const winStr = String(body.win || body.result || '').toLowerCase();
-        const rawProfitAmount = Number(body.profit_amount ?? body.win_amount ?? body.profit ?? NaN);
-        const rawAmount = Number(body.amount ?? body.deposit ?? body.invest ?? NaN);
-        const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? rawAmount : null;
+        const rawProfitAmount = Number(
+          body.win_enrolled_amount ?? body.profit_amount ?? body.win_amount ?? body.profit ?? NaN,
+        );
+        const enrolledRaw = parsePositiveNumber(body.enrolled_amount ?? body.invest);
+        const rawAmount = parsePositiveNumber(body.amount ?? body.deposit);
+        const amount = this.resolveNormalizedStakeAmount({
+          idCandidates: [orderId, positionId],
+          enrolledRaw,
+          rawAmount,
+          payoutHint: Number.isFinite(rawProfitAmount) ? rawProfitAmount : null,
+        });
         const closedAtMs =
           this.normalizeEpochMs(body.close_time ?? body.expired ?? body.expiration) ?? Date.now();
         const openPriceCandidates = [body.open_value, body.open_quote, body.value, body.strike];
@@ -3218,30 +3517,23 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const closePrice = closePriceNum !== undefined ? Number(closePriceNum) : null;
         const linkedIds = Array.from(new Set([orderId, positionId || ''].filter(Boolean)));
 
-        let status: OrderSettlement['status'] | null = null;
-        let profit: number | null = null;
-        let payoutAmount: number | null = null;
-
-        if (winStr === 'equal' && amount !== null) {
-          status = 'EQUAL';
-          profit = 0;
-          payoutAmount = Number(amount.toFixed(2));
-        } else if (winStr === 'win' && Number.isFinite(rawProfitAmount) && amount !== null) {
-          status = 'WIN';
-          payoutAmount = Number(rawProfitAmount.toFixed(2));
-          profit = Number((rawProfitAmount - amount).toFixed(2));
-        } else if ((winStr === 'loose' || winStr === 'loss') && amount !== null) {
-          status = 'LOSS';
-          payoutAmount = Number.isFinite(rawProfitAmount) ? Number(Math.max(0, rawProfitAmount).toFixed(2)) : 0;
-          profit = Number.isFinite(rawProfitAmount)
-            ? Number((rawProfitAmount - amount).toFixed(2))
-            : Number((-amount).toFixed(2));
-        } else if (Number.isFinite(rawProfitAmount) && amount !== null) {
-          const net = rawProfitAmount - amount;
-          status = net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL';
-          profit = Number(net.toFixed(2));
-          payoutAmount = Number(Math.max(0, rawProfitAmount).toFixed(2));
-        }
+        const explicitNet =
+          body.pnl_net !== undefined && Number.isFinite(Number(body.pnl_net))
+            ? Number(body.pnl_net)
+            : null;
+        const sanitized = this.sanitizeOptionOutcome({
+          winStr,
+          amount,
+          rawPayout: Number.isFinite(rawProfitAmount) ? rawProfitAmount : null,
+          explicitNetPnl: explicitNet,
+        });
+        const status: OrderSettlement['status'] | null =
+          !sanitized.resultPending &&
+          (sanitized.status === 'WIN' || sanitized.status === 'LOSS' || sanitized.status === 'EQUAL')
+            ? sanitized.status
+            : null;
+        const profit = sanitized.profit;
+        const payoutAmount = sanitized.payoutAmount;
 
         if (status && profit !== null) {
           this.emit('orderSettled', {
@@ -3470,10 +3762,10 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const w = this.forexPositionsWaiter;
         this.forexPositionsWaiter = null;
         w.resolve(forexUpdates);
-      } else if (reqId.startsWith('optpos_') && this.optionPositionsWaiter) {
-        clearTimeout(this.optionPositionsWaiter.timer);
-        const w = this.optionPositionsWaiter;
-        this.optionPositionsWaiter = null;
+      } else if (reqId && this.optionPositionsWaiters.has(reqId)) {
+        const w = this.optionPositionsWaiters.get(reqId)!;
+        clearTimeout(w.timer);
+        this.optionPositionsWaiters.delete(reqId);
         w.resolve(optionPositions);
       } else {
         if (this.forexPositionsWaiter && forexUpdates.length > 0) {
@@ -3482,10 +3774,11 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           this.forexPositionsWaiter = null;
           w.resolve(forexUpdates);
         }
-        if (this.optionPositionsWaiter) {
-          clearTimeout(this.optionPositionsWaiter.timer);
-          const w = this.optionPositionsWaiter;
-          this.optionPositionsWaiter = null;
+        const firstEntry = this.optionPositionsWaiters.entries().next();
+        if (!firstEntry.done) {
+          const [fallbackReqId, w] = firstEntry.value;
+          clearTimeout(w.timer);
+          this.optionPositionsWaiters.delete(fallbackReqId);
           w.resolve(optionPositions);
         }
       }
@@ -3507,11 +3800,19 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         const parsed = this.parseOptionPositionItem(item as Record<string, unknown>);
         if (parsed) historyItems.push(parsed);
       }
-      if (this.historyPositionsWaiter) {
-        clearTimeout(this.historyPositionsWaiter.timer);
-        const w = this.historyPositionsWaiter;
-        this.historyPositionsWaiter = null;
+      if (reqId && this.historyPositionsWaiters.has(reqId)) {
+        const w = this.historyPositionsWaiters.get(reqId)!;
+        clearTimeout(w.timer);
+        this.historyPositionsWaiters.delete(reqId);
         w.resolve(historyItems);
+      } else {
+        const firstEntry = this.historyPositionsWaiters.entries().next();
+        if (!firstEntry.done) {
+          const [fallbackReqId, w] = firstEntry.value;
+          clearTimeout(w.timer);
+          this.historyPositionsWaiters.delete(fallbackReqId);
+          w.resolve(historyItems);
+        }
       }
       return;
     }
@@ -3665,37 +3966,33 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         if (Number(row.game_state) === 1 && row.id !== undefined) {
           const winStr = String(row.win || '').toLowerCase();
           const orderId = String(row.id);
-          const profitAmount = Number(row.profit_amount ?? row.win_amount ?? NaN);
-          const amount = Number(row.amount ?? row.deposit ?? NaN);
-          if (!Number.isFinite(amount) || amount <= 0) continue;
+          const profitAmount = Number(
+            row.win_enrolled_amount ?? row.profit_amount ?? row.win_amount ?? NaN,
+          );
+          const amount = this.resolveNormalizedStakeAmount({
+            idCandidates: [orderId],
+            enrolledRaw: parsePositiveNumber(row.enrolled_amount ?? row.invest),
+            rawAmount: parsePositiveNumber(row.amount ?? row.deposit),
+            payoutHint: Number.isFinite(profitAmount) ? profitAmount : null,
+          });
+          if (amount === null || amount <= 0) continue;
           const activeIdNum = Number(row.active_id ?? 0);
           const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
           const dirRaw = String(row.direction ?? '').toLowerCase();
           const direction: TradeDirection | null =
             dirRaw === 'call' ? 'CALL' : dirRaw === 'put' ? 'PUT' : null;
-          let status: OrderSettlement['status'] | null = null;
-          let profit: number | null = null;
-          let payoutAmount: number | null = null;
-          if (winStr === 'equal') {
-            status = 'EQUAL';
-            profit = 0;
-            payoutAmount = Number(amount.toFixed(2));
-          } else if (winStr === 'win' && Number.isFinite(profitAmount)) {
-            status = 'WIN';
-            payoutAmount = Number(profitAmount.toFixed(2));
-            profit = Number((profitAmount - amount).toFixed(2));
-          } else if (winStr === 'loose' || winStr === 'loss') {
-            status = 'LOSS';
-            payoutAmount = Number.isFinite(profitAmount) ? Number(Math.max(0, profitAmount).toFixed(2)) : 0;
-            profit = Number.isFinite(profitAmount)
-              ? Number((profitAmount - amount).toFixed(2))
-              : Number((-amount).toFixed(2));
-          } else if (Number.isFinite(profitAmount)) {
-            const net = profitAmount - amount;
-            status = net > 0 ? 'WIN' : net < 0 ? 'LOSS' : 'EQUAL';
-            profit = Number(net.toFixed(2));
-            payoutAmount = Number(Math.max(0, profitAmount).toFixed(2));
-          }
+          const sanitized = this.sanitizeOptionOutcome({
+            winStr,
+            amount,
+            rawPayout: Number.isFinite(profitAmount) ? profitAmount : null,
+          });
+          const status: OrderSettlement['status'] | null =
+            !sanitized.resultPending &&
+            (sanitized.status === 'WIN' || sanitized.status === 'LOSS' || sanitized.status === 'EQUAL')
+              ? sanitized.status
+              : null;
+          const profit = sanitized.profit;
+          const payoutAmount = sanitized.payoutAmount;
 
           if (status && profit !== null) {
             settledAny = true;
@@ -3734,9 +4031,16 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
         for (const [idKey, info] of Object.entries(dataMap)) {
           const cleanKey = idKey.trim().replace(/^#/, '');
           const winStr = String(info.win || '').toLowerCase();
-          const depositRaw = Number(info.deposit ?? info.amount ?? info.invest ?? NaN);
-          const deposit = Number.isFinite(depositRaw) && depositRaw > 0 ? depositRaw : 0;
-          const grossProfitRaw = Number(info.profit ?? info.win_amount ?? info.profit_amount ?? NaN);
+          const grossProfitRaw = Number(
+            info.win_enrolled_amount ?? info.profit ?? info.win_amount ?? info.profit_amount ?? NaN,
+          );
+          const normalizedDeposit = this.resolveNormalizedStakeAmount({
+            idCandidates: [cleanKey],
+            enrolledRaw: parsePositiveNumber(info.enrolled_amount ?? info.invest),
+            rawAmount: parsePositiveNumber(info.deposit ?? info.amount),
+            payoutHint: Number.isFinite(grossProfitRaw) ? grossProfitRaw : null,
+          });
+          const deposit = normalizedDeposit ?? 0;
           const activeIdNum = Number(info.active_id ?? 0);
           const activeDef = activeIdNum > 0 ? this.resolveActiveById(activeIdNum) : undefined;
           const asset =
@@ -3764,32 +4068,25 @@ export class IQOptionClient extends EventEmitter implements BrokerClient {
           const rawStr = serializeRawBrokerResponse(info);
 
           let resolvedSettlement: OrderSettlement | null = null;
-          let resolvedPosStatus: BrokerOptionPositionRecord['status'] = 'OPEN';
-          let resolvedNet: number | null = null;
-          let resolvedPayout: number | null = null;
-          let resultPending = false;
+          const sanitizedBet =
+            winStr !== '' || Number.isFinite(grossProfitRaw)
+              ? this.sanitizeOptionOutcome({
+                  winStr,
+                  amount: deposit > 0 ? deposit : null,
+                  rawPayout: Number.isFinite(grossProfitRaw) ? grossProfitRaw : null,
+                })
+              : { status: 'OPEN' as const, profit: null, payoutAmount: null, resultPending: false };
+          const resolvedPosStatus: BrokerOptionPositionRecord['status'] = sanitizedBet.status;
+          const resolvedNet: number | null = sanitizedBet.profit;
+          const resolvedPayout: number | null = sanitizedBet.payoutAmount;
+          const resultPending = sanitizedBet.resultPending;
 
-          if (winStr === 'equal' && deposit > 0) {
-            resolvedPosStatus = 'EQUAL';
-            resolvedNet = 0;
-            resolvedPayout = Number(deposit.toFixed(2));
-          } else if (winStr === 'win' && Number.isFinite(grossProfitRaw) && deposit > 0) {
-            resolvedPosStatus = 'WIN';
-            resolvedPayout = Number(grossProfitRaw.toFixed(2));
-            resolvedNet = Number((grossProfitRaw - deposit).toFixed(2));
-          } else if ((winStr === 'loose' || winStr === 'loss') && deposit > 0) {
-            resolvedPosStatus = 'LOSS';
-            resolvedPayout = Number.isFinite(grossProfitRaw)
-              ? Number(Math.max(0, grossProfitRaw).toFixed(2))
-              : 0;
-            resolvedNet = Number.isFinite(grossProfitRaw)
-              ? Number((grossProfitRaw - deposit).toFixed(2))
-              : Number((-deposit).toFixed(2));
-          } else if (winStr !== '') {
-            resultPending = true;
-          }
-
-          if (resolvedPosStatus !== 'OPEN' && resolvedNet !== null) {
+          if (
+            (resolvedPosStatus === 'WIN' ||
+              resolvedPosStatus === 'LOSS' ||
+              resolvedPosStatus === 'EQUAL') &&
+            resolvedNet !== null
+          ) {
             resolvedSettlement = {
               orderId: cleanKey,
               linkedIds: [cleanKey],

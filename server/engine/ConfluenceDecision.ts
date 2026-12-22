@@ -2,8 +2,10 @@ import type {
   Candle,
   EbookDecisionStage,
   LogicaDoPrecoSnapshot,
+  MarketCategory,
   TradeDirection,
 } from '../../shared/types.ts';
+import { evaluateContextualWeaknessExhaustion } from './ContextualWeaknessEngine.ts';
 import {
   confirmAndDecideDoublePosition,
   identifyDoublePosition,
@@ -40,6 +42,7 @@ export function evaluateLogicaDoPreco(params: {
   volatilityState: 'IDEAL' | 'BAIXA' | 'EXTREMA';
   minConfidence: number;
   serverTimestampSec?: number;
+  marketCategory?: MarketCategory;
 }): LogicaDoPrecoSnapshot {
   const {
     candles,
@@ -51,6 +54,7 @@ export function evaluateLogicaDoPreco(params: {
     volatilityState,
     minConfidence,
     serverTimestampSec,
+    marketCategory = 'MERCADO_ABERTO',
   } = params;
 
   const { closedCandles, formingCandleExcluded } = resolveClosedCandles(candles, serverTimestampSec);
@@ -418,6 +422,45 @@ export function evaluateLogicaDoPreco(params: {
       ? `Ciclo lateral: priorizar abertura/pico de vela nos ${peakWindow} junto às defesas.`
       : `Ciclo ${marketCycleLabel}: entrada preferencial na abertura da próxima vela (${durationMinutes}m) se sem travamento.`;
 
+  const preContextSide: 'CALL' | 'PUT' | 'AGUARDAR' =
+    bullScore > bearScore ? 'CALL' : bearScore > bullScore ? 'PUT' : 'AGUARDAR';
+  const contextWeaknessExhaustion = evaluateContextualWeaknessExhaustion({
+    closedCandles,
+    atr,
+    marketCategory,
+    commandCandleEbook,
+    buyerDefenses,
+    sellerDefenses,
+    proposedDirection: preContextSide,
+  });
+
+  // Contextual rules: require confirmation for exhaustion/double top/bottom, reject isolated candles & tight space
+  if (contextWeaknessExhaustion.doubleExtremity.detected) {
+    if (contextWeaknessExhaustion.doubleExtremity.structureShiftConfirmed) {
+      if (contextWeaknessExhaustion.doubleExtremity.pattern === 'FUNDO_DUPLO') {
+        confluencesBull.push(contextWeaknessExhaustion.doubleExtremity.note);
+        bullScore += 18;
+      } else if (contextWeaknessExhaustion.doubleExtremity.pattern === 'TOPO_DUPLO') {
+        confluencesBear.push(contextWeaknessExhaustion.doubleExtremity.note);
+        bearScore += 18;
+      }
+    } else if (contextWeaknessExhaustion.doubleExtremity.stage === 'INATIVO') {
+      conflicts.push(contextWeaknessExhaustion.doubleExtremity.note);
+    }
+  }
+  if (contextWeaknessExhaustion.confirmation.confirmed) {
+    if (contextWeaknessExhaustion.confirmation.direction === 'CALL') {
+      confluencesBull.push(`Confirmação estrutural após fraqueza/exaustão: ${contextWeaknessExhaustion.confirmation.reasons[0] || 'força compradora'}`);
+      bullScore += 14;
+    } else if (contextWeaknessExhaustion.confirmation.direction === 'PUT') {
+      confluencesBear.push(`Confirmação estrutural após fraqueza/exaustão: ${contextWeaknessExhaustion.confirmation.reasons[0] || 'força vendedora'}`);
+      bearScore += 14;
+    }
+  }
+  if (contextWeaknessExhaustion.classification === 'ESPAÇO_INSUFICIENTE') {
+    conflicts.push(`Espaço insuficiente até à próxima zona de rejeição (${contextWeaknessExhaustion.chartContext.freeSpaceRatioAtr}x range).`);
+  }
+
   const dominantSide: 'CALL' | 'PUT' | null =
     bullScore > bearScore ? 'CALL' : bearScore > bullScore ? 'PUT' : null;
   const dominantScore = Math.min(100, Math.max(bullScore, bearScore));
@@ -431,7 +474,6 @@ export function evaluateLogicaDoPreco(params: {
     expirationCompatible &&
     conflicts.length === 0 &&
     dominantSide !== null &&
-    dominantScore >= minConfidence &&
     dominantConfluences.length >= 2
   ) {
     decisionStage = 'ENTRADA';
@@ -499,6 +541,7 @@ export function evaluateLogicaDoPreco(params: {
     expirationCompatible,
     timingNote,
     explanation,
+    contextWeaknessExhaustion,
   };
 }
 

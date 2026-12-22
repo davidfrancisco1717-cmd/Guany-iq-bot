@@ -133,7 +133,7 @@ export function analyzeThirdCandleLotConnection(
       doubleOrTriplePosition: false,
       scoreContribution: 4,
       authorized: false,
-      reason: `Defesa contrária demasiado próxima (${defenseDistanceAtr.toFixed(2)} ATR < min ${minRequiredAtrSpace.toFixed(2)}).`,
+      reason: `Defesa contrária demasiado próxima (${defenseDistanceAtr.toFixed(2)}x range < min ${minRequiredAtrSpace.toFixed(2)}).`,
     };
   }
 
@@ -181,6 +181,6 @@ export function analyzeThirdCandleLotConnection(
     doubleOrTriplePosition,
     scoreContribution: Math.min(15, scoreContribution),
     authorized,
-    reason: `Módulo Continuação 3ª Vela & Conexão de Lotes aprovado (${isBuyMovement ? 'CALL' : 'PUT'}). Espaço até defesa: ${defenseDistanceAtr.toFixed(2)} ATR.`,
+    reason: `Módulo Continuação 3ª Vela & Conexão de Lotes aprovado (${isBuyMovement ? 'CALL' : 'PUT'}). Espaço até defesa: ${defenseDistanceAtr.toFixed(2)}x range.`,
   };
 }

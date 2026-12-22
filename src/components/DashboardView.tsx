@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, ShieldAlert, WifiOff } from 'lucide-react';
 import { normalizeMarketType } from '../../shared/market.ts';
 import type {
@@ -11,6 +11,7 @@ import type {
 import { ApiControlError, apiClient } from '../api/client.ts';
 import { formatExpirationLabel } from '../utils/timeframeLabels.ts';
 import { EntryConfirmationModal } from './EntryConfirmationModal.tsx';
+import { GuanyAiAdminModal } from './GuanyAiAdminModal.tsx';
 import { HistoryModal } from './HistoryModal.tsx';
 import { TopHeader } from './layout/TopHeader.tsx';
 import { RealAccountModal } from './RealAccountModal.tsx';
@@ -57,6 +58,7 @@ export function DashboardView({
   const [realModalOpen, setRealModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState>(null);
 
   const selectedMarket: MarketType =
@@ -75,6 +77,31 @@ export function DashboardView({
 
   const isBotStopped =
     operationalState === 'STOPPED' || operationalState === 'ERROR';
+
+  const prevOpStateRef = useRef<CentralExecutionState>(operationalState);
+  useEffect(() => {
+    const prev = prevOpStateRef.current;
+    prevOpStateRef.current = operationalState;
+    if (
+      prev !== operationalState &&
+      (operationalState === 'STOPPED' ||
+        operationalState === 'PAUSED' ||
+        operationalState === 'ERROR' ||
+        operationalState === 'STOPPING')
+    ) {
+      setFeedback((curr) => {
+        if (!curr || curr.type !== 'success') return curr;
+        if (
+          curr.text.includes('iniciado') ||
+          curr.text.includes('RUNNING') ||
+          curr.text.includes('sincronizado')
+        ) {
+          return null;
+        }
+        return curr;
+      });
+    }
+  }, [operationalState]);
 
   const realBalance = snapshot.balances.find((b) => b.mode === 'REAL');
   const currency = snapshot.activeBalance?.currency || 'USD';
@@ -229,21 +256,13 @@ export function DashboardView({
         if (
           isBotStopped &&
           (Math.abs(stakeAmount - snapshot.config.stakeAmount) > 0.0001 ||
-            Math.abs(dailyProfitTarget - snapshot.config.dailyProfitTarget) > 0.0001 ||
-            snapshot.config.assetSelectionMode !== 'AUTO' ||
-            snapshot.config.preferredStrategy !== 'AUTO')
+            Math.abs(dailyProfitTarget - snapshot.config.dailyProfitTarget) > 0.0001)
         ) {
           const updated = await apiClient.updateConfig({
             selectedMarket: targetMarket,
             tradingMode: targetMarket,
-            assetSelectionMode: 'AUTO',
-            preferredStrategy: 'AUTO',
             stakeAmount,
             dailyProfitTarget,
-            maxExposureAmount: Math.max(
-              snapshot.config.maxExposureAmount ?? 10,
-              stakeAmount * (snapshot.config.maxConcurrentTrades || 2),
-            ),
           });
           onSnapshotChange(updated);
         }
@@ -451,7 +470,11 @@ export function DashboardView({
         `Expiração fixa definida para ${label}. O robô usará exclusivamente este tempo.`,
       );
     } else if (current.type === 'logout') {
-      await apiClient.logout();
+      try {
+        await apiClient.logout();
+      } catch {
+        // Ignore session expired or invalid errors during logout
+      }
       onLoggedOut();
     }
   };
@@ -477,6 +500,7 @@ export function DashboardView({
 
   const handleOpenSettings = useCallback(() => setSettingsModalOpen(true), []);
   const handleOpenHistory = useCallback(() => setHistoryModalOpen(true), []);
+  const handleOpenAiAdmin = useCallback(() => setAiModalOpen(true), []);
 
   const handleStartAutonomousProp = useCallback(
     (params: {
@@ -510,6 +534,7 @@ export function DashboardView({
           onOpenSettings={handleOpenSettings}
           onOpenAccountSwitch={handleOpenSettings}
           onOpenHistory={handleOpenHistory}
+          onOpenAiAdmin={handleOpenAiAdmin}
           onLogout={requestLogout}
         />
       </PanelErrorBoundary>
@@ -628,6 +653,56 @@ export function DashboardView({
           </div>
         )}
 
+        {/* Limited Broker Sync Capability Banner */}
+        {snapshot.connectionStatus === 'CONNECTED' &&
+          snapshot.brokerCapabilities &&
+          (!snapshot.brokerCapabilities.supportsOpenPositionQuery ||
+            !snapshot.brokerCapabilities.supportsClosedHistoryQuery) && (
+            <div
+              role="note"
+              className="px-3.5 py-2.5 rounded-lg border border-[#F5C451]/45 bg-[#1a1506] text-xs flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-[#F5C451] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <span className="font-mono font-bold uppercase text-[#F5C451] mr-2">
+                  Sincronização Limitada
+                </span>
+                <span className="text-[var(--theme-text-primary)]/90">
+                  {snapshot.brokerCapabilities.syncNote}
+                </span>
+              </div>
+            </div>
+          )}
+
+        {/* Invalid Financial State Guard Banner */}
+        {(snapshot.riskStats?.financialDataInvalid || snapshot.riskStats?.criticalIntegrityError) && (
+          <div
+            role="alert"
+            className="px-3.5 py-2.5 rounded-lg border border-[#FF4655]/60 bg-[#1b080b] text-xs flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <ShieldAlert className="w-4 h-4 text-[#FF4655] shrink-0" />
+              <div>
+                <span className="font-mono font-bold uppercase text-[#FF4655] mr-2">
+                  ESTADO FINANCEIRO INDISPONÍVEL
+                </span>
+                <span className="text-[var(--theme-text-primary)]">
+                  {snapshot.riskStats.financialDataInvalidReason ||
+                    snapshot.riskStats.criticalIntegrityError}
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void handleSyncNow()}
+              className="min-h-[30px] px-2.5 py-1 rounded border border-[#FF4655]/50 bg-[#2b0b10] hover:bg-[#3a1017] text-[#FF8A94] font-mono text-[11px] font-semibold"
+            >
+              Reconciliar agora
+            </button>
+          </div>
+        )}
+
         {feedback && (
           <div
             role="status"
@@ -700,10 +775,22 @@ export function DashboardView({
       <HistoryModal
         open={historyModalOpen}
         tradingMode={selectedMarket}
+        accountMode={snapshot.accountMode}
+        totalTradesCount={snapshot.totalTradesCount}
         trades={historyModalTrades}
         forexPositions={historyModalForexPositions}
         currency={currency}
         onClose={() => setHistoryModalOpen(false)}
+      />
+
+      {/* Admin-only GUANY AI Continuous Learning Modal */}
+      <GuanyAiAdminModal
+        open={aiModalOpen}
+        activeAsset={snapshot.config.activeChartAsset || snapshot.config.selectedAssets[0] || ''}
+        timeframeSeconds={snapshot.config.timeframeSeconds}
+        durationMinutes={snapshot.config.durationMinutes}
+        currency={currency}
+        onClose={() => setAiModalOpen(false)}
       />
 
       {/* Real Account Modal */}

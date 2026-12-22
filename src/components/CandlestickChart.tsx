@@ -21,34 +21,6 @@ interface CandlestickChartProps {
   visualPrefs?: TerminalVisualPrefs;
 }
 
-function computeEmaSeries(closes: number[], period: number): number[] {
-  if (closes.length === 0) return [];
-  const k = 2 / (period + 1);
-  const res = [closes[0]];
-  for (let i = 1; i < closes.length; i++) {
-    res.push(closes[i] * k + res[i - 1] * (1 - k));
-  }
-  return res;
-}
-
-function computeBbSeries(closes: number[], period = 20, mult = 2) {
-  const upper: (number | null)[] = [];
-  const lower: (number | null)[] = [];
-  for (let i = 0; i < closes.length; i++) {
-    if (i < period - 1) {
-      upper.push(null);
-      lower.push(null);
-      continue;
-    }
-    const slice = closes.slice(i - period + 1, i + 1);
-    const mean = slice.reduce((a, b) => a + b, 0) / period;
-    const std = Math.sqrt(slice.reduce((a, b) => a + (b - mean) ** 2, 0) / period);
-    upper.push(mean + mult * std);
-    lower.push(mean - mult * std);
-  }
-  return { upper, lower };
-}
-
 export function CandlestickChart({
   asset,
   broker = 'IQ_OPTION',
@@ -134,25 +106,8 @@ export function CandlestickChart({
       return;
     }
 
-    const allCloses = candles.map((c) => c.close);
-    const fullEma9 = computeEmaSeries(allCloses, 9);
-    const fullEma21 = computeEmaSeries(allCloses, 21);
-    const fullBb = computeBbSeries(allCloses, 20, 2);
-
-    const sliceStart = visibleSlice.startIdx;
-    const ema9 = fullEma9.slice(sliceStart, sliceStart + visibleCandles.length);
-    const ema21 = fullEma21.slice(sliceStart, sliceStart + visibleCandles.length);
-    const bbUpper = fullBb.upper.slice(sliceStart, sliceStart + visibleCandles.length);
-    const bbLower = fullBb.lower.slice(sliceStart, sliceStart + visibleCandles.length);
-
     let minPrice = Math.min(...visibleCandles.map((c) => c.min));
     let maxPrice = Math.max(...visibleCandles.map((c) => c.max));
-    if (visualPrefs.showAuxIndicatorsOnChart) {
-      for (let i = 0; i < visibleCandles.length; i++) {
-        if (bbUpper[i] !== null) maxPrice = Math.max(maxPrice, bbUpper[i]!);
-        if (bbLower[i] !== null) minPrice = Math.min(minPrice, bbLower[i]!);
-      }
-    }
     if (indicators?.supportLevel) minPrice = Math.min(minPrice, indicators.supportLevel);
     if (indicators?.resistanceLevel) maxPrice = Math.max(maxPrice, indicators.resistanceLevel);
 
@@ -477,30 +432,7 @@ export function CandlestickChart({
       ctx.restore();
     }
 
-    // Auxiliary Indicators (BB + EMA 9 / EMA 21)
-    if (visualPrefs.showAuxIndicatorsOnChart) {
-      ctx.strokeStyle = 'rgba(0, 168, 107, 0.22)';
-      ctx.lineWidth = 1;
-      for (const band of [bbUpper, bbLower]) {
-        ctx.beginPath();
-        let started = false;
-        for (let i = 0; i < band.length; i++) {
-          const val = band[i];
-          if (val === null) continue;
-          const x = padLeft + i * stepX + stepX / 2;
-          const y = yFor(val);
-          if (!started) {
-            ctx.moveTo(x, y);
-            started = true;
-          } else {
-            ctx.lineTo(x, y);
-          }
-        }
-        ctx.stroke();
-      }
-    }
-
-    // Candlesticks (#00FF88 up, #FF4655 down)
+    // Pure OHLC Candlesticks (#00FF88 up, #FF4655 down) — zero technical indicators
     for (let i = 0; i < visibleCandles.length; i++) {
       const c = visibleCandles[i];
       const cx = padLeft + i * stepX + stepX / 2;
@@ -523,23 +455,6 @@ export function CandlestickChart({
       const top = Math.min(yOpen, yClose);
       const height = Math.max(1.5, Math.abs(yClose - yOpen));
       ctx.fillRect(cx - bodyW / 2, top, bodyW, height);
-    }
-
-    if (visualPrefs.showAuxIndicatorsOnChart) {
-      const drawLine = (series: number[], stroke: string) => {
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        for (let i = 0; i < series.length; i++) {
-          const x = padLeft + i * stepX + stepX / 2;
-          const y = yFor(series[i]);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-      };
-      drawLine(ema9, 'rgba(0, 245, 160, 0.65)');
-      drawLine(ema21, 'rgba(245, 196, 81, 0.72)');
     }
 
     // Current price line (always latest candle close in view or live latest candle)
@@ -717,12 +632,6 @@ export function CandlestickChart({
             <span className="w-2.5 h-2.5 rounded-xs bg-[#F5C451] inline-block" />
             Pavio Pendente / Tripla Posição (TP) / Liquidez
           </span>
-          {visualPrefs.showAuxIndicatorsOnChart && (
-            <span className="flex items-center gap-1.5">
-              <span className="w-3 h-0.5 bg-[#00F5A0]/70 inline-block" />
-              EMA 9 &amp; EMA 21 (Aux)
-            </span>
-          )}
         </div>
       )}
 

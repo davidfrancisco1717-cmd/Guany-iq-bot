@@ -18,7 +18,7 @@ import type {
   TradeDirection,
   TradeSignalAnalysis,
 } from '../../shared/types.ts';
-import { DEFAULT_MULTI_INDICATOR_CONFIG } from './MultiIndicatorEngine.ts';
+import { medianCandleRange } from './PriceRangeHelper.ts';
 import { buildCalculatingScoreEvaluation } from './TechnicalScoringEngine.ts';
 
 export interface PendingAntiLossCandidate {
@@ -152,20 +152,13 @@ function analyzeFlowFromClosedCandles(params: {
     }
   }
 
-  const emaGap = indicators.ema9 - indicators.ema21;
-  const atr = Math.max(1e-9, indicators.atr14);
-  const ema50 = multiIndicators?.trend.ema50;
-  const emaAlignedBull =
-    emaGap > atr * 0.04 &&
-    last.close >= indicators.ema9 &&
-    (ema50 === undefined || ema50 === 0 || indicators.ema21 >= ema50);
-  const emaAlignedBear =
-    emaGap < -atr * 0.04 &&
-    last.close <= indicators.ema9 &&
-    (ema50 === undefined || ema50 === 0 || indicators.ema21 <= ema50);
-
+  const candleScale = Math.max(1e-9, medianCandleRange(closedCandles, 14));
   const netMove = recent3.length >= 2 ? recent3[recent3.length - 1].close - recent3[0].open : 0;
-  const netMoveAtr = netMove / atr;
+  const netMoveScale = netMove / candleScale;
+  const structBull = priceAction.structureTag === 'HH/HL';
+  const structBear = priceAction.structureTag === 'LH/LL';
+  const emaAlignedBull = structBull && bullBars >= 3;
+  const emaAlignedBear = structBear && bearBars >= 3;
 
   let bullScore = 0;
   let bearScore = 0;
@@ -173,17 +166,17 @@ function analyzeFlowFromClosedCandles(params: {
   if (buyerRatio >= 0.58) bullScore += 30;
   else if (sellerRatio >= 0.58) bearScore += 30;
 
-  if (bullBars >= 4) bullScore += 18;
-  else if (bearBars >= 4) bearScore += 18;
+  if (bullBars >= 4) bullScore += 20;
+  else if (bearBars >= 4) bearScore += 20;
 
-  if (emaAlignedBull) bullScore += 22;
-  else if (emaAlignedBear) bearScore += 22;
+  if (structBull) bullScore += 20;
+  else if (structBear) bearScore += 20;
 
   if (priceAction.marketState === 'TENDÊNCIA DE ALTA') bullScore += 18;
   else if (priceAction.marketState === 'TENDÊNCIA DE BAIXA') bearScore += 18;
 
-  if (netMoveAtr >= 0.45 && avgClosePos >= 0.55) bullScore += 12;
-  else if (netMoveAtr <= -0.45 && avgClosePos <= 0.45) bearScore += 12;
+  if (netMoveScale >= 0.45 && avgClosePos >= 0.55) bullScore += 12;
+  else if (netMoveScale <= -0.45 && avgClosePos <= 0.45) bearScore += 12;
 
   if (last.close > prev.close && last.close > last.open) bullScore += 8;
   if (last.close < prev.close && last.close < last.open) bearScore += 8;
@@ -202,7 +195,7 @@ function analyzeFlowFromClosedCandles(params: {
     flowStrength = Math.max(10, Math.min(48, Math.round(Math.abs(bullScore - bearScore) + 25)));
   }
 
-  const detail = `Fluxo ${flow} (Força ${flowStrength}/100 · Compra ${Math.round(buyerRatio * 100)}% / Venda ${Math.round(sellerRatio * 100)}% · EMA9/21 ${emaGap >= 0 ? 'Alta' : 'Baixa'} · Seq ${continuityCount})`;
+  const detail = `Fluxo OHLC ${flow} (Força ${flowStrength}/100 · Compra ${Math.round(buyerRatio * 100)}% / Venda ${Math.round(sellerRatio * 100)}% · Estrutura ${priceAction.structureTag} · Seq ${continuityCount})`;
 
   return {
     flow,
@@ -230,7 +223,7 @@ function detectManipulationOnClosedCandles(params: {
   const { closedCandles, indicators, priceAction, logicaDoPreco, proposedDirection } = params;
   const last = closedCandles[closedCandles.length - 1];
   const prev = closedCandles[closedCandles.length - 2] ?? last;
-  const atr = Math.max(1e-9, indicators.atr14);
+  const candleScale = Math.max(1e-9, medianCandleRange(closedCandles, 14));
 
   const baseline = closedCandles.slice(-21, -1);
   const avgSpan =
@@ -246,23 +239,23 @@ function detectManipulationOnClosedCandles(params: {
   const lowerWickPct = (lowerWick / lastSpan) * 100;
   const bodyPct = (lastBody / lastSpan) * 100;
 
-  // 1. Giant anomaly / institutional spike candle (>2.55x ATR or >2.8x avgSpan)
-  if (lastSpan > atr * 2.55 || lastSpan > avgSpan * 2.85) {
+  // 1. Giant anomaly / spike candle (>2.6x median candle range or >2.85x avgSpan)
+  if (lastSpan > candleScale * 2.6 || lastSpan > avgSpan * 2.85) {
     return {
       detected: true,
-      reason: `Vela anómala/spike detetada (${(lastSpan / atr).toFixed(2)}x ATR) — provável captura de liquidez ou exaustão.`,
+      reason: `Vela anómala/spike detetada (${(lastSpan / candleScale).toFixed(2)}x da amplitude mediana) — provável captura de liquidez ou exaustão.`,
     };
   }
 
-  // 2. Stop-hunt wick trap: huge wick (>62%) snapping back into prior bar range with tiny/opposite body
+  // 2. Stop-hunt wick trap: huge wick snapping back into prior bar range
   const prevHigh = Math.max(...closedCandles.slice(-6, -1).map((c) => c.max));
   const prevLow = Math.min(...closedCandles.slice(-6, -1).map((c) => c.min));
   const bullStopHunt =
-    last.max > prevHigh + atr * 0.2 &&
+    last.max > prevHigh + candleScale * 0.2 &&
     last.close <= prevHigh &&
     upperWickPct >= 56;
   const bearStopHunt =
-    last.min < prevLow - atr * 0.2 &&
+    last.min < prevLow - candleScale * 0.2 &&
     last.close >= prevLow &&
     lowerWickPct >= 56;
 
@@ -312,25 +305,11 @@ function detectManipulationOnClosedCandles(params: {
     };
   }
 
-  // 6. Extreme blow-off RSI
-  if (proposedDirection === 'CALL' && indicators.rsi14 >= 82) {
-    return {
-      detected: true,
-      reason: `Sobrecompra extrema (RSI ${indicators.rsi14.toFixed(1)}) — risco de correção contra CALL.`,
-    };
-  }
-  if (proposedDirection === 'PUT' && indicators.rsi14 <= 18) {
-    return {
-      detected: true,
-      reason: `Sobrevenda extrema (RSI ${indicators.rsi14.toFixed(1)}) — risco de repique contra PUT.`,
-    };
-  }
-
-  // 7. Extreme erratic market volatility
+  // 6. Extreme erratic market volatility (raw candle range)
   if (indicators.volatilityState === 'EXTREMA') {
     return {
       detected: true,
-      reason: 'Volatilidade extrema / picos erráticos detetados no fecho.',
+      reason: 'Amplitude extrema / picos erráticos detetados no fecho.',
     };
   }
 
@@ -617,13 +596,13 @@ export function evaluateInternalBinaryValidation(params: {
     ((targetDirection === 'CALL' &&
       ((priceAction.marketState === 'REVERSÃO PROVÁVEL' && priceAction.chochDirection !== 'ALTA' && !hasBrokenRes) ||
         (priceAction.premiumDiscountZone === 'PREMIUM' &&
-          priceAction.rangePositionPercent >= 84 &&
-          (priceAction.marketState !== 'TENDÊNCIA DE ALTA' || indicators.rsi14 >= 68)))) ||
+          priceAction.rangePositionPercent >= 88 &&
+          priceAction.marketState !== 'TENDÊNCIA DE ALTA'))) ||
       (targetDirection === 'PUT' &&
         ((priceAction.marketState === 'REVERSÃO PROVÁVEL' && priceAction.chochDirection !== 'BAIXA' && !hasBrokenSup) ||
           (priceAction.premiumDiscountZone === 'DISCOUNT' &&
-            priceAction.rangePositionPercent <= 16 &&
-            (priceAction.marketState !== 'TENDÊNCIA DE BAIXA' || indicators.rsi14 <= 32)))));
+            priceAction.rangePositionPercent <= 12 &&
+            priceAction.marketState !== 'TENDÊNCIA DE BAIXA'))));
 
   // Etapa 8 & 9: Decisão final e janela de até 2 velas seguintes fechadas
   // Hard blockers cancel any pending confirmation window immediately
@@ -898,26 +877,7 @@ export function evaluateIndependentModuleVotes(params: {
     candidateMap.set(c.strategyId, c);
   }
 
-  // 1. Multi-Indicadores (sempre obrigatório)
-  const multiVote: IndependentModuleVote = multiIndicators
-    ? {
-        moduleId: 'MULTI_INDICADORES',
-        moduleName: 'Multi-Indicadores',
-        vote: multiIndicators.decision,
-        applicable: true,
-        mandatory: true,
-        reason: multiIndicators.reason,
-      }
-    : {
-        moduleId: 'MULTI_INDICADORES',
-        moduleName: 'Multi-Indicadores',
-        vote: 'HOLD',
-        applicable: true,
-        mandatory: true,
-        reason: 'Snapshot Multi-Indicadores indisponível.',
-      };
-
-  // 2. Anti Loss Flow (sempre obrigatório)
+  // 1. Anti Loss Flow (sempre obrigatório — ZERO indicadores técnicos)
   const alfVote: IndependentModuleVote = {
     moduleId: 'ANTI_LOSS_FLOW',
     moduleName: 'Anti Loss Flow',
@@ -1073,8 +1033,8 @@ export function evaluateIndependentModuleVotes(params: {
         (strengthWeakness.structure === 'TRANSIÇÃO DE TENDÊNCIA' &&
           strengthWeakness.breakoutClass !== 'ROMPIMENTO CONFIRMADO') ||
         (strengthWeakness.movementClass === 'CORREÇÃO' &&
-          ((multiIndicators?.decision === 'CALL' && strengthWeakness.structure === 'TENDÊNCIA DE BAIXA') ||
-            (multiIndicators?.decision === 'PUT' && strengthWeakness.structure === 'TENDÊNCIA DE ALTA')))),
+          ((antiLossFlow.decision === 'CALL' && strengthWeakness.structure === 'TENDÊNCIA DE BAIXA') ||
+            (antiLossFlow.decision === 'PUT' && strengthWeakness.structure === 'TENDÊNCIA DE ALTA')))),
   );
   const swrDirVote: 'CALL' | 'PUT' | 'HOLD' = strengthWeakness
     ? swrHazard
@@ -1095,7 +1055,6 @@ export function evaluateIndependentModuleVotes(params: {
   };
 
   const votes: IndependentModuleVote[] = [
-    multiVote,
     alfVote,
     swrVote,
     paVote,
@@ -1174,17 +1133,11 @@ export function getInitialInternalEngineStatus(): InternalEngineStatus {
     authorizedSignalId: null,
     regime: 'MERCADO INDEFINIDO',
     trendVote: 'NEUTRAL',
-    adx14: 0,
-    adxClassification: 'FRACA',
-    rsi14: 50,
-    stochK: 50,
-    stochD: 50,
-    macdVote: 'NEUTRAL',
     volatilityLabel: 'A aguardar',
     volatilityAcceptable: false,
     agreedFamiliesCount: 0,
     closedCandlesCount: 0,
-    requiredCandlesCount: DEFAULT_MULTI_INDICATOR_CONFIG.minRequiredClosedCandles,
+    requiredCandlesCount: 40,
     flow: 'NEUTRO',
     antiLossFlowActive: true,
     manipulationDetected: false,
@@ -1212,7 +1165,7 @@ export function getInitialInternalEngineStatus(): InternalEngineStatus {
       reason: 'A aguardar início da análise e recolha de velas fechadas.',
     }),
     empiricalStats: undefined,
-    reason: 'Motor Multi-Indicadores + Anti Loss Flow pronto localmente.',
+    reason: 'Leitura do Preço Puro + Anti Loss Flow pronto localmente (sem indicadores técnicos).',
     steps: [],
     checkedAt: Date.now(),
   };
@@ -1222,7 +1175,7 @@ export function buildInternalEngineStatusFromAnalysis(
   analysis: TradeSignalAnalysis,
 ): InternalEngineStatus {
   const alf = analysis.antiLossFlow;
-  const mi = analysis.multiIndicators;
+  const pure = analysis.purePriceReading;
   const swr = analysis.strengthWeakness;
   const rawDecision: 'CALL' | 'PUT' | 'HOLD' =
     analysis.direction === 'CALL' || analysis.direction === 'PUT'
@@ -1230,14 +1183,7 @@ export function buildInternalEngineStatusFromAnalysis(
       : 'HOLD';
   const isApproved = rawDecision !== 'HOLD';
 
-  const volatilityLabel = mi
-    ? mi.volatility.atrAbnormal
-      ? `ANORMAL (${mi.volatility.atrRatio.toFixed(2)}x ATR)`
-      : mi.volatility.bbCompressed
-        ? `COMPRIMIDA (${(mi.volatility.bbWidthRatio * 100).toFixed(0)}%)`
-        : 'NORMAL'
-    : analysis.indicators.volatilityState;
-
+  const volatilityLabel = analysis.indicators.volatilityState;
   const latestTerminalMsg = swr?.terminalMessages[swr.terminalMessages.length - 1];
 
   return {
@@ -1248,19 +1194,27 @@ export function buildInternalEngineStatusFromAnalysis(
     entryAuthorized: isApproved,
     executingTrade: false,
     authorizedSignalId: isApproved ? (analysis.signalId ?? null) : null,
-    regime: mi?.regime ?? 'MERCADO INDEFINIDO',
-    trendVote: mi?.trend.vote ?? 'NEUTRAL',
-    adx14: mi?.strength.adx14 ?? 0,
-    adxClassification: mi?.strength.classification ?? 'FRACA',
-    rsi14: mi?.momentum.rsi14 ?? analysis.indicators.rsi14,
-    stochK: mi?.momentum.stochK ?? 50,
-    stochD: mi?.momentum.stochD ?? 50,
-    macdVote: mi?.impulse.vote ?? 'NEUTRAL',
+    regime:
+      analysis.indicators.volatilityState === 'EXTREMA'
+        ? 'VOLATILIDADE ANORMAL'
+        : pure?.structure === 'TENDENCIA_ALTA' || analysis.priceAction.marketState === 'TENDÊNCIA DE ALTA'
+          ? 'TENDÊNCIA DE ALTA'
+          : pure?.structure === 'TENDENCIA_BAIXA' || analysis.priceAction.marketState === 'TENDÊNCIA DE BAIXA'
+            ? 'TENDÊNCIA DE BAIXA'
+            : pure?.structure === 'CONSOLIDACAO' || analysis.priceAction.marketState === 'CONSOLIDAÇÃO'
+              ? 'MERCADO LATERAL'
+              : 'MERCADO INDEFINIDO',
+    trendVote:
+      analysis.indicators.trend === 'ALTA'
+        ? 'BULLISH'
+        : analysis.indicators.trend === 'BAIXA'
+          ? 'BEARISH'
+          : 'NEUTRAL',
     volatilityLabel,
-    volatilityAcceptable: mi?.volatility.acceptable ?? analysis.indicators.volatilityState === 'IDEAL',
-    agreedFamiliesCount: mi?.agreedFamiliesCount ?? 0,
-    closedCandlesCount: mi?.closedCandlesCount ?? 0,
-    requiredCandlesCount: mi?.requiredCandlesCount ?? DEFAULT_MULTI_INDICATOR_CONFIG.minRequiredClosedCandles,
+    volatilityAcceptable: analysis.indicators.volatilityState === 'IDEAL',
+    agreedFamiliesCount: analysis.independentSignals?.filter((s) => s.authorized && s.direction !== 'HOLD').length ?? 0,
+    closedCandlesCount: analysis.priceAction.moduleReport?.analysisDataUsed.candlesAnalyzed ?? 0,
+    requiredCandlesCount: 40,
     flow:
       alf?.flow ??
       (analysis.indicators.trend === 'ALTA'
@@ -1303,8 +1257,7 @@ export function buildInternalEngineStatusFromAnalysis(
     reason:
       analysis.diagnosticsSummary ||
       alf?.reason ||
-      mi?.reason ||
-      'Análise interna concluída.',
+      'Análise interna concluída (sem indicadores técnicos).',
     steps: alf?.steps ?? [],
     checkedAt: Date.now(),
   };

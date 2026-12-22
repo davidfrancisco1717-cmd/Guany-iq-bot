@@ -142,7 +142,7 @@ export function evaluateAllStrategies(params: {
       invalidationCriteria: !expOk
         ? `Módulo Primeiro Registo ignorado para expiração fixa de ${durationMinutes}m.`
         : fr.contradictions[0] || 'Rompimento limpo da região sem reação defensiva.',
-      riskNote: `Distância ATR: ${fr.returnAnalysis.distanceToRegionAtr.toFixed(2)}`,
+      riskNote: `Distância (range): ${fr.returnAnalysis.distanceToRegionAtr.toFixed(2)}`,
       reason: !expOk
         ? `Primeiro Registo incompatível com expiração fixa de ${durationMinutes}m neste timeframe.`
         : valid
@@ -457,14 +457,24 @@ export function evaluateAllStrategies(params: {
     },
     {
       step: 6,
-      question: '6. Os indicadores auxiliares (EMA9/21, RSI, MACD) não bloqueiam a direção?',
-      answer: `EMA9 ${indicators.ema9 > indicators.ema21 ? '>' : '<'} EMA21 · RSI ${indicators.rsi14.toFixed(1)} · MACD Hist ${indicators.macdHistogram >= 0 ? '+' : '-'}`,
-      passed:
-        finalDirection === 'CALL'
-          ? indicators.rsi14 < 78
+      question: '6. A sequência recente de velas OHLC apoia a direção?',
+      answer: (() => {
+        const last3 = candles.slice(-3);
+        const bull3 = last3.filter((c) => c.close > c.open).length;
+        const bear3 = last3.filter((c) => c.close < c.open).length;
+        return `Últimas 3 velas: ${bull3} alta / ${bear3} baixa (leitura OHLC pura)`;
+      })(),
+      passed: (() => {
+        const last3 = candles.slice(-3);
+        if (last3.length === 0) return false;
+        const bull3 = last3.filter((c) => c.close > c.open).length;
+        const bear3 = last3.filter((c) => c.close < c.open).length;
+        return finalDirection === 'CALL'
+          ? bull3 >= 1
           : finalDirection === 'PUT'
-            ? indicators.rsi14 > 22
-            : true,
+            ? bear3 >= 1
+            : true;
+      })(),
     },
     {
       step: 7,
@@ -480,8 +490,8 @@ export function evaluateAllStrategies(params: {
     },
     {
       step: 9,
-      question: '9. A volatilidade está dentro da faixa operacional segura?',
-      answer: `Volatilidade ${indicators.volatilityState} (ATR ${indicators.atr14.toFixed(5)})`,
+      question: '9. A amplitude recente das velas OHLC está em faixa segura?',
+      answer: `Amplitude de mercado: ${indicators.volatilityState}`,
       passed: volOk,
     },
     {

@@ -17,58 +17,7 @@ import {
   computeForexTechnicalScore,
 } from './TechnicalScoringEngine.ts';
 
-function calcEMA(values: number[], period: number): number[] {
-  if (values.length === 0) return [];
-  const k = 2 / (period + 1);
-  const out: number[] = new Array(values.length).fill(values[0]);
-  let ema = values[0];
-  for (let i = 1; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
-    out[i] = ema;
-  }
-  return out;
-}
-
-function calcATR(candles: Candle[], period = 14): number {
-  if (candles.length < 2) return 0;
-  const trs: number[] = [];
-  for (let i = 1; i < candles.length; i++) {
-    const cur = candles[i];
-    const prevClose = candles[i - 1].close;
-    trs.push(
-      Math.max(
-        cur.max - cur.min,
-        Math.abs(cur.max - prevClose),
-        Math.abs(cur.min - prevClose),
-      ),
-    );
-  }
-  const slice = trs.slice(-period);
-  return slice.reduce((a, b) => a + b, 0) / Math.max(1, slice.length);
-}
-
-function calcRSI(values: number[], period = 14): number {
-  if (values.length <= period) return 50;
-  let gains = 0;
-  let losses = 0;
-  for (let i = 1; i <= period; i++) {
-    const diff = values[i] - values[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
-  }
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
-  for (let i = period + 1; i < values.length; i++) {
-    const diff = values[i] - values[i - 1];
-    const g = diff > 0 ? diff : 0;
-    const l = diff < 0 ? -diff : 0;
-    avgGain = (avgGain * (period - 1) + g) / period;
-    avgLoss = (avgLoss * (period - 1) + l) / period;
-  }
-  if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
-  const rs = avgGain / avgLoss;
-  return 100 - 100 / (1 + rs);
-}
+import { medianCandleRange } from './PriceRangeHelper.ts';
 
 function roundPrice(price: number, reference: number): number {
   const decimals = reference < 5 ? 5 : reference < 200 ? 3 : 2;
@@ -200,39 +149,29 @@ export function analyzeForexCfdMarket(params: {
   const dataFresh = candleAgeSec <= timeframeSeconds * 3;
   const tickSize = inferTickSize(closedCandles);
 
-  // 1. Trend & Volatility Analysis (EMAs 9/21/50 + ATR14)
-  const closes = closedCandles.map((c) => c.close);
-  const ema9 = calcEMA(closes, 9);
-  const ema21 = calcEMA(closes, 21);
-  const ema50 = calcEMA(closes, 50);
-  const rsi14 = calcRSI(closes, 14);
-  const lastIdx = closes.length - 1;
-
-  const e9 = ema9[lastIdx];
-  const e21 = ema21[lastIdx];
-  const e50 = ema50[lastIdx];
-  const e21Prev = ema21[Math.max(0, lastIdx - 3)];
-
-  const atr14 = Math.max(calcATR(closedCandles, 14), tickSize * 4);
+  // 1. Pure OHLC Candle Scale & Structural Trend (ZERO EMA / RSI / ATR indicators)
+  const atr14 = Math.max(medianCandleRange(closedCandles, 14), tickSize * 4);
   const avgCandleRange =
     closedCandles.slice(-20).reduce((acc, c) => acc + Math.max(0, c.max - c.min), 0) /
     Math.max(1, Math.min(20, closedCandles.length));
   const lastRange = Math.max(0, latestClosed.max - latestClosed.min);
-  const atrPct = currentPrice > 0 ? (atr14 / currentPrice) * 100 : 0;
+  const scalePct = currentPrice > 0 ? (atr14 / currentPrice) * 100 : 0;
 
   let volatilityState: ForexIntelligenceAnalysis['volatilityState'] = 'IDEAL';
-  if (atr14 <= 0 || atrPct < 0.006 || avgCandleRange <= 0) {
+  if (atr14 <= 0 || scalePct < 0.006 || avgCandleRange <= 0) {
     volatilityState = 'BAIXA';
-  } else if (lastRange > atr14 * 3.1 || atrPct > 0.9) {
+  } else if (lastRange > atr14 * 3.1 || scalePct > 0.9) {
     volatilityState = 'EXTREMA';
   }
 
+  // Raw OHLC displacement & candle sequence bias (no moving averages)
+  const recent6 = closedCandles.slice(-6);
+  const bullBars = recent6.filter((c) => c.close > c.open).length;
+  const bearBars = recent6.filter((c) => c.close < c.open).length;
+  const netMove = latestClosed.close - recent6[0].open;
   let trend: ForexIntelligenceAnalysis['trend'] = 'LATERAL';
-  if (e9 > e21 && e21 >= e50 * 0.9998 && e21 > e21Prev && latestClosed.close > e21) {
-    trend = 'ALTA';
-  } else if (e9 < e21 && e21 <= e50 * 1.0002 && e21 < e21Prev && latestClosed.close < e21) {
-    trend = 'BAIXA';
-  }
+  if (bullBars >= 4 && netMove > atr14 * 0.4) trend = 'ALTA';
+  else if (bearBars >= 4 && netMove < -atr14 * 0.4) trend = 'BAIXA';
 
   // 2. Smart Money Concepts (SMC): Swings, BOS, CHoCH, Liquidity Pools/Sweeps, Order Blocks, FVGs, Premium/Discount
   const smc = analyzeSmcStructure({
@@ -241,6 +180,8 @@ export function analyzeForexCfdMarket(params: {
     tickSize,
     lookbackSwings: 3,
   });
+  if (smc.structure === 'HH/HL') trend = 'ALTA';
+  else if (smc.structure === 'LH/LL') trend = 'BAIXA';
 
   // 3. Wyckoff Institutional Cycle & Events (Acumulação, Distribuição, Spring, Upthrust, SOS, SOW, Test)
   const wyckoff = evaluateWyckoffForForex({
@@ -529,8 +470,8 @@ export function analyzeForexCfdMarket(params: {
     if (strengthWeakness.decision === 'CALL') confirmedModules.push('Força, Fraqueza & Reversão (Força Compradora)');
     else if (strengthWeakness.decision === 'PUT') conflictingModules.push('Força, Fraqueza & Reversão (Força Vendedora)');
 
-    if (trend === 'ALTA' && rsi14 > 45 && rsi14 < 72) confirmedModules.push('Indicadores Técnicos (Momentum Alta)');
-    else if (rsi14 < 40) conflictingModules.push('Indicadores Técnicos (RSI Fraco)');
+    if (trend === 'ALTA' && bullBars >= 3) confirmedModules.push('Leitura OHLC (Sequência Compradora)');
+    else if (bearBars >= 4) conflictingModules.push('Leitura OHLC (Sequência Vendedora)');
 
     if (smc.premiumDiscountZone === 'DISCOUNT') confirmedModules.push('SMC (Zona Discount)');
   } else if (candidateDirection === 'SELL') {
@@ -553,13 +494,13 @@ export function analyzeForexCfdMarket(params: {
     if (strengthWeakness.decision === 'PUT') confirmedModules.push('Força, Fraqueza & Reversão (Força Vendedora)');
     else if (strengthWeakness.decision === 'CALL') conflictingModules.push('Força, Fraqueza & Reversão (Força Compradora)');
 
-    if (trend === 'BAIXA' && rsi14 < 55 && rsi14 > 28) confirmedModules.push('Indicadores Técnicos (Momentum Baixa)');
-    else if (rsi14 > 60) conflictingModules.push('Indicadores Técnicos (RSI Comprado)');
+    if (trend === 'BAIXA' && bearBars >= 3) confirmedModules.push('Leitura OHLC (Sequência Vendedora)');
+    else if (bullBars >= 4) conflictingModules.push('Leitura OHLC (Sequência Compradora)');
 
     if (smc.premiumDiscountZone === 'PREMIUM') confirmedModules.push('SMC (Zona Premium)');
   }
 
-  // Pontuação técnica REAL e DINÂMICA 0-100 para Forex CFD (11 famílias SMC & Wyckoff, ZERO teto fixo em 75)
+  // Pontuação técnica baseada exclusivamente em SMC, Wyckoff e OHLC puro (ZERO indicadores)
   const freshIssueMessage = !dataFresh
     ? `Velas Forex CFD desatualizadas há ${Math.round(candleAgeSec)}s (limite ${Math.round(timeframeSeconds * 3)}s).`
     : null;
@@ -572,10 +513,6 @@ export function analyzeForexCfdMarket(params: {
     closedCandleTime: latestClosed.from,
     candidateDirection: dataFresh ? candidateDirection : 'AGUARDAR',
     trend,
-    ema9: e9,
-    ema21: e21,
-    ema50: e50,
-    rsi14,
     atr14,
     currentPrice,
     volatilityState,
@@ -613,17 +550,10 @@ export function analyzeForexCfdMarket(params: {
       `Confluência Forex (${confidenceScore}/100) abaixo do mínimo configurado (${forexConfig.minConfidence}/100).`,
     );
   }
-  if (technicalScore <= 85 && candidateDirection !== 'AGUARDAR') {
-    rejectionReasons.push(
-      `Pontuação técnica Forex (${technicalScore}/100) inferior ou igual a 85 pontos — entrada não autorizada.`,
-    );
-  }
-
   const approved =
     dataFresh &&
     scoreEvaluation.entryAuthorized &&
     rejectionReasons.length === 0 &&
-    technicalScore > 85 &&
     (candidateDirection === 'BUY' || candidateDirection === 'SELL');
   const finalDirection: ForexDirection | 'AGUARDAR' = approved ? candidateDirection : 'AGUARDAR';
 
@@ -647,9 +577,6 @@ export function analyzeForexCfdMarket(params: {
   } else if (smc.whipsawStructure || strengthWeakness.falseBreakoutDetected) {
     autoEntryStatus = 'ENTRADA BLOQUEADA';
     entryBlockReason = rejectionReasons[0] || 'Manipulação / whipsaw detetada.';
-  } else if (technicalScore <= 85) {
-    autoEntryStatus = 'A ANALISAR';
-    entryBlockReason = `Pontuação técnica (${technicalScore}/100) inferior ou igual a 85 pontos — entrada não autorizada.`;
   } else if (rejectionReasons.length > 0) {
     autoEntryStatus = 'ENTRADA BLOQUEADA';
     entryBlockReason = rejectionReasons[0];
@@ -778,23 +705,63 @@ export function calculateForexPositionVolume(params: {
     };
   }
 
-  let rawVolume: number;
   if (forexConfig.volumeMode === 'FIXED') {
-    rawVolume = Math.max(minRequired, forexConfig.fixedVolumeAmount);
-  } else {
-    const riskPct = Math.max(0.25, Math.min(10, forexConfig.riskPercentPerTrade));
-    rawVolume = (balanceAmount * riskPct) / 100;
+    const requested = Number(forexConfig.fixedVolumeAmount);
+    if (!Number.isFinite(requested) || requested <= 0) {
+      return {
+        volume: 0,
+        allowed: false,
+        reason: `Volume fixo configurado inválido (${forexConfig.fixedVolumeAmount}). Nenhum ajuste automático aplicado.`,
+      };
+    }
+    const exactVolume = Number(requested.toFixed(2));
+    if (exactVolume < minRequired) {
+      return {
+        volume: 0,
+        allowed: false,
+        reason: `Volume fixo configurado (${exactVolume.toFixed(2)}) está abaixo do mínimo permitido pela corretora (${minRequired.toFixed(2)}). Ajuste manualmente a configuração.`,
+      };
+    }
+    if (exactVolume > balanceAmount) {
+      return {
+        volume: 0,
+        allowed: false,
+        reason: `Saldo insuficiente (${balanceAmount.toFixed(2)}) para o volume fixo configurado (${exactVolume.toFixed(2)}).`,
+      };
+    }
+    if (exactVolume > dailyLossRemaining + 0.0001) {
+      return {
+        volume: 0,
+        allowed: false,
+        reason: `Volume fixo configurado (${exactVolume.toFixed(2)}) excede o limite de perda diário restante (${dailyLossRemaining.toFixed(2)}). Valor não foi reduzido automaticamente.`,
+      };
+    }
+    return { volume: exactVolume, allowed: true };
   }
 
-  // Cap volume by dailyLossRemaining and 25% of balance per single position (never Martingale)
-  const cappedVolume = Math.min(rawVolume, dailyLossRemaining, balanceAmount * 0.25);
-  const finalVolume = Number(Math.max(minRequired, cappedVolume).toFixed(2));
-
-  if (finalVolume > balanceAmount || finalVolume > dailyLossRemaining) {
+  const riskPct = Number(forexConfig.riskPercentPerTrade);
+  if (!Number.isFinite(riskPct) || riskPct <= 0) {
     return {
       volume: 0,
       allowed: false,
-      reason: `Volume calculado (${finalVolume.toFixed(2)}) excede o saldo ou risco diário disponível.`,
+      reason: `Percentagem de risco configurada inválida (${forexConfig.riskPercentPerTrade}).`,
+    };
+  }
+  const rawVolume = (balanceAmount * riskPct) / 100;
+  const finalVolume = Number(rawVolume.toFixed(2));
+
+  if (finalVolume < minRequired) {
+    return {
+      volume: 0,
+      allowed: false,
+      reason: `Volume calculado (${finalVolume.toFixed(2)}) ficou abaixo do mínimo permitido pela corretora (${minRequired.toFixed(2)}).`,
+    };
+  }
+  if (finalVolume > balanceAmount || finalVolume > dailyLossRemaining + 0.0001) {
+    return {
+      volume: 0,
+      allowed: false,
+      reason: `Volume calculado (${finalVolume.toFixed(2)}) excede o saldo (${balanceAmount.toFixed(2)}) ou o limite de perda diário restante (${dailyLossRemaining.toFixed(2)}).`,
     };
   }
 

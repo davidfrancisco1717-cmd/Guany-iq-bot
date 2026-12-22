@@ -7,6 +7,7 @@ import type {
   ExecutionControlNotice,
   ExecutionManagerSnapshot,
   ExecutionMotorName,
+  ExecutionStopCause,
   ExecutionTransitionEventName,
   ExecutionTransitionLog,
   MarketType,
@@ -37,6 +38,7 @@ export class ExecutionManager {
   private startedAt: number | null = null;
   private updatedAt: number = Date.now();
   private lastError: string | null = null;
+  private stopCause: ExecutionStopCause | null = null;
   private emergencyActive = false;
   private stateVersion = 1;
   private runSeq = 0;
@@ -195,6 +197,7 @@ export class ExecutionManager {
       this.operationalState = 'STOPPED';
     }
     this.lastError = null;
+    this.stopCause = null;
     this.emergencyActive = false;
 
     const motor = this.getActiveMotor();
@@ -305,6 +308,7 @@ export class ExecutionManager {
       this.executionId = nextExecutionId;
       this.emergencyActive = false;
       this.lastError = null;
+      this.stopCause = null;
       if (!isResuming || this.startedAt === null) {
         this.startedAt = Date.now();
       }
@@ -421,18 +425,25 @@ export class ExecutionManager {
   private failRunIntoError(ctx: ActiveRunContext, reason: string): void {
     this.runSeq += 1;
     try {
-      ctx.signal.aborted || this.abortController?.abort();
+      if (!ctx.signal.aborted) {
+        this.abortController?.abort();
+      }
     } catch {
       // ignore
     }
     this.abortController = null;
     this.operationalState = 'ERROR';
     this.lastError = reason;
+    this.stopCause = 'INTERNAL_ERROR';
     this.recordTransition('ERRO_OCORRIDO', reason, ctx.executionId);
     this.onStateChanged();
   }
 
-  pause(hooks: StopOrPauseHooks, reason = 'Pausado manualmente pelo utilizador.'): ExecutionControlNotice {
+  pause(
+    hooks: StopOrPauseHooks,
+    reason = 'Pausado manualmente pelo utilizador.',
+    stopCause: ExecutionStopCause = 'USER_PAUSE',
+  ): ExecutionControlNotice {
     const market = this.selectedMarket;
     const motor = this.getActiveMotor();
 
@@ -476,6 +487,7 @@ export class ExecutionManager {
 
     this.operationalState = 'PAUSED';
     this.lastError = null;
+    this.stopCause = stopCause;
     this.recordTransition('PAUSA_CONFIRMADA', `${reason} Posições abertas permanecem preservadas.`);
     this.onStateChanged();
 
@@ -492,7 +504,12 @@ export class ExecutionManager {
   stop(
     hooks: StopOrPauseHooks,
     reason = 'Parado manualmente pelo utilizador.',
-    options?: { openOperationsCount?: number; asAutoStop?: boolean; stopError?: string | null },
+    options?: {
+      openOperationsCount?: number;
+      asAutoStop?: boolean;
+      stopError?: string | null;
+      stopCause?: ExecutionStopCause;
+    },
   ): ExecutionControlNotice {
     const market = this.selectedMarket;
     const motor = this.getActiveMotor();
@@ -526,7 +543,8 @@ export class ExecutionManager {
 
     this.operationalState = 'STOPPED';
     this.emergencyActive = false;
-    this.lastError = options?.stopError ?? null;
+    this.lastError = options?.stopError ?? (options?.asAutoStop ? reason : null);
+    this.stopCause = options?.stopCause ?? (options?.stopError ? 'INTERNAL_ERROR' : 'USER_STOP');
     const openCount = options?.openOperationsCount ?? 0;
     const openSuffix =
       openCount > 0
@@ -581,6 +599,7 @@ export class ExecutionManager {
 
     this.operationalState = 'STOPPED';
     this.lastError = finalMsg;
+    this.stopCause = 'EMERGENCY_STOP';
     this.recordTransition('EMERGENCIA_ATIVADA', finalMsg);
     this.onStateChanged();
 
@@ -594,7 +613,11 @@ export class ExecutionManager {
     };
   }
 
-  transitionToError(reason: string, hooks: StopOrPauseHooks): void {
+  transitionToError(
+    reason: string,
+    hooks: StopOrPauseHooks,
+    stopCause: ExecutionStopCause = 'INTERNAL_ERROR',
+  ): void {
     const market = this.selectedMarket;
     this.runSeq += 1;
     if (this.abortController) {
@@ -608,13 +631,14 @@ export class ExecutionManager {
     hooks.onDisarmEngine(market, reason);
     this.operationalState = 'ERROR';
     this.lastError = reason;
+    this.stopCause = stopCause;
     this.recordTransition('ERRO_OCORRIDO', reason);
     this.onStateChanged();
   }
 
   handleBrokerDisconnected(hooks: StopOrPauseHooks, reason: string): void {
     if (this.operationalState === 'RUNNING' || this.operationalState === 'STARTING') {
-      this.pause(hooks, reason);
+      this.pause(hooks, reason, 'CONNECTION_LOSS');
       return;
     }
     this.recordTransition('ERRO_OCORRIDO', reason);
@@ -639,6 +663,7 @@ export class ExecutionManager {
       startedAt: this.startedAt,
       updatedAt: this.updatedAt,
       lastError: this.lastError,
+      stopCause: this.stopCause,
       emergencyActive: this.emergencyActive,
       openTradesCount: params.openTradesCount,
       openForexPositionsCount: params.openForexPositionsCount,

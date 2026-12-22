@@ -21,6 +21,7 @@ import { getBrokerDomain, getBrokerLabel } from '../../shared/market.ts';
 import { apiClient } from '../api/client.ts';
 import { useBrokerTheme } from '../context/ThemeContext.tsx';
 import { DigitalBullVisual, GuanyBrandLogo } from './DigitalBullVisual.tsx';
+import { BrokerLogo } from './ui/BrokerLogo.tsx';
 
 interface LoginViewProps {
   onAuthenticated: (snapshot: SessionSnapshot) => void;
@@ -45,12 +46,15 @@ const BROKERS_LIST: {
   { id: 'QUOTEX', name: 'Quotex', badge: 'QX', color: 'text-[#E53935]', bg: 'bg-[#E53935]', badgeText: 'text-white', domain: 'qxbroker.com' },
   { id: 'BULLEX', name: 'Bullex', badge: 'BX', color: 'text-[#FFFFFF]', bg: 'bg-[#FFFFFF]', badgeText: 'text-black', domain: 'bull-ex.com' },
   { id: 'POCKET_OPTION', name: 'Pocket Option', badge: 'PO', color: 'text-[#0B5CFF]', bg: 'bg-[#0B5CFF]', badgeText: 'text-white', domain: 'po.market' },
+  { id: 'DERIV', name: 'Deriv', badge: 'DV', color: 'text-[#FF444F]', bg: 'bg-[#FF444F]', badgeText: 'text-white', domain: 'app.deriv.com' },
 ];
 
 export function LoginView({ onAuthenticated }: LoginViewProps) {
   const { broker: themeBroker, theme, setBrokerTheme } = useBrokerTheme();
   const [broker, setBroker] = useState<BrokerId>(themeBroker);
-  const [authMethod, setAuthMethod] = useState<'credentials' | 'ssid'>('credentials');
+  const [authMethod, setAuthMethod] = useState<'credentials' | 'ssid'>(
+    themeBroker === 'DERIV' ? 'ssid' : 'credentials',
+  );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -77,8 +81,6 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
 
   const brokerLabel = getBrokerLabel(broker);
   const brokerDomain = getBrokerDomain(broker);
-  const brokerBadge = theme.badge;
-  const brokerBadgeBg = `${theme.badgeBg} ${theme.badgeText}`;
 
   useEffect(() => {
     let active = true;
@@ -111,6 +113,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
   const handleBrokerChange = (nextBroker: BrokerId) => {
     setBroker(nextBroker);
     setBrokerTheme(nextBroker);
+    setAuthMethod(nextBroker === 'DERIV' ? 'ssid' : 'credentials');
     setTwoFactorState(null);
     setTwoFactorCode('');
     setError(null);
@@ -401,12 +404,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                               : 'border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent-border)]'
                           }`}
                         >
-                          <span
-                            className={`w-7 h-7 rounded-lg ${b.bg} ${b.badgeText} font-mono text-xs font-black flex items-center justify-center mb-1 shadow-sm`}
-                            aria-hidden="true"
-                          >
-                            {b.badge}
-                          </span>
+                          <BrokerLogo broker={b.id} size="card" className="mb-1.5 shadow-sm" />
                           <span className="text-[11px] font-medium text-[var(--theme-text-primary)] truncate w-full text-center">
                             {b.name}
                           </span>
@@ -652,9 +650,19 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                   <div className="p-3.5 rounded-xl bg-[var(--theme-bg-surface)] border border-[var(--theme-accent-border-subtle)] text-xs text-[var(--theme-text-secondary)] space-y-1.5">
                     <p className="font-semibold text-[var(--theme-text-primary)] flex items-center gap-1.5">
                       <KeyRound className="w-3.5 h-3.5" style={{ color: theme.accentNeon }} />
-                      Ligação por Token de Sessão ({brokerLabel})
+                      {broker === 'DERIV'
+                        ? 'Ligação por Token de API Oficial (Deriv)'
+                        : `Ligação por Token de Sessão (${brokerLabel})`}
                     </p>
-                    {broker === 'QUOTEX' ? (
+                    {broker === 'DERIV' ? (
+                      <p className="leading-relaxed">
+                        Aceda a <span className="text-[var(--theme-text-primary)]">{brokerDomain}/account/api-token</span>,
+                        crie um token com as permissões{' '}
+                        <code className="font-mono" style={{ color: theme.textAccent }}>Read</code> e{' '}
+                        <code className="font-mono" style={{ color: theme.textAccent }}>Trade</code> na conta Demo ou Real
+                        desejada e cole o token abaixo.
+                      </p>
+                    ) : broker === 'QUOTEX' ? (
                       <p className="leading-relaxed">
                         Inicie sessão em <span className="text-[var(--theme-text-primary)]">{brokerDomain}</span>, abra as Ferramentas do
                         Programador (F12) e cole o cookie{' '}
@@ -672,7 +680,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
 
                   <div>
                     <label htmlFor="broker-ssid" className="sr-only">
-                      Token SSID da sessão
+                      {broker === 'DERIV' ? 'Token de API da Deriv' : 'Token SSID da sessão'}
                     </label>
                     <div className="flex items-center min-h-[48px] rounded-xl bg-[var(--theme-bg-surface)] border border-[var(--theme-border-muted)] focus-within:border-[var(--theme-accent-primary)] focus-within:ring-2 focus-within:ring-[var(--theme-accent-glow)] px-3.5 transition-colors">
                       <KeyRound className="w-4 h-4 shrink-0" style={{ color: theme.accentNeon }} />
@@ -684,9 +692,11 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                         value={ssidInput}
                         onChange={(e) => setSsidInput(e.target.value)}
                         placeholder={
-                          broker === 'QUOTEX'
-                            ? 'Cole o token ssid ou payload authorization'
-                            : 'Cole o token ssid da sessão ativa'
+                          broker === 'DERIV'
+                            ? 'Cole o seu Token de API da Deriv'
+                            : broker === 'QUOTEX'
+                              ? 'Cole o token ssid ou payload authorization'
+                              : 'Cole o token ssid da sessão ativa'
                         }
                         className="login-input-bare w-full py-2.5 text-base sm:text-sm font-mono text-[var(--theme-text-primary)] placeholder-[var(--theme-text-muted)]"
                       />
@@ -721,17 +731,19 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                       <span>Manter sessão iniciada</span>
                     </label>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAuthMethod('credentials');
-                        setError(null);
-                      }}
-                      style={{ color: theme.textAccent }}
-                      className="hover:underline underline-offset-4 font-medium min-h-[36px]"
-                    >
-                      Voltar às credenciais
-                    </button>
+                    {broker !== 'DERIV' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthMethod('credentials');
+                          setError(null);
+                        }}
+                        style={{ color: theme.textAccent }}
+                        className="hover:underline underline-offset-4 font-medium min-h-[36px]"
+                      >
+                        Voltar às credenciais
+                      </button>
+                    )}
                   </div>
 
                   <button
@@ -777,12 +789,7 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                       aria-expanded={showBrokerOptions}
                       className="w-full min-h-[48px] px-4 py-2.5 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-bg-surface)] hover:bg-[var(--theme-bg-elevated)] text-sm font-medium text-[var(--theme-text-primary)] flex items-center justify-center gap-3 transition-colors"
                     >
-                      <span
-                        className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-extrabold shrink-0 ${brokerBadgeBg}`}
-                        aria-hidden="true"
-                      >
-                        {brokerBadge}
-                      </span>
+                      <BrokerLogo broker={broker} size="sm" />
                       <span>Entrar com {brokerLabel}</span>
                     </button>
 
@@ -805,13 +812,14 @@ export function LoginView({ onAuthenticated }: LoginViewProps) {
                                       }
                                     : undefined
                                 }
-                                className={`min-h-[38px] px-2 rounded-lg border text-xs font-semibold transition-colors ${
+                                className={`min-h-[54px] p-2 rounded-lg border text-[11px] font-semibold transition-colors flex flex-col items-center justify-center gap-1 ${
                                   selected
                                     ? ''
                                     : 'border-[var(--theme-border-muted)] bg-[var(--theme-bg-panel)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
                                 }`}
                               >
-                                {b.name}
+                                <BrokerLogo broker={b.id} size="sm" />
+                                <span className="truncate w-full text-center">{b.name}</span>
                               </button>
                             );
                           })}

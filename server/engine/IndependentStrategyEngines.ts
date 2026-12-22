@@ -1,8 +1,10 @@
-import type {
-  Candle,
-  ConcreteStrategyId,
-  IndependentStrategyAnalysis,
-  IndicatorSnapshot,
+import {
+  PRIMARY_STRATEGY_AUXILIARY_MAP,
+  type Candle,
+  type ConcreteStrategyId,
+  type IndependentStrategyAnalysis,
+  type IndicatorSnapshot,
+  type MarketCategory,
 } from '../../shared/types.ts';
 import { analyzePriceAction } from './PriceAction.ts';
 import { evaluateMhiStrategy } from './MhiStrategy.ts';
@@ -12,6 +14,10 @@ import { analyzeChartContextWickTrap } from './ChartContextWickTrapEngine.ts';
 import { analyzeLotForceDefenseSpace } from './LotForceDefenseSpaceEngine.ts';
 import { evaluateIndependentModuleVotes, evaluateInternalBinaryValidation } from './AntiLossFlowEngine.ts';
 import { evaluateLogicaDoPreco } from './ConfluenceDecision.ts';
+import { evaluatePullbackEngine } from './PullbackEngine.ts';
+import { evaluateSupportResistanceEngine } from './SupportResistanceEngine.ts';
+import { getStrategyOpportunityType } from './EntryZoneCalculator.ts';
+import { classifyCandleRangeVolatility, medianCandleRange } from './PriceRangeHelper.ts';
 
 export interface IndependentStrategyContext {
   candles: Candle[];
@@ -20,6 +26,12 @@ export interface IndependentStrategyContext {
   durationMinutes: number;
   indicators: IndicatorSnapshot;
   serverTimestampSec?: number;
+  marketCategory?: MarketCategory;
+  candlesM15?: Candle[];
+  candlesH1?: Candle[];
+  formingCandle?: Candle | null;
+  srBlockedZoneKeys?: Set<string> | string[];
+  highImpactNewsActive?: boolean;
 }
 
 function clampScore(val: number): number {
@@ -51,20 +63,16 @@ function getCandleMetrics(c: Candle) {
 }
 
 function runPaHelper(ctx: IndependentStrategyContext) {
-  const { candles, asset, timeframeSeconds, durationMinutes, indicators, serverTimestampSec } = ctx;
+  const { candles, asset, timeframeSeconds, durationMinutes, serverTimestampSec } = ctx;
   return analyzePriceAction({
     asset,
     candles,
-    atr: indicators.atr14,
+    atr: medianCandleRange(candles, 14) || 0.001,
     timeframeSeconds,
     durationMinutes,
-    auxEma9: indicators.ema9,
-    auxEma21: indicators.ema21,
-    auxRsi14: indicators.rsi14,
-    auxMacdHist: indicators.macdHistogram,
-    volatilityState: indicators.volatilityState,
+    volatilityState: classifyCandleRangeVolatility(candles),
     dataFresh: true,
-    minConfidence: 85,
+    minConfidence: 60,
     serverTimestampSec,
   });
 }
@@ -85,7 +93,7 @@ export function evaluatePriceActionEngine(ctx: IndependentStrategyContext): Inde
   const patternBonus = pa.candleReading && pa.candleReading.name !== 'Nenhum' ? 12 : 0;
   const trendBonus = pa.marketState.includes('TENDÊNCIA') ? 10 : 5;
   const score = clampScore(baseScore + patternBonus + trendBonus);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'PRICE_ACTION',
@@ -96,7 +104,7 @@ export function evaluatePriceActionEngine(ctx: IndependentStrategyContext): Inde
     direction,
     score,
     authorized,
-    rejectionReason: authorized ? undefined : pa.explanation.decisionSummary || 'Pontuação Price Action insuficiente (<= 85) ou sem padrão validado.',
+    rejectionReason: authorized ? undefined : pa.explanation.decisionSummary || 'Sem padrão Price Action validado.',
     rationale: pa.explanation.decisionSummary,
     details: { pattern: pa.candleReading?.name, checksPassed, totalChecks: pa.decisionChecks.length },
     timestamp: Date.now(),
@@ -123,7 +131,7 @@ export function evaluateMhiEngine(ctx: IndependentStrategyContext): IndependentS
       ? mhi.direction
       : 'HOLD';
   const score = clampScore(mhi.confidenceScore);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = mhi.valid && direction !== 'HOLD';
 
   return {
     strategyId: 'MHI',
@@ -165,13 +173,13 @@ export function evaluateFirstRecordEngine(ctx: IndependentStrategyContext): Inde
   const paRes = runPaHelper(ctx);
   const logica = evaluateLogicaDoPreco({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     timeframeSeconds,
     durationMinutes,
     marketState: paRes.priceAction.marketState,
     dataFresh: true,
-    volatilityState: indicators.volatilityState,
-    minConfidence: 85,
+    volatilityState: classifyCandleRangeVolatility(candles),
+    minConfidence: 0,
     serverTimestampSec,
   });
   const fr = logica.firstRecord;
@@ -185,7 +193,7 @@ export function evaluateFirstRecordEngine(ctx: IndependentStrategyContext): Inde
     if (!fr.returnAnalysis.brokenRegion) score += 4;
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'PRIMEIRO_REGISTO',
@@ -213,13 +221,13 @@ export function evaluateDoublePositionEngine(ctx: IndependentStrategyContext): I
   const paRes = runPaHelper(ctx);
   const logica = evaluateLogicaDoPreco({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     timeframeSeconds,
     durationMinutes,
     marketState: paRes.priceAction.marketState,
     dataFresh: true,
-    volatilityState: indicators.volatilityState,
-    minConfidence: 85,
+    volatilityState: classifyCandleRangeVolatility(candles),
+    minConfidence: 0,
     serverTimestampSec,
   });
   const dp = logica.doublePositionDetail;
@@ -232,7 +240,7 @@ export function evaluateDoublePositionEngine(ctx: IndependentStrategyContext): I
     if (dp.nextCandleReading.includes('Rejeição') || dp.nextCandleReading.includes('Defesa') || dp.brokeDefense !== 'NENHUM') score += 8;
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = dp.identified && direction !== 'HOLD';
 
   return {
     strategyId: 'DUPLA_POSICAO',
@@ -260,10 +268,10 @@ export function evaluateCommandCandleStrategy(ctx: IndependentStrategyContext): 
   const paRes = runPaHelper(ctx);
   const cmd = evaluateCommandCandleModule({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     timeframeSeconds,
     durationMinutes,
-    volatilityState: indicators.volatilityState,
+    volatilityState: classifyCandleRangeVolatility(candles),
     dataFresh: true,
     priceAction: paRes.priceAction,
   });
@@ -277,7 +285,7 @@ export function evaluateCommandCandleStrategy(ctx: IndependentStrategyContext): 
     if (cmd.operationModelLabel.includes('Modelo A') || cmd.operationModelLabel.includes('Modelo B')) score += 5;
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'VELA_DE_COMANDO',
@@ -302,7 +310,7 @@ export function evaluateCommandCandleStrategy(ctx: IndependentStrategyContext): 
 export function evaluateFinalRateStrategy(ctx: IndependentStrategyContext): IndependentStrategyAnalysis {
   const { candles, asset, timeframeSeconds, durationMinutes, indicators } = ctx;
   const last = candles[candles.length - 1];
-  const atr = Math.max(indicators.atr14 || 0.001, 1e-6);
+  const atr = Math.max(medianCandleRange(candles, 14) || 0.001, 1e-6);
 
   if (candles.length < 5) {
     return {
@@ -345,7 +353,7 @@ export function evaluateFinalRateStrategy(ctx: IndependentStrategyContext): Inde
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'FINAL_DE_TAXA',
@@ -373,13 +381,13 @@ export function evaluateAntiLossFlowStrategy(ctx: IndependentStrategyContext): I
   const paRes = runPaHelper(ctx);
   const logica = evaluateLogicaDoPreco({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     timeframeSeconds,
     durationMinutes,
     marketState: paRes.priceAction.marketState,
     dataFresh: true,
-    volatilityState: indicators.volatilityState,
-    minConfidence: 85,
+    volatilityState: classifyCandleRangeVolatility(candles),
+    minConfidence: 0,
     serverTimestampSec,
   });
 
@@ -399,7 +407,7 @@ export function evaluateAntiLossFlowStrategy(ctx: IndependentStrategyContext): I
     closedCandles: candles,
     timeframeSeconds,
     durationMinutes,
-    minConfidence: 85,
+    minConfidence: 60,
     dataFresh: true,
     serverTimestampSec,
     proposedDirection: flowCandidate,
@@ -418,7 +426,7 @@ export function evaluateAntiLossFlowStrategy(ctx: IndependentStrategyContext): I
     score = Math.round(55 + antiFlow.flowStrength * 0.32 + (antiFlow.approved ? 12 : 0));
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'ANTI_LOSS_FLOW',
@@ -443,13 +451,15 @@ export function evaluateAntiLossFlowStrategy(ctx: IndependentStrategyContext): I
 export function evaluateThirdCandleStrategy(ctx: IndependentStrategyContext): IndependentStrategyAnalysis {
   const { candles, asset, timeframeSeconds, durationMinutes, indicators, serverTimestampSec } = ctx;
   const last = candles[candles.length - 1];
-  const tc = analyzeThirdCandleLotConnection(candles, indicators.atr14 || 0.001, serverTimestampSec ?? last.from);
+  const tc = analyzeThirdCandleLotConnection(candles, medianCandleRange(candles, 14) || 0.001, serverTimestampSec ?? last.from);
 
-  const isBuy = last.close >= last.open;
-  const direction: 'CALL' | 'PUT' | 'HOLD' = tc.authorized ? (isBuy ? 'CALL' : 'PUT') : 'HOLD';
-  const rawScore = tc.authorized ? 74 + tc.scoreContribution : 40 + tc.scoreContribution;
+  const isDoji = Math.abs(last.close - last.open) <= 1e-10;
+  const isBuy = last.close > last.open;
+  const direction: 'CALL' | 'PUT' | 'HOLD' =
+    tc.authorized && !isDoji ? (isBuy ? 'CALL' : 'PUT') : 'HOLD';
+  const rawScore = tc.authorized && !isDoji ? 74 + tc.scoreContribution : 40 + tc.scoreContribution;
   const score = clampScore(rawScore);
-  const authorized = score > 85 && direction !== 'HOLD' && tc.authorized;
+  const authorized = direction !== 'HOLD' && tc.authorized && !isDoji;
 
   return {
     strategyId: 'TERCEIRA_VELA',
@@ -476,7 +486,7 @@ export function evaluateLotConnectionStrategy(ctx: IndependentStrategyContext): 
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
@@ -488,7 +498,7 @@ export function evaluateLotConnectionStrategy(ctx: IndependentStrategyContext): 
     if (lotRes.activeLot && lotRes.activeLot.status === 'VALIDO') score += 5;
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = lotRes.lotConnectionConfirmed && direction !== 'HOLD';
 
   return {
     strategyId: 'CONEXAO_LOTES',
@@ -515,7 +525,7 @@ export function evaluateChartContextStrategy(ctx: IndependentStrategyContext): I
   const last = candles[candles.length - 1];
   const cc = analyzeChartContextWickTrap({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
@@ -527,7 +537,7 @@ export function evaluateChartContextStrategy(ctx: IndependentStrategyContext): I
     if (cc.marketStructure !== 'LATERALIZACAO') score += 4;
   }
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = cc.authorized && direction !== 'HOLD';
 
   return {
     strategyId: 'CONTEXTO_GRAFICO',
@@ -554,23 +564,34 @@ export function evaluateWickTrapStrategy(ctx: IndependentStrategyContext): Indep
   const last = candles[candles.length - 1];
   const cc = analyzeChartContextWickTrap({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
+  const mCur = getCandleMetrics(last);
   let direction: 'CALL' | 'PUT' | 'HOLD' = 'HOLD';
   let score = 40;
 
   if (cc.wickTrap === 'SUPERIOR') {
     direction = 'PUT';
-    score = 86;
+    // Dynamic score based on upper wick dominance, body containment, and chart context alignment
+    const wickBonus = mCur.upperWickRatio >= 0.45 ? 10 : mCur.upperWickRatio >= 0.30 ? 6 : 2;
+    const structureBonus = cc.dominantForce === 'VENDEDORES' || cc.authorized ? 5 : 0;
+    const oppositionPenalty = mCur.lowerWickRatio >= 0.35 ? -6 : 0;
+    const scoreContrib = Math.min(8, Math.max(0, cc.scoreContribution));
+    score = 73 + wickBonus + structureBonus + Math.round(scoreContrib * 0.6) + oppositionPenalty;
   } else if (cc.wickTrap === 'INFERIOR') {
     direction = 'CALL';
-    score = 86;
+    // Dynamic score based on lower wick dominance, body containment, and chart context alignment
+    const wickBonus = mCur.lowerWickRatio >= 0.45 ? 10 : mCur.lowerWickRatio >= 0.30 ? 6 : 2;
+    const structureBonus = cc.dominantForce === 'COMPRADORES' || cc.authorized ? 5 : 0;
+    const oppositionPenalty = mCur.upperWickRatio >= 0.35 ? -6 : 0;
+    const scoreContrib = Math.min(8, Math.max(0, cc.scoreContribution));
+    score = 73 + wickBonus + structureBonus + Math.round(scoreContrib * 0.6) + oppositionPenalty;
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'TRAVAMENTO_PAVIO',
@@ -597,7 +618,7 @@ export function evaluateStrengthCandlesStrategy(ctx: IndependentStrategyContext)
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
@@ -613,7 +634,7 @@ export function evaluateStrengthCandlesStrategy(ctx: IndependentStrategyContext)
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'VELAS_DE_FORCA',
@@ -640,7 +661,7 @@ export function evaluateDefenseRegionsStrategy(ctx: IndependentStrategyContext):
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
@@ -657,7 +678,7 @@ export function evaluateDefenseRegionsStrategy(ctx: IndependentStrategyContext):
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'REGIOES_DEFESA',
@@ -669,7 +690,7 @@ export function evaluateDefenseRegionsStrategy(ctx: IndependentStrategyContext):
     score,
     authorized,
     rejectionReason: authorized ? undefined : `Região de defesa sem rejeição confirmada (${score}/100).`,
-    rationale: `Região de Defesa: ${lotRes.activeLot?.originRegion ?? 'Sem defesa ativa'} · Próxima: ${nextDef?.side ?? 'Aberta'} (${lotRes.freeSpaceAtr} ATR)`,
+    rationale: `Região de Defesa: ${lotRes.activeLot?.originRegion ?? 'Sem defesa ativa'} · Próxima: ${nextDef?.side ?? 'Aberta'} (${lotRes.freeSpaceAtr}x range)`,
     details: { nextDefense: nextDef, activeLot: lotRes.activeLot },
     timestamp: Date.now(),
     closedCandleTime: last.from,
@@ -684,26 +705,31 @@ export function evaluateFreeSpaceStrategy(ctx: IndependentStrategyContext): Inde
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
   const mCur = getCandleMetrics(last);
-  const direction = mCur.isGreen ? 'CALL' : mCur.isRed ? 'PUT' : 'HOLD';
+  const opposingWick = mCur.isGreen ? mCur.upperWickRatio : mCur.lowerWickRatio;
+  const hasDirectionalConviction = mCur.bodyRatio >= 0.45 && opposingWick < 0.45;
+  const direction = !mCur.isDoji && hasDirectionalConviction ? (mCur.isGreen ? 'CALL' : 'PUT') : 'HOLD';
   let score = 30;
 
-  if (lotRes.freeSpace === 'ESPAÇO AMPLO' && lotRes.freeSpaceAtr >= 1.4) {
+  if (lotRes.freeSpace === 'ESPAÇO AMPLO' && lotRes.freeSpaceAtr >= 1.4 && hasDirectionalConviction) {
     score = 76;
-    if (lotRes.freeSpaceAtr >= 2.0) score += 12;
+    if (lotRes.freeSpaceAtr >= 2.0) score += 10;
     if (mCur.bodyRatio >= 0.6) score += 5;
-  } else if (lotRes.freeSpace === 'ESPAÇO MODERADO') {
+    if (opposingWick <= 0.2) score += 3;
+  } else if (lotRes.freeSpace === 'ESPAÇO MODERADO' && hasDirectionalConviction) {
     score = 65;
+  } else if (!hasDirectionalConviction && lotRes.freeSpace === 'ESPAÇO AMPLO') {
+    score = 52;
   } else {
     score = 25; // Blocked or reduced space
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD' && lotRes.freeSpaceAtr >= 1.4;
+  const authorized = direction !== 'HOLD' && lotRes.freeSpace === 'ESPAÇO AMPLO' && lotRes.freeSpaceAtr >= 1.4;
 
   return {
     strategyId: 'ESPACO_LIVRE',
@@ -714,8 +740,8 @@ export function evaluateFreeSpaceStrategy(ctx: IndependentStrategyContext): Inde
     direction: authorized ? direction : 'HOLD',
     score,
     authorized,
-    rejectionReason: authorized ? undefined : `Espaço livre insuficiente até à próxima barreira (${lotRes.freeSpaceAtr.toFixed(2)} ATR < 1.40 ATR).`,
-    rationale: `Medidor de Espaço Livre: ${lotRes.freeSpace} (${lotRes.freeSpaceAtr.toFixed(2)} ATR até barreira)`,
+    rejectionReason: authorized ? undefined : `Espaço livre insuficiente até à próxima barreira (${lotRes.freeSpaceAtr.toFixed(2)}x range < 1.40x range).`,
+    rationale: `Medidor de Espaço Livre: ${lotRes.freeSpace} (${lotRes.freeSpaceAtr.toFixed(2)}x range até barreira)`,
     details: { freeSpace: lotRes.freeSpace, freeSpaceAtr: lotRes.freeSpaceAtr, nextDefense: lotRes.nextDefense },
     timestamp: Date.now(),
     closedCandleTime: last.from,
@@ -730,23 +756,37 @@ export function evaluateWeaknessDetectorStrategy(ctx: IndependentStrategyContext
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
+
+  const mCur = getCandleMetrics(last);
+  const prev = candles.length >= 2 ? candles[candles.length - 2] : last;
+  const mPrev = getCandleMetrics(prev);
+  const bodyContractionRatio =
+    mPrev.body > 0 ? mCur.body / mPrev.body : 1;
 
   let direction: 'CALL' | 'PUT' | 'HOLD' = 'HOLD';
   let score = 40;
 
   if (lotRes.movementWeakness === 'COMPRADORA') {
     direction = 'PUT'; // Buyer exhausted -> trade downward
-    score = 86;
+    // Dynamic score from exhaustion contraction, upper wick rejection, and free space
+    const contractionBonus = bodyContractionRatio <= 0.45 ? 10 : bodyContractionRatio <= 0.65 ? 6 : 2;
+    const rejectionBonus = mCur.upperWickRatio >= 0.35 ? 6 : mCur.upperWickRatio >= 0.20 ? 3 : 0;
+    const spaceBonus = lotRes.freeSpace === 'ESPAÇO AMPLO' ? 4 : 0;
+    score = 72 + contractionBonus + rejectionBonus + spaceBonus;
   } else if (lotRes.movementWeakness === 'VENDEDORA') {
     direction = 'CALL'; // Seller exhausted -> trade upward
-    score = 86;
+    // Dynamic score from exhaustion contraction, lower wick rejection, and free space
+    const contractionBonus = bodyContractionRatio <= 0.45 ? 10 : bodyContractionRatio <= 0.65 ? 6 : 2;
+    const rejectionBonus = mCur.lowerWickRatio >= 0.35 ? 6 : mCur.lowerWickRatio >= 0.20 ? 3 : 0;
+    const spaceBonus = lotRes.freeSpace === 'ESPAÇO AMPLO' ? 4 : 0;
+    score = 72 + contractionBonus + rejectionBonus + spaceBonus;
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'DETECTOR_FRAQUEZA',
@@ -773,7 +813,7 @@ export function evaluateRepetitivePatternsStrategy(ctx: IndependentStrategyConte
   const last = candles[candles.length - 1];
   const lotRes = analyzeLotForceDefenseSpace({
     candles,
-    atr: indicators.atr14 || 0.001,
+    atr: medianCandleRange(candles, 14) || 0.001,
     serverTimestampSec,
   });
 
@@ -788,7 +828,7 @@ export function evaluateRepetitivePatternsStrategy(ctx: IndependentStrategyConte
   }
 
   score = clampScore(score);
-  const authorized = score > 85 && direction !== 'HOLD';
+  const authorized = direction !== 'HOLD';
 
   return {
     strategyId: 'PADROES_REPETITIVOS',
@@ -808,25 +848,234 @@ export function evaluateRepetitivePatternsStrategy(ctx: IndependentStrategyConte
 }
 
 // ============================================================================
-// MASTER DISPATCHER: Run All 16 Independent Binary Strategies in Parallel
+// PRIMARY MOTOR: A LÓGICA DO PREÇO (Full Autonomous Price Logic Engine)
+// Auxiliary resources (non-blocking): Vela de Comando, Final de Taxa, Primeiro
+// Registo, Dupla Posição, Continuação na Terceira Vela, Conexão de Lotes,
+// Contexto Geral, Travamento de Pavio, Regiões de Defesa, Espaço Livre,
+// Padrões Repetitivos, MHI, Anti Loss Flow.
+// ============================================================================
+export function evaluateLogicaDoPrecoEngine(ctx: IndependentStrategyContext): IndependentStrategyAnalysis {
+  const { candles, asset, timeframeSeconds, durationMinutes, serverTimestampSec, marketCategory } = ctx;
+  const last = candles[candles.length - 1];
+  const paRes = runPaHelper(ctx);
+  const atr = medianCandleRange(candles, 14) || 0.001;
+  const resolvedMarketCategory: MarketCategory =
+    marketCategory ??
+    (asset.toUpperCase().includes('OTC') ? 'OTC' : 'MERCADO_ABERTO');
+  const logica = evaluateLogicaDoPreco({
+    candles,
+    atr,
+    timeframeSeconds,
+    durationMinutes,
+    marketState: paRes.priceAction.marketState,
+    dataFresh: true,
+    volatilityState: classifyCandleRangeVolatility(candles),
+    minConfidence: 0,
+    serverTimestampSec,
+    marketCategory: resolvedMarketCategory,
+  });
+
+  const direction: 'CALL' | 'PUT' | 'HOLD' =
+    logica.decision === 'CALL' || logica.decision === 'PUT' ? logica.decision : 'HOLD';
+
+  const bullCount = logica.confluencesBull.length;
+  const bearCount = logica.confluencesBear.length;
+  let score = clampScore(logica.confidenceScore);
+  if (direction !== 'HOLD' && score < 60) {
+    score = clampScore(Math.max(score, 65 + Math.min(20, (bullCount + bearCount) * 4)));
+  }
+
+  // Gather non-blocking auxiliary references (never block or override primary decision)
+  const auxCommand = evaluateCommandCandleModule({
+    candles,
+    atr,
+    timeframeSeconds,
+    durationMinutes,
+    volatilityState: classifyCandleRangeVolatility(candles),
+    dataFresh: true,
+    priceAction: paRes.priceAction,
+  });
+  const auxThirdCandle = analyzeThirdCandleLotConnection(candles, atr, serverTimestampSec ?? last.from);
+  const auxContextTrap = analyzeChartContextWickTrap({ candles, atr, serverTimestampSec });
+  const auxLotForceDefense = analyzeLotForceDefenseSpace({ candles, atr, serverTimestampSec });
+  const auxMhi = evaluateMhiStrategy({
+    closedCandles: candles,
+    timeframeSeconds,
+    durationMinutes,
+    serverTimestampSec,
+    dataFresh: true,
+  });
+
+  const activeAuxReferences: string[] = [];
+  if (auxCommand.commandCandleDetected) activeAuxReferences.push(`Vela de Comando (${auxCommand.decision})`);
+  if (logica.finalRateCandle.detected) activeAuxReferences.push(`Final de Taxa (${logica.finalRateCandle.side})`);
+  if (logica.firstRecord.identified) activeAuxReferences.push(`Primeiro Registo (${logica.firstRecord.decisionLabel})`);
+  if (logica.doublePositionDetail.identified) activeAuxReferences.push(`Dupla Posição (${logica.doublePositionDetail.type})`);
+  if (auxThirdCandle.authorized) activeAuxReferences.push(`3ª Vela (${auxThirdCandle.state})`);
+  if (auxLotForceDefense.lotConnectionConfirmed) activeAuxReferences.push('Conexão de Lotes');
+  if (auxContextTrap.marketStructure !== 'INDEFINIDO') activeAuxReferences.push(`Contexto (${auxContextTrap.marketStructure})`);
+  if (auxContextTrap.wickTrap !== 'NENHUM') activeAuxReferences.push(`Travamento de Pavio (${auxContextTrap.wickTrap})`);
+  if (logica.buyerDefenses.length + logica.sellerDefenses.length > 0) activeAuxReferences.push('Regiões de Defesa');
+  if (auxLotForceDefense.freeSpace === 'ESPAÇO AMPLO') activeAuxReferences.push('Espaço Livre Amplo');
+  if (auxLotForceDefense.repetitivePatternDetected) activeAuxReferences.push('Padrões Repetitivos');
+  if (auxMhi.valid) activeAuxReferences.push(`MHI (${auxMhi.direction})`);
+
+  const authorized = direction !== 'HOLD';
+
+  return {
+    strategyId: 'LOGICA_DO_PRECO',
+    strategyName: 'A Lógica do Preço',
+    asset,
+    timeframeSeconds,
+    durationMinutes,
+    direction,
+    score,
+    authorized,
+    rejectionReason: authorized
+      ? undefined
+      : logica.conflicts[0] || `A Lógica do Preço sem confirmação direcional (${score}/100).`,
+    rationale: authorized
+      ? `${logica.explanation}${activeAuxReferences.length > 0 ? ` · Aux: ${activeAuxReferences.slice(0, 4).join(', ')}` : ''}`
+      : logica.explanation || 'A aguardar leitura estrutural de lotes, defesas e pressão do preço.',
+    details: {
+      marketCycle: logica.marketCycleLabel,
+      decisionStage: logica.decisionStage,
+      bullConfluences: bullCount,
+      bearConfluences: bearCount,
+      conflicts: logica.conflicts,
+      auxiliaryModulesMapped: PRIMARY_STRATEGY_AUXILIARY_MAP.LOGICA_DO_PRECO,
+      auxiliaryReferencesActive: activeAuxReferences,
+      auxiliaryContext: {
+        commandCandle: auxCommand.commandCandleDetected ? auxCommand.operationModelLabel : null,
+        finalRate: logica.finalRateCandle.detected ? logica.finalRateCandle.side : null,
+        firstRecord: logica.firstRecord.identified ? logica.firstRecord.statusLabel : null,
+        doublePosition: logica.doublePositionDetail.identified ? logica.doublePositionDetail.type : null,
+        thirdCandle: auxThirdCandle.state,
+        lotConnection: auxLotForceDefense.lotConnectionConfirmed,
+        chartContext: auxContextTrap.marketStructure,
+        wickTrap: auxContextTrap.wickTrap,
+        defenseZonesCount: logica.buyerDefenses.length + logica.sellerDefenses.length,
+        freeSpace: auxLotForceDefense.freeSpace,
+        repetitivePattern: auxLotForceDefense.repetitivePatternDetected,
+        mhiDirection: auxMhi.valid ? auxMhi.direction : null,
+        contextualState: logica.contextWeaknessExhaustion?.classification ?? null,
+        contextualLabel: logica.contextWeaknessExhaustion?.classificationLabel ?? null,
+        doubleExtremity: logica.contextWeaknessExhaustion?.doubleExtremity.pattern ?? 'NENHUM',
+      },
+      contextWeaknessExhaustion: logica.contextWeaknessExhaustion,
+    },
+    timestamp: Date.now(),
+    closedCandleTime: last.from,
+  };
+}
+
+// ============================================================================
+// MASTER DISPATCHER: Run ONLY the 5 Primary Autonomous Strategies
+// Auxiliary modules are preserved as non-blocking enrichment resources inside
+// their parent primary strategies and are NEVER emitted as standalone motors.
 // ============================================================================
 export function runAllIndependentBinaryStrategies(ctx: IndependentStrategyContext): IndependentStrategyAnalysis[] {
-  return [
-    evaluatePriceActionEngine(ctx),
-    evaluateMhiEngine(ctx),
-    evaluateFirstRecordEngine(ctx),
-    evaluateDoublePositionEngine(ctx),
-    evaluateCommandCandleStrategy(ctx),
-    evaluateFinalRateStrategy(ctx),
-    evaluateAntiLossFlowStrategy(ctx),
-    evaluateThirdCandleStrategy(ctx),
-    evaluateLotConnectionStrategy(ctx),
-    evaluateChartContextStrategy(ctx),
-    evaluateWickTrapStrategy(ctx),
-    evaluateStrengthCandlesStrategy(ctx),
-    evaluateDefenseRegionsStrategy(ctx),
-    evaluateFreeSpaceStrategy(ctx),
-    evaluateWeaknessDetectorStrategy(ctx),
-    evaluateRepetitivePatternsStrategy(ctx),
+  const atr = medianCandleRange(ctx.candles, 14) || 0.001;
+  const last = ctx.candles[ctx.candles.length - 1];
+
+  // Non-blocking auxiliary context snapshots reused across the 5 primary motors
+  const auxCommand = evaluateCommandCandleStrategy(ctx);
+  const auxThirdCandle = analyzeThirdCandleLotConnection(ctx.candles, atr, ctx.serverTimestampSec ?? last.from);
+  const auxWickTrap = analyzeChartContextWickTrap({ candles: ctx.candles, atr, serverTimestampSec: ctx.serverTimestampSec });
+  const auxLotDefense = analyzeLotForceDefenseSpace({ candles: ctx.candles, atr, serverTimestampSec: ctx.serverTimestampSec });
+  const auxFinalRate = evaluateFinalRateStrategy(ctx);
+
+  // 1. Suporte e Resistência (Aux: Regiões de Defesa, Rejeições, Rompimentos, Retestes)
+  const srRaw = evaluateSupportResistanceEngine(ctx);
+  const srActiveZone =
+    srRaw.details && typeof srRaw.details === 'object' && 'supportResistance' in srRaw.details
+      ? (srRaw.details.supportResistance as { activeZone?: { rejections?: number; breakouts?: number; pullbacks?: number } | null })?.activeZone
+      : null;
+  const srResult: IndependentStrategyAnalysis = {
+    ...srRaw,
+    strategyId: 'SUPORTE_RESISTENCIA',
+    strategyName: 'Suporte e Resistência',
+    details: {
+      ...(srRaw.details ?? {}),
+      auxiliaryModulesMapped: PRIMARY_STRATEGY_AUXILIARY_MAP.SUPORTE_RESISTENCIA,
+      auxiliaryContext: {
+        defenseRegion: auxLotDefense.nextDefense?.side ?? null,
+        rejections: srActiveZone?.rejections ?? 0,
+        breakouts: srActiveZone?.breakouts ?? 0,
+        retests: srActiveZone?.pullbacks ?? 0,
+      },
+    },
+  };
+
+  // 2. A Lógica do Preço (Aux: Vela de Comando, Final de Taxa, Primeiro Registo, Dupla Posição, 3ª Vela, Lotes, Contexto, Travamento, Defesas, Espaço Livre, Padrões Repetitivos, MHI, Anti Loss Flow)
+  const logicaResult = evaluateLogicaDoPrecoEngine(ctx);
+
+  // 3. Pullback (Aux: Continuação na Terceira Vela, Primeiro Registo quando aplicável, Identificação de retrações)
+  const pbRaw = evaluatePullbackEngine(ctx);
+  const pbResult: IndependentStrategyAnalysis = {
+    ...pbRaw,
+    strategyId: 'PULLBACK',
+    strategyName: 'Pullback',
+    details: {
+      ...(pbRaw.details ?? {}),
+      auxiliaryModulesMapped: PRIMARY_STRATEGY_AUXILIARY_MAP.PULLBACK,
+      auxiliaryContext: {
+        thirdCandleState: auxThirdCandle.state,
+        thirdCandleAuthorized: auxThirdCandle.authorized,
+        firstRecordLevel: auxThirdCandle.firstRecordLevel,
+        freeSpace: auxLotDefense.freeSpace,
+      },
+    },
+  };
+
+  // 4. Velas de Força (Aux: Vela de Comando, Identificação de impulso, Força compradora e vendedora)
+  const vfRaw = evaluateStrengthCandlesStrategy(ctx);
+  const vfResult: IndependentStrategyAnalysis = {
+    ...vfRaw,
+    strategyId: 'VELAS_DE_FORCA',
+    strategyName: 'Velas de Força',
+    details: {
+      ...(vfRaw.details ?? {}),
+      auxiliaryModulesMapped: PRIMARY_STRATEGY_AUXILIARY_MAP.VELAS_DE_FORCA,
+      auxiliaryContext: {
+        commandCandleDirection: auxCommand.direction,
+        commandCandleScore: auxCommand.score,
+        dominantForce: auxWickTrap.dominantForce,
+        freeSpace: auxLotDefense.freeSpace,
+      },
+    },
+  };
+
+  // 5. Detector de Fraqueza (Aux: Travamento de Pavio, Final de Taxa quando aplicável, Perda de força, Sinais de exaustão)
+  const dfRaw = evaluateWeaknessDetectorStrategy(ctx);
+  const dfResult: IndependentStrategyAnalysis = {
+    ...dfRaw,
+    strategyId: 'DETECTOR_FRAQUEZA',
+    strategyName: 'Detector de Fraqueza',
+    details: {
+      ...(dfRaw.details ?? {}),
+      auxiliaryModulesMapped: PRIMARY_STRATEGY_AUXILIARY_MAP.DETECTOR_FRAQUEZA,
+      auxiliaryContext: {
+        wickTrap: auxWickTrap.wickTrap,
+        lossOfStrength: auxWickTrap.lossOfStrength,
+        finalRateDirection: auxFinalRate.direction,
+        finalRateActive: auxFinalRate.authorized,
+      },
+    },
+  };
+
+  const results: IndependentStrategyAnalysis[] = [
+    srResult,
+    logicaResult,
+    pbResult,
+    vfResult,
+    dfResult,
   ];
+
+  // Strictly pure strategy rules — zero technical indicators attached or computed
+  return results.map((r) => ({
+    ...r,
+    opportunityType: r.opportunityType ?? getStrategyOpportunityType(r.strategyId) ?? 'PROXIMA_VELA',
+  }));
 }
+

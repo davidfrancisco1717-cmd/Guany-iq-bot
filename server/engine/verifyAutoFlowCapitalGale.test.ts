@@ -670,7 +670,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-01-open-market';
-  const nowSec = 1_750_010_030;
+  const nowSec = Math.floor(1_750_010_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('EURUSD', { otc: false, isOpen: true, payout: 88 })]);
   client.setCandles('EURUSD', buildStrongAuthorizedCandles(nowSec));
@@ -719,7 +719,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-02-otc-market';
-  const nowSec = 1_750_020_030;
+  const nowSec = Math.floor(1_750_020_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([
     makeOpenAsset('GBPUSD', { otc: false, isOpen: true, payout: 88 }),
@@ -764,7 +764,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-03-unavailable-asset';
-  const nowSec = 1_750_030_030;
+  const nowSec = Math.floor(1_750_030_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('AUDCAD', { otc: false, isOpen: false, payout: 0 })]);
   client.setCandles('AUDCAD', buildStrongAuthorizedCandles(nowSec));
@@ -799,7 +799,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-04-auto-entry';
-  const nowSec = 1_750_040_030;
+  const nowSec = Math.floor(1_750_040_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 150, currency: 'EUR' });
   client.setAssets([makeOpenAsset('EURJPY', { otc: false, isOpen: true, payout: 89 })]);
   client.setCandles('EURJPY', buildStrongAuthorizedCandles(nowSec));
@@ -840,7 +840,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-05-rejected-signal';
-  const nowSec = 1_750_050_030;
+  const nowSec = Math.floor(1_750_050_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('USDCAD', { otc: false, isOpen: true, payout: 85 })]);
   client.setCandles('USDCAD', buildWeakHoldCandles(nowSec));
@@ -880,7 +880,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-06-meta-atingida';
-  const nowSec = 1_750_060_030;
+  const nowSec = Math.floor(1_750_060_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([
     makeOpenAsset('NZDUSD', { otc: false, isOpen: true, payout: 90 }),
@@ -952,7 +952,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-07-loss-limit';
-  const nowSec = 1_750_070_030;
+  const nowSec = Math.floor(1_750_070_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('EURGBP', { otc: false, isOpen: true, payout: 88 })]);
   client.setCandles('EURGBP', buildStrongAuthorizedCandles(nowSec));
@@ -1004,7 +1004,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-08-gale-off';
-  const nowSec = 1_750_080_030;
+  const nowSec = Math.floor(1_750_080_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('EURUSD-OTC', { otc: true, isOpen: true, payout: 90 })]);
   client.setCandles('EURUSD-OTC', buildStrongAuthorizedCandles(nowSec));
@@ -1052,7 +1052,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-09-gale-on-bounded';
-  const nowSec = 1_750_090_030;
+  const nowSec = Math.floor(1_750_090_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 300 });
   client.setAssets([makeOpenAsset('AUDUSD', { otc: false, isOpen: true, payout: 90 })]);
   client.setCandles('AUDUSD', buildStrongAuthorizedCandles(nowSec));
@@ -1129,7 +1129,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-10-loss-then-next';
-  const nowSec = 1_750_100_030;
+  const nowSec = Math.floor(1_750_100_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client.setAssets([makeOpenAsset('USDCAD-OTC', { otc: true, isOpen: true, payout: 89 })]);
   client.setCandles('USDCAD-OTC', buildStrongAuthorizedCandles(nowSec));
@@ -1177,7 +1177,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-11-simultaneous-strategies';
-  const nowSec = 1_750_110_030;
+  const nowSec = Math.floor(1_750_110_030 / 60) * 60 + 60;
   const client = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
 
   // Parte A: Mesmo ativo — múltiplos sinais simultâneos no Gestor Central (autonomia sem veto global)
@@ -1232,7 +1232,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
   assert.equal(multiAgreeDecision.action, 'EXECUTAR');
   assert.equal(multiAgreeDecision.selectedSignal?.strategyId, 'VELA_DE_COMANDO');
 
-  // Mesmo ativo, sinais simultâneos opostos próximos (< 8 pts) -> BLOQUEAR_CONFLITO
+  // Mesmo ativo, sinais simultâneos opostos -> seleciona a estratégia válida de maior pontuação sem BLOQUEAR_CONFLITO
   const conflictClose = central.evaluateSignalsForExecution({
     signals: [
       {
@@ -1266,7 +1266,8 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
     assetInfo: makeOpenAsset('GBPUSD'),
     userKey,
   });
-  assert.equal(conflictClose.action, 'BLOQUEAR_CONFLITO');
+  assert.equal(conflictClose.action, 'EXECUTAR');
+  assert.equal(conflictClose.selectedSignal?.strategyId, 'FINAL_DE_TAXA');
 
   // Parte B: Ativos distintos com operações simultâneas em aberto no runtime real
   client.setAssets([
@@ -1318,7 +1319,7 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
 // ============================================================================
 {
   const userKey = 'test-12-restart-open-trades';
-  const nowSec = 1_750_120_030;
+  const nowSec = Math.floor(1_750_120_030 / 60) * 60 + 60;
   const client1 = new MockBrokerClient({ serverTimestampSec: nowSec, initialBalance: 200 });
   client1.setAssets([
     makeOpenAsset('CADJPY', { otc: false, isOpen: true, payout: 90 }),
@@ -1423,4 +1424,166 @@ console.log('=== GUANY IQ BOT · TESTES AUTOMATIZADOS (FLUXO, CATALOGAÇÃO, CAP
   }
 }
 
-console.log('=== TODOS OS 12 TESTES DE FLUXO AUTOMÁTICO, CATALOGAÇÃO, CAPITAL & GALE PASSARAM! ===');
+// ============================================================================
+// TESTE 13: Sinal PROXIMA_VELA detetado a meio da vela NÃO entra em :59 e executa em :00 no preço onde a vela nasce
+// ============================================================================
+{
+  const userKey = 'test-13-midcandle-proxima-vela-survival';
+  const baseCandleStart = Math.floor(1_750_130_000 / 60) * 60;
+  const client = new MockBrokerClient({ serverTimestampSec: baseCandleStart + 20, initialBalance: 200 });
+  client.setAssets([makeOpenAsset('EURUSD', { otc: false, isOpen: true, payout: 90 })]);
+  const initialCandles = buildStrongAuthorizedCandles(baseCandleStart + 20);
+  client.setCandles('EURUSD', initialCandles);
+
+  const runtime = await createAndSyncRuntime({
+    userKey,
+    client,
+    configOverrides: {
+      assetSelectionMode: 'MANUAL',
+      selectedAssets: ['EURUSD'],
+      activeChartAsset: 'EURUSD',
+      stakeAmount: 5,
+      maxConcurrentTrades: 1,
+      cooldownSeconds: 0,
+      requireEntryConfirmation: false,
+    },
+  });
+
+  try {
+    await runtime.startBot();
+    await waitForIdle(runtime);
+
+    // Aos :20 da vela atual, PROXIMA_VELA deve estar em PREPARANDO_PROXIMA_VELA e NÃO disparar antes de :00
+    assert.equal(client.buyCalls.length, 0, 'Não deve enviar ordem PROXIMA_VELA aos :20');
+    const snap20 = runtime.getSnapshot();
+    assert.ok(snap20.entryTiming, 'Snapshot deve incluir estado entryTiming');
+    assert.equal(snap20.entryTiming.active.length, 1, 'Sinal PROXIMA_VELA deve estar ativo no sincronizador');
+    assert.equal(snap20.entryTiming.active[0].state, 'PREPARANDO_PROXIMA_VELA');
+    assert.equal(snap20.entryTiming.active[0].candleOpenTime, baseCandleStart + 60);
+
+    // Novos ciclos aos :35, :48 e :59 NÃO podem invalidar o sinal nem antecipar a entrada antes de a vela nascer!
+    client.setServerTimestampSec(baseCandleStart + 35);
+    await runtime.executeAutoFlowCycleForTest();
+    client.setServerTimestampSec(baseCandleStart + 48);
+    await runtime.executeAutoFlowCycleForTest();
+    client.setServerTimestampSec(baseCandleStart + 59);
+    const formingBar = initialCandles[initialCandles.length - 1];
+    client.emit('candleTick', { asset: 'EURUSD', size: 60, candle: { ...formingBar, close: formingBar.close + 0.00001 } });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(client.buyCalls.length, 0, 'NUNCA deve disparar em :59 antes da abertura oficial da vela (:00)');
+    assert.equal(
+      runtime.getSnapshot().entryTiming?.active.length,
+      1,
+      'Sinal em preparação deve aguardar a abertura oficial (:00) sem ser invalidado',
+    );
+
+    // Aos :00 exatos, nasce a nova vela com preço de abertura específico (bornOpenPrice) -> captura e executa no preço onde nasce!
+    const bornOpenPrice = Number((formingBar.close + 0.00035).toFixed(5));
+    const bornCandle: Candle = {
+      id: formingBar.id ? formingBar.id + 1 : 999,
+      from: baseCandleStart + 60,
+      to: baseCandleStart + 120,
+      open: bornOpenPrice,
+      close: bornOpenPrice,
+      min: bornOpenPrice,
+      max: bornOpenPrice,
+      volume: 1,
+    };
+    client.setServerTimestampSec(baseCandleStart + 60);
+    client.emit('candleTick', { asset: 'EURUSD', size: 60, candle: bornCandle });
+
+    const deadline = Date.now() + 2000;
+    while (client.buyCalls.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await waitForIdle(runtime);
+
+    assert.equal(client.buyCalls.length, 1, 'Ordem PROXIMA_VELA deve ser executada na abertura exata da vela (:00)');
+    assert.equal(client.buyCalls[0].asset, 'EURUSD');
+    assert.equal(client.buyCalls[0].amount, 5);
+    const executedTrade = listTrades(userKey, 5)[0];
+    assert.equal(executedTrade.targetCandleOpenPrice, bornOpenPrice, 'Preço alvo deve corresponder ao preço exato onde a vela nasceu');
+    assert.equal(executedTrade.entryPrice, bornOpenPrice, 'entryPrice registado deve corresponder ao preço de nascimento da vela');
+    console.log('[PASS] Teste 13: Sinal PROXIMA_VELA aguardou até :00 (sem antecipar :59) e executou na abertura no preço de nascimento.');
+  } finally {
+    runtime.destroy();
+    clearUserEngineDataForTest(userKey);
+  }
+}
+
+// ============================================================================
+// TESTE 14: Bloqueio pré-ordem liberta chave de execução e aciona fallback AUTO
+// ============================================================================
+{
+  const userKey = 'test-14-preorder-fail-releases-key-and-fallback';
+  const baseCandleStart = Math.floor(1_750_140_000 / 60) * 60;
+  const nowSec = baseCandleStart + 60;
+
+  class FlakyPreOrderMockClient extends MockBrokerClient {
+    failForceRefreshForAsset: string | null = 'EURUSD';
+    override async verifyAssetAvailability(
+      asset: string,
+      durationMinutes: number,
+      options?: { forceRefresh?: boolean; allowDigitalFallback?: boolean; amount?: number },
+    ): Promise<AssetAvailabilityCheck> {
+      if (options?.forceRefresh && asset === this.failForceRefreshForAsset) {
+        return {
+          asset,
+          available: false,
+          status: 'UNAVAILABLE',
+          reason: `Ativo ${asset} suspenso momentaneamente no pré-ordem.`,
+          rejectionCategory: 'ASSET_CLOSED',
+          optionType: 'closed',
+          payoutPercent: null,
+          checkedAt: Date.now(),
+        };
+      }
+      return super.verifyAssetAvailability(asset, durationMinutes);
+    }
+  }
+
+  const client = new FlakyPreOrderMockClient({ serverTimestampSec: nowSec, initialBalance: 200 });
+  client.setAssets([
+    makeOpenAsset('EURUSD', { otc: false, isOpen: true, payout: 95 }),
+    makeOpenAsset('GBPUSD', { otc: false, isOpen: true, payout: 88 }),
+  ]);
+  client.setCandles('EURUSD', buildStrongAuthorizedCandles(nowSec));
+  client.setCandles('GBPUSD', buildStrongAuthorizedCandles(nowSec));
+
+  const runtime = await createAndSyncRuntime({
+    userKey,
+    client,
+    configOverrides: {
+      assetSelectionMode: 'AUTO',
+      selectedAssets: ['EURUSD', 'GBPUSD'],
+      activeChartAsset: 'EURUSD',
+      stakeAmount: 4,
+      maxConcurrentTrades: 2,
+      maxExposureAmount: 20,
+      cooldownSeconds: 0,
+      requireEntryConfirmation: false,
+    },
+  });
+
+  try {
+    await runtime.startBot();
+    await waitForIdle(runtime);
+
+    // EURUSD tem maior payout (95%), falha no pré-ordem (forceRefresh) -> deve tentar GBPUSD no mesmo ciclo!
+    assert.equal(client.buyCalls.length, 1, 'Modo AUTO deve executar o 2º candidato (GBPUSD) após falha pré-ordem do 1º');
+    assert.equal(client.buyCalls[0].asset, 'GBPUSD');
+
+    // Quando EURUSD volta a ficar disponível NA MESMA VELA, a chave libertada permite executar EURUSD sem bloqueio de 5m!
+    client.failForceRefreshForAsset = null;
+    await runtime.executeAutoFlowCycleForTest();
+    assert.equal(client.buyCalls.length, 2, 'Chave libertada após bloqueio pré-ordem deve permitir operar EURUSD quando reabrir');
+    assert.equal(client.buyCalls[1].asset, 'EURUSD');
+
+    console.log('[PASS] Teste 14: Bloqueio pré-ordem libertou chave de execução e executou fallback AUTO + reentrada.');
+  } finally {
+    runtime.destroy();
+    clearUserEngineDataForTest(userKey);
+  }
+}
+
+console.log('=== TODOS OS 14 TESTES DE FLUXO AUTOMÁTICO, CATALOGAÇÃO, CAPITAL & GALE PASSARAM! ===');

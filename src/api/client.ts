@@ -1,5 +1,8 @@
 import type {
   AccountMode,
+  AiDashboardSnapshot,
+  AiModelVersionRecord,
+  AiPatternStatus,
   BacktestReport,
   BotConfig,
   BrokerId,
@@ -212,6 +215,58 @@ class ApiClient {
     return this.request<SessionSnapshot>('/api/state');
   }
 
+  async getTradesHistory(params?: {
+    limit?: number;
+    offset?: number;
+    status?: 'ALL' | 'OPEN' | 'WIN' | 'LOSS' | 'EQUAL' | 'REJECTED' | 'UNKNOWN';
+    accountMode?: AccountMode;
+    strategyId?: string;
+    search?: string;
+  }): Promise<{ trades: TradeRecord[]; total: number; limit: number; offset: number }> {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params?.offset !== undefined) qs.set('offset', String(params.offset));
+    if (params?.status) qs.set('status', params.status);
+    if (params?.accountMode) qs.set('accountMode', params.accountMode);
+    if (params?.strategyId) qs.set('strategyId', params.strategyId);
+    if (params?.search) qs.set('search', params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<{ trades: TradeRecord[]; total: number; limit: number; offset: number }>(
+      `/api/trades${suffix}`,
+    );
+  }
+
+  async getSupportResistanceZones(params?: {
+    asset?: string;
+    timeframeSeconds?: number;
+  }): Promise<{
+    zonesCount: number;
+    totalSamples: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    winRatePercent: number | null;
+    thirdTouchStats: {
+      totalTrades: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      winRatePercent: number | null;
+    };
+    fourthTouchStats: {
+      totalObservations: number;
+      breakoutsConfirmed: number;
+      heldCount: number;
+      breakoutRatePercent: number | null;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.asset) qs.set('asset', params.asset);
+    if (params?.timeframeSeconds) qs.set('timeframeSeconds', String(params.timeframeSeconds));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/support-resistance/zones${suffix}`);
+  }
+
   async switchAccount(
     mode: AccountMode,
     confirmPhrase?: string,
@@ -365,6 +420,70 @@ class ApiClient {
       },
     );
     return res.snapshot;
+  }
+
+  async getAiDashboard(environment?: 'ALL' | 'REAL' | 'DEMO' | 'BACKTEST' | 'SIMULATION'): Promise<AiDashboardSnapshot> {
+    const query = environment && environment !== 'ALL' ? `?environment=${encodeURIComponent(environment)}` : '';
+    return this.request<AiDashboardSnapshot>(`/api/ai/dashboard${query}`);
+  }
+
+  async trainAiHistory(params?: {
+    asset?: string;
+    timeframeSeconds?: number;
+    durationMinutes?: number;
+    candleCount?: number;
+  }): Promise<{
+    result: {
+      processedObservations: number;
+      trainSamples: number;
+      valSamples: number;
+      trainWinRate: number;
+      valWinRate: number;
+      discoveredScenarios: number;
+      modelVersion: AiModelVersionRecord;
+    };
+    dashboard: AiDashboardSnapshot;
+  }> {
+    return this.request('/api/ai/train-history', {
+      method: 'POST',
+      body: JSON.stringify(params ?? {}),
+    });
+  }
+
+  async rollbackAiModel(version: number): Promise<{
+    model: AiModelVersionRecord;
+    dashboard: AiDashboardSnapshot;
+  }> {
+    return this.request('/api/ai/models/rollback', {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    });
+  }
+
+  async setAiScenarioStatus(
+    scenarioId: string,
+    status: AiPatternStatus,
+  ): Promise<{ ok: boolean; dashboard: AiDashboardSnapshot }> {
+    return this.request(`/api/ai/scenarios/${encodeURIComponent(scenarioId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  async createAiBackup(): Promise<{
+    backup: {
+      id: string;
+      filePath: string;
+      sizeBytes: number;
+      status: 'OK' | 'ERROR';
+      errorMessage: string | null;
+      createdAt: number;
+    };
+    dashboard: AiDashboardSnapshot;
+  }> {
+    return this.request('/api/ai/backup', {
+      method: 'POST',
+    });
   }
 
   connectWebSocket(

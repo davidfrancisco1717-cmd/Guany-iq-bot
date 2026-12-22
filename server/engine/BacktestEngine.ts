@@ -16,10 +16,6 @@ import type {
   WalkForwardFoldMetric,
 } from '../../shared/types.ts';
 import { AntiLossFlowWindowStore } from './AntiLossFlowEngine.ts';
-import {
-  DEFAULT_MULTI_INDICATOR_CONFIG,
-  evaluateMultiIndicatorEngine,
-} from './MultiIndicatorEngine.ts';
 import { StrengthWeaknessWindowStore } from './StrengthWeaknessReversalEngine.ts';
 import { analyzeMarketCandles, type BinaryEngineVariant } from './TechnicalAnalysis.ts';
 
@@ -232,17 +228,7 @@ function simulateVariant(params: {
   } = params;
 
   const expBars = Math.max(1, Math.round((durationMinutes * 60) / Math.max(60, timeframeSeconds)));
-  const minLookback =
-    variant === 'ORIGINAL'
-      ? 50
-      : Math.min(
-          sorted.length - expBars - 1,
-          Math.max(
-            50,
-            multiIndicatorConfig?.minRequiredClosedCandles ??
-              DEFAULT_MULTI_INDICATOR_CONFIG.minRequiredClosedCandles,
-          ),
-        );
+  const minLookback = Math.min(sorted.length - expBars - 1, 50);
 
   const loopStart = Math.max(50, startBar ?? minLookback);
   const loopEnd = Math.min(sorted.length - expBars, endBar ?? sorted.length - expBars);
@@ -258,7 +244,7 @@ function simulateVariant(params: {
 
   for (let i = loopStart; i < loopEnd; i++) {
     if (i < nextAllowedBar) continue;
-    // Strictly causal window up to index i (zero future lookahead, >= 600 bars when available)
+    // Strictly causal window up to index i (zero future lookahead)
     const windowStart = Math.max(0, i - 620);
     const windowCandles = sorted.slice(windowStart, i + 1);
     const triggerCandle = windowCandles[windowCandles.length - 1];
@@ -266,24 +252,12 @@ function simulateVariant(params: {
     if (!triggerCandle || !settlementCandle) continue;
 
     let dir: TradeDirection | 'AGUARDAR' = 'AGUARDAR';
-    let strategyLabel = 'Multi-Indicadores';
-    let contextLabel = 'MERCADO INDEFINIDO';
+    let strategyLabel = 'Leitura do Preço Puro';
+    let contextLabel = 'CONSOLIDAÇÃO';
     let swrBreakoutClass: SwrBreakoutClass | undefined;
     let swrMovementClass: SwrMovementClass | undefined;
 
-    if (variant === 'MULTI_INDICADORES') {
-      const mi = evaluateMultiIndicatorEngine({
-        closedCandles: windowCandles,
-        timeframeSeconds,
-        dataFresh: true,
-        config: multiIndicatorConfig,
-      });
-      if (mi.approved && (mi.decision === 'CALL' || mi.decision === 'PUT')) {
-        dir = mi.decision;
-      }
-      strategyLabel = `Multi-Indicadores (${mi.agreedFamiliesCount}/5)`;
-      contextLabel = mi.regime;
-    } else {
+    {
       const signal = analyzeMarketCandles({
         asset,
         candles: windowCandles,
@@ -302,7 +276,7 @@ function simulateVariant(params: {
       strategyLabel =
         signal.internalModulesUsed?.[0] || signal.strategyUsed || 'A Lógica do Preço';
       contextLabel =
-        signal.multiIndicators?.regime ||
+        signal.purePriceReading?.structureLabel ||
         `${signal.priceAction.marketState} (${signal.logicaDoPreco.marketCycle})`;
       swrBreakoutClass = signal.strengthWeakness?.breakoutClass;
       swrMovementClass = signal.strengthWeakness?.movementClass;
@@ -468,16 +442,8 @@ function runDevSensitivityChecks(params: {
 
   const variants: Array<{ label: string; cfg: Partial<MultiIndicatorConfig> }> = [
     {
-      label: 'Padrão Investigação (ADX >= 20 · ATR <= 2.0x · 3 Famílias)',
-      cfg: { adxWeakMax: 20, atrAbnormalMultiplier: 2.0, minIndependentFamilies: 3 },
-    },
-    {
-      label: 'Filtro ADX Mais Restritivo (ADX >= 23 · ATR <= 1.8x)',
-      cfg: { adxWeakMax: 23, atrAbnormalMultiplier: 1.8, minIndependentFamilies: 3 },
-    },
-    {
-      label: 'Confluência Estreita (4 Famílias · ADX >= 20)',
-      cfg: { adxWeakMax: 20, atrAbnormalMultiplier: 2.0, minIndependentFamilies: 4 },
+      label: 'Leitura Pura OHLC (Estrutura & Conhecimento)',
+      cfg: {},
     },
   ];
 
@@ -553,9 +519,7 @@ export function runCandleBacktest(params: {
   const sorted = [...candles].sort((a, b) => a.from - b.from);
   const expBars = Math.max(1, Math.round((durationMinutes * 60) / Math.max(60, timeframeSeconds)));
   const splitIndex = Math.floor(sorted.length * 0.7);
-  const requiredCandles =
-    multiIndicatorConfig?.minRequiredClosedCandles ??
-    DEFAULT_MULTI_INDICATOR_CONFIG.minRequiredClosedCandles;
+  const requiredCandles = 40;
 
   // Executar os 3 modelos cronologicamente sobre os mesmos dados reais sem lookahead:
   // Modelo A (Original), Modelo B (Multi-Indicadores), Modelo C (Completo + Força/Fraqueza/Reversão)
@@ -609,8 +573,8 @@ export function runCandleBacktest(params: {
   const tradesC = simC.trades;
 
   const modelA = buildModelSummary('MODELO_A_ORIGINAL', 'Modelo A — Motor Original', tradesA);
-  const modelB = buildModelSummary('MODELO_B_MULTI_INDICADORES', 'Modelo B — Multi-Indicadores', tradesB);
-  const modelC = buildModelSummary('MODELO_C_COMPLETO', 'Modelo C — Completo (Multi-Indicadores + Força/Reversão + Anti Loss Flow + Lógica)', tradesC);
+  const modelB = buildModelSummary('MODELO_B_MULTI_INDICADORES', 'Modelo B — Leitura Pura OHLC', tradesB);
+  const modelC = buildModelSummary('MODELO_C_COMPLETO', 'Modelo C — Completo (Preço Puro + Força/Reversão + Anti Loss Flow + Lógica)', tradesC);
 
   const devTradesC = tradesC.filter((t) => !t.isOutOfSample);
   const valTradesC = tradesC.filter((t) => t.isOutOfSample);
@@ -696,7 +660,7 @@ export function runCandleBacktest(params: {
 
   let validationNote = '';
   if (sorted.length < requiredCandles + expBars + 5) {
-    validationNote = `Resultados ainda NÃO são conclusivos: histórico com ${sorted.length} velas é inferior ao mínimo de ${requiredCandles} velas fechadas exigido para estabilizar EMA 50 e ADX 14 (validação OOS: ${outSampleSummary.trades}/${MIN_VALIDATION_TRADES_CONCLUSIVE} operações).`;
+    validationNote = `Resultados ainda NÃO são conclusivos: histórico com ${sorted.length} velas é inferior ao mínimo de ${requiredCandles} velas fechadas OHLC (validação OOS: ${outSampleSummary.trades}/${MIN_VALIDATION_TRADES_CONCLUSIVE} operações).`;
   } else if (!conclusive) {
     validationNote = `Resultados ainda NÃO são conclusivos: amostra de validação Out-of-Sample (30%) possui ${outSampleSummary.trades}/${MIN_VALIDATION_TRADES_CONCLUSIVE} operações mínimas exigidas (Win Rate ${outSampleSummary.winRatePercent}% · IC 95% [${outSampleSummary.confidenceInterval95.lowPercent}%–${outSampleSummary.confidenceInterval95.highPercent}%] · PF ${outSampleSummary.profitFactor}).`;
   } else {

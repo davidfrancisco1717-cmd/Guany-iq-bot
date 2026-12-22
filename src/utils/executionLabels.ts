@@ -16,39 +16,39 @@ export function getExecutionStateLabel(
       case 'ANALISANDO':
         return 'ANALISANDO';
       case 'AGUARDANDO_ENVIO':
-        return 'A AGUARDAR ENVIO';
+        return 'A ENVIAR';
       case 'ORDEM_ENVIADA':
         return 'A ENVIAR';
       case 'AGUARDANDO_CONFIRMACAO':
-        return 'A ENVIAR';
+        return 'A SINCRONIZAR';
       case 'ACEITE_PELA_CORRETORA':
-        return 'ACEITE PELA CORRETORA';
+        return 'ABERTA';
       case 'OPERACAO_EM_ANDAMENTO':
-        return 'EM EXECUÇÃO';
+        return 'EM ANDAMENTO';
       case 'RESULTADO_PENDENTE':
-        return 'RESULTADO PENDENTE';
+        return 'A SINCRONIZAR';
       case 'FINALIZADA':
-        return 'FINALIZADA';
+        return 'FECHADA';
       case 'REJEITADA':
         return 'REJEITADA';
       case 'ESTADO_DESCONHECIDO':
-        return 'ESTADO DESCONHECIDO';
+        return 'A SINCRONIZAR';
     }
   }
 
   switch (status) {
     case 'PENDING':
-      return 'A AGUARDAR ENVIO';
+      return 'A ENVIAR';
     case 'OPEN':
-      return 'EM EXECUÇÃO';
+      return 'EM ANDAMENTO';
     case 'WIN':
     case 'LOSS':
     case 'EQUAL':
-      return 'FINALIZADA';
+      return 'FECHADA';
     case 'REJECTED':
       return 'REJEITADA';
     case 'UNKNOWN':
-      return 'ESTADO DESCONHECIDO';
+      return 'A SINCRONIZAR';
     default:
       return 'ANALISANDO';
   }
@@ -88,7 +88,7 @@ export function getTradeOutcomeDisplay(trade: TradeRecord): {
       };
     case 'UNKNOWN':
       return {
-        label: 'ESTADO DESCONHECIDO',
+        label: 'A SINCRONIZAR',
         toneClass: 'text-[#F5C451]',
         lifecycleLabel,
       };
@@ -201,19 +201,30 @@ export function getSyncHealthDisplay(
     };
   }
 
-  if (syncStatus?.entrySyncReady === false && connectionStatus === 'CONNECTED') {
+  if (syncStatus?.state === 'SYNCHRONIZED' || syncStatus?.healthState === 'SYNCHRONIZED') {
+    if (
+      connectionStatus === 'CONNECTED' &&
+      (!syncStatus.assetsReady || syncStatus.pendingResultCount > 0)
+    ) {
+      return {
+        label: 'A SINCRONIZAR',
+        tone: 'syncing',
+        balanceSyncing,
+        balanceLabel,
+      };
+    }
     return {
-      label: 'A SINCRONIZAR',
-      tone: 'syncing',
+      label: 'SINCRONIZADO',
+      tone: 'ok',
       balanceSyncing,
       balanceLabel,
     };
   }
 
-  if (syncStatus?.state === 'SYNCHRONIZED' || syncStatus?.healthState === 'SYNCHRONIZED') {
+  if (syncStatus?.entrySyncReady === false && connectionStatus === 'CONNECTED') {
     return {
-      label: 'SINCRONIZADO',
-      tone: 'ok',
+      label: 'A SINCRONIZAR',
+      tone: 'syncing',
       balanceSyncing,
       balanceLabel,
     };

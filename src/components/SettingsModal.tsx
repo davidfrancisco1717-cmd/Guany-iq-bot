@@ -16,6 +16,7 @@ import {
   FOREX_TIMEFRAMES,
 } from '../utils/timeframeLabels.ts';
 import { useBrokerTheme } from '../context/ThemeContext.tsx';
+import { BrokerLogo } from './ui/BrokerLogo.tsx';
 
 interface SettingsModalProps {
   open: boolean;
@@ -71,6 +72,9 @@ export function SettingsModal({
   const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState<string>(
     String(config.maxConsecutiveLosses),
   );
+  const [maxExposureAmount, setMaxExposureAmount] = useState<string>(
+    config.maxExposureAmount && config.maxExposureAmount > 0 ? String(config.maxExposureAmount) : '',
+  );
   const [allowedMarketCategories, setAllowedMarketCategories] = useState<AllowedMarketFilter>(
     config.allowedMarketCategories ?? 'BOTH',
   );
@@ -114,6 +118,9 @@ export function SettingsModal({
     setMaxDailyTrades(String(config.maxDailyTrades));
     setMaxConcurrentTrades(String(config.maxConcurrentTrades));
     setMaxConsecutiveLosses(String(config.maxConsecutiveLosses));
+    setMaxExposureAmount(
+      config.maxExposureAmount && config.maxExposureAmount > 0 ? String(config.maxExposureAmount) : '',
+    );
     setAllowedMarketCategories(config.allowedMarketCategories ?? 'BOTH');
     setGaleEnabled(Boolean(config.galeConfig?.enabled));
     setGaleMaxLevels(config.galeConfig?.maxLevels ?? 2);
@@ -188,7 +195,7 @@ export function SettingsModal({
         return;
       }
       if (!Number.isFinite(parsedSl) || parsedSl < 0.8 || parsedSl > 5) {
-        setLocalError('O multiplicador ATR de Stop Loss deve ficar entre 0.8x e 5x.');
+        setLocalError('O multiplicador de amplitude do Stop Loss deve ficar entre 0.8x e 5x.');
         return;
       }
       if (!Number.isFinite(parsedTp) || parsedTp < 1 || parsedTp > 6) {
@@ -205,7 +212,7 @@ export function SettingsModal({
         await onSaveConfig({
           selectedMarket: 'FOREX',
           tradingMode: 'FOREX',
-          preferredStrategy: 'AUTO',
+          preferredStrategy: config.preferredStrategy ?? 'AUTO',
           forexConfig: {
             activeForexAsset: config.forexConfig?.activeForexAsset ?? 'EURUSD',
             selectedForexAssets: config.forexConfig?.selectedForexAssets ?? ['EURUSD', 'GBPUSD', 'USDJPY', 'XAUUSD'],
@@ -237,6 +244,7 @@ export function SettingsModal({
     const parsedMaxDailyTrades = Math.round(Number(maxDailyTrades));
     const parsedMaxConcurrent = Math.round(Number(maxConcurrentTrades));
     const parsedMaxConsecLoss = Math.round(Number(maxConsecutiveLosses));
+    const parsedMaxExposure = maxExposureAmount.trim() ? Number(maxExposureAmount) : 0;
     const parsedGaleMult = Number(galeMultiplier);
     const parsedRefBal = referenceBalance.trim() ? Number(referenceBalance) : null;
 
@@ -268,6 +276,10 @@ export function SettingsModal({
       setLocalError('O limite de perdas consecutivas deve ser de pelo menos 1.');
       return;
     }
+    if (!Number.isFinite(parsedMaxExposure) || parsedMaxExposure < 0) {
+      setLocalError('A exposição máxima deve ser 0 (sem teto) ou um valor positivo.');
+      return;
+    }
     if (galeEnabled && (!Number.isFinite(parsedGaleMult) || parsedGaleMult < 1.1 || parsedGaleMult > 5)) {
       setLocalError('O multiplicador do Gale deve ficar entre 1.1x e 5.0x.');
       return;
@@ -278,8 +290,8 @@ export function SettingsModal({
       await onSaveConfig({
         selectedMarket: 'BINARY',
         tradingMode: 'BINARY',
-        assetSelectionMode: 'AUTO',
-        preferredStrategy: 'AUTO',
+        assetSelectionMode: config.assetSelectionMode ?? 'AUTO',
+        preferredStrategy: config.preferredStrategy ?? 'AUTO',
         allowedMarketCategories,
         referenceBalance: parsedRefBal,
         stakeAmount: parsedStake,
@@ -296,10 +308,7 @@ export function SettingsModal({
         durationMinutes,
         timeframeSeconds,
         requireEntryConfirmation,
-        maxExposureAmount: Math.max(
-          parsedStake * parsedMaxConcurrent,
-          galeEnabled ? galePreview.maxExposure : parsedStake * parsedMaxConcurrent,
-        ),
+        maxExposureAmount: parsedMaxExposure > 0 ? Number(parsedMaxExposure.toFixed(2)) : 0,
       });
       onClose();
     } catch (err) {
@@ -423,18 +432,20 @@ export function SettingsModal({
                 </span>
               </button>
             </div>
-            {tradingMode === 'FOREX' && broker === 'QUOTEX' && (
+            {tradingMode === 'FOREX' && (broker === 'QUOTEX' || broker === 'DERIV') && (
               <p className="text-[11px] text-[#F5C451] flex items-center gap-1.5">
                 <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                <span>A Quotex suporta apenas Opções Binárias — CFDs não são simulados.</span>
+                <span>A {getBrokerLabel(broker)} suporta apenas Opções Binárias nesta integração — CFDs não são simulados.</span>
               </p>
             )}
           </div>
 
           {/* Tipo de conta */}
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-[var(--theme-text-primary)]">
-              Tipo de Conta na {getBrokerLabel(broker)}
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--theme-text-primary)]">
+              <span>Tipo de Conta na</span>
+              <BrokerLogo broker={broker} size="xs" />
+              <span>{getBrokerLabel(broker)}</span>
             </label>
             <div className="grid grid-cols-2 gap-2.5">
               <button
@@ -617,7 +628,7 @@ export function SettingsModal({
 
                 <div>
                   <label htmlFor="cfg-fx-sl" className="block text-xs font-medium text-[var(--theme-text-primary)] mb-1.5">
-                    Stop Loss (ATR x)
+                    Stop Loss (Amplitude x)
                   </label>
                   <input
                     id="cfg-fx-sl"
@@ -742,7 +753,7 @@ export function SettingsModal({
               </div>
 
               {/* Limites Operacionais & Banca de Referência */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div>
                   <label htmlFor="cfg-ref-bal" className="block text-xs font-medium text-[var(--theme-text-primary)] mb-1.5">
                     Banca ref. ({currency})
@@ -804,7 +815,32 @@ export function SettingsModal({
                     className="w-full min-h-[42px] px-3 py-2 border text-sm font-mono text-[var(--theme-text-primary)] tabular-nums disabled:opacity-50"
                   />
                 </div>
+                <div>
+                  <label htmlFor="cfg-max-exposure" className="block text-xs font-medium text-[var(--theme-text-primary)] mb-1.5">
+                    Exposição máx. ({currency})
+                  </label>
+                  <input
+                    id="cfg-max-exposure"
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    placeholder="Sem teto"
+                    disabled={!isStopped || busy}
+                    value={maxExposureAmount}
+                    onChange={(e) => setMaxExposureAmount(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 border text-sm font-mono text-[var(--theme-text-primary)] tabular-nums disabled:opacity-50"
+                  />
+                  <p className="text-[10px] text-[var(--theme-text-muted)] mt-1">
+                    0 ou vazio = sem teto adicional
+                  </p>
+                </div>
               </div>
+
+              {Number(maxExposureAmount) > 0 && Number(stakeAmount) > Number(maxExposureAmount) && (
+                <div className="p-2.5 rounded-lg border border-[#FF4655]/45 bg-[#FF4655]/10 text-xs text-[#FF8A94] font-mono">
+                  Incompatibilidade: a entrada ({Number(stakeAmount).toFixed(2)} {currency}) excede a exposição máxima configurada ({Number(maxExposureAmount).toFixed(2)} {currency}). O sistema bloqueará novas ordens sem alterar a entrada.
+                </div>
+              )}
 
               {/* Filtro de Mercado (Mercado Aberto vs OTC) */}
               <div className="space-y-2">

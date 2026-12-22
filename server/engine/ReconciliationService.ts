@@ -8,6 +8,7 @@ import { classifyRejectionReason } from '../broker/rejectionClassifier.ts';
 import {
   findTradeByBrokerId,
   insertTrade,
+  listActiveTrades,
   listTrades,
   updateAnalysisOutcomeByTradeId,
   updateMhiOutcomeByTradeId,
@@ -20,6 +21,7 @@ import type {
   AssetMarketInfo,
   BalanceSyncInfo,
   BrokerBalance,
+  BrokerCapabilities,
   CandleSyncHealth,
   SyncAlert,
   SyncErrorEntry,
@@ -103,7 +105,9 @@ export class ReconciliationService {
   }
 
   private defaultBrokerSource(): SyncSource {
-    return this.cb.client.brokerId === 'QUOTEX' ? 'QUOTEX_WS' : 'IQ_OPTION_WS';
+    if (this.cb.client.brokerId === 'DERIV') return 'DERIV_WS';
+    if (this.cb.client.brokerId === 'QUOTEX') return 'QUOTEX_WS';
+    return 'IQ_OPTION_WS';
   }
 
   setConnecting(): void {
@@ -204,10 +208,20 @@ export class ReconciliationService {
   }
 
   updateAssetCounts(assets: AssetMarketInfo[]): void {
-    this.listedAssetsCount = assets.length;
-    this.openAssetsCount = assets.filter((a) => a.isOpen).length;
-    this.purchasableAssetsCount = assets.filter((a) => a.purchasableNow ?? a.isOpen).length;
-    this.bumpEvent(this.defaultBrokerSource());
+    const listed = assets.length;
+    const open = assets.filter((a) => a.isOpen).length;
+    const purchasable = assets.filter((a) => a.purchasableNow ?? a.isOpen).length;
+    if (
+      listed !== this.listedAssetsCount ||
+      open !== this.openAssetsCount ||
+      purchasable !== this.purchasableAssetsCount
+    ) {
+      this.listedAssetsCount = listed;
+      this.openAssetsCount = open;
+      this.purchasableAssetsCount = purchasable;
+      this.bumpEvent(this.defaultBrokerSource());
+      this.recomputeStatusState();
+    }
   }
 
   recordCandleHealth(health: CandleSyncHealth): void {
@@ -281,22 +295,22 @@ export class ReconciliationService {
       state = 'BALANCE_SYNCING';
       reason = 'Saldo ainda não confirmado pela corretora.';
     } else {
-      if (this.lastConfirmedAnchor && this.lastConfirmedAnchor.mode === mode) {
-        // Check only the latest settled trade if no newer trade activity occurred after it and confirmedAmount is still below its expected post-payout balance
+      const refreshedJustNow =
+        this.lastBalanceCheckedAt !== null && now - this.lastBalanceCheckedAt < 3_000;
+
+      if (this.lastConfirmedAnchor && this.lastConfirmedAnchor.mode === mode && !refreshedJustNow) {
+        // Check only very recent (< 4s) settled trades where balance has literally not changed from prior anchor yet
         const latestSettled = trades.find(
           (t) =>
             (t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL') &&
             t.closedAt !== null &&
-            t.balanceAfter !== null &&
-            now - t.closedAt < 15_000,
+            now - t.closedAt < 4_000,
         );
-        if (latestSettled && latestSettled.closedAt !== null && latestSettled.balanceAfter !== null) {
-          const hasNewerActivity = trades.some(
-            (other) =>
-              other.id !== latestSettled.id &&
-              (other.openedAt > latestSettled.closedAt! ||
-                (other.closedAt !== null && other.closedAt > latestSettled.closedAt!)),
-          );
+        if (
+          latestSettled &&
+          latestSettled.closedAt !== null &&
+          Math.abs(confirmedAmount - this.lastConfirmedAnchor.amount) < 0.01
+        ) {
           const expectedCredit =
             latestSettled.payoutAmount ??
             (latestSettled.status === 'WIN'
@@ -304,11 +318,7 @@ export class ReconciliationService {
               : latestSettled.status === 'EQUAL'
                 ? latestSettled.amount
                 : 0);
-          if (
-            !hasNewerActivity &&
-            expectedCredit > 0 &&
-            confirmedAmount < Number(latestSettled.balanceAfter) - 0.10
-          ) {
+          if (expectedCredit > 0) {
             expectedBalance = Number((confirmedAmount + expectedCredit).toFixed(2));
             discrepancy = Number((expectedBalance - confirmedAmount).toFixed(2));
           }
@@ -324,8 +334,8 @@ export class ReconciliationService {
             ? `Débito pendente de ${pendingDebits.toFixed(2)} a aguardar confirmação da corretora.`
             : `Resultado de operação pendente de crédito na corretora.`;
       } else if (Math.abs(discrepancy) > 0.1) {
-        state = 'MISMATCH';
-        reason = `Divergência temporária de saldo detetada (${discrepancy >= 0 ? '+' : ''}${discrepancy.toFixed(2)}) — a sincronizar com a corretora.`;
+        state = 'BALANCE_SYNCING';
+        reason = `A aguardar atualização final de crédito pela corretora (+${discrepancy.toFixed(2)}).`;
       } else {
         this.lastConfirmedAnchor = { mode, amount: confirmedAmount, checkedAt: now };
       }
@@ -494,6 +504,22 @@ export class ReconciliationService {
     };
   }
 
+  private getBrokerCapabilities(): BrokerCapabilities {
+    if (typeof this.cb.client.getCapabilities === 'function') {
+      return this.cb.client.getCapabilities();
+    }
+    const isLimited = this.cb.client.brokerId === 'QUOTEX' || this.cb.client.brokerId === 'POCKET_OPTION';
+    return {
+      supportsOpenPositionQuery: !isLimited,
+      supportsClosedHistoryQuery: !isLimited,
+      supportsOrderLookup: !isLimited,
+      supportsForexCfd: !isLimited,
+      syncNote: isLimited
+        ? `A corretora ${this.cb.client.brokerLabel} não disponibiliza API para consultar posições abertas ou histórico fechado.`
+        : 'Sincronização bidirecional completa disponível.',
+    };
+  }
+
   getStatus(): SyncStatus {
     const conn = this.cb.client.getConnectionStatus();
     const effectiveState: SyncStatus['state'] =
@@ -533,6 +559,7 @@ export class ReconciliationService {
       listedAssetsCount: this.listedAssetsCount,
       openAssetsCount: this.openAssetsCount,
       purchasableAssetsCount: this.purchasableAssetsCount,
+      brokerCapabilities: this.getBrokerCapabilities(),
       assetsReady: gate.assetsReady,
       candlesReady: gate.candlesReady,
       reconnectSyncPending: gate.reconnectSyncPending,
@@ -711,14 +738,18 @@ export class ReconciliationService {
     });
   }
 
-  async reconcile(options?: { forceBalanceRefresh?: boolean; forceFullCheck?: boolean }): Promise<SyncStatus> {
+  async reconcile(options?: {
+    forceBalanceRefresh?: boolean;
+    forceFullCheck?: boolean;
+    background?: boolean;
+  }): Promise<SyncStatus> {
     if (this.cb.client.getConnectionStatus() !== 'CONNECTED') {
       this.setDisconnected();
       return this.getStatus();
     }
 
     if (this.inFlight) {
-      if (options?.forceFullCheck) {
+      if (options?.forceFullCheck && !options?.background) {
         await this.inFlight.catch(() => {});
         if (this.cb.client.getConnectionStatus() !== 'CONNECTED') {
           this.setDisconnected();
@@ -735,10 +766,14 @@ export class ReconciliationService {
     const run = async (): Promise<SyncStatus> => {
       const prevState = this.statusState;
       const prevHealth = this.healthState;
+      const cachedAssets = this.cb.client.getCachedAssets();
+      if (cachedAssets.length > 0 && this.listedAssetsCount === 0) {
+        this.updateAssetCounts(cachedAssets);
+      }
       const isDeep =
         !this.initialSyncDone ||
         this.reconnectSyncPending ||
-        Boolean(options?.forceFullCheck);
+        (Boolean(options?.forceFullCheck) && !options?.background);
       this.isDeepSyncInFlight = isDeep;
       if (isDeep) {
         this.statusState = 'SYNCING';
@@ -752,7 +787,13 @@ export class ReconciliationService {
         ? this.cb.client.getServerTimestampMs()
         : this.cb.client.getServerTimestampSec() * 1000;
 
-      const allTrades = listTrades(this.cb.userKey, 120).filter((t) => t.accountMode === mode);
+      const recentTrades = listTrades(this.cb.userKey, 120).filter((t) => t.accountMode === mode);
+      const activeTrades = listActiveTrades(this.cb.userKey, mode);
+      const tradeById = new Map<string, TradeRecord>();
+      for (const t of [...activeTrades, ...recentTrades]) {
+        tradeById.set(t.id, t);
+      }
+      const allTrades = Array.from(tradeById.values());
       const unconfirmed = allTrades.filter((t) => t.status === 'PENDING' || t.status === 'UNKNOWN');
       const openTrades = allTrades.filter((t) => t.status === 'OPEN');
       const expiredOpen = openTrades.filter((t) => {
@@ -806,6 +847,7 @@ export class ReconciliationService {
               : 1);
           const imported: TradeRecord = {
             id: crypto.randomUUID(),
+            broker: this.cb.client.brokerId,
             brokerOrderId: brokerOpen.orderId || brokerOpen.positionId,
             brokerPositionId: brokerOpen.positionId || null,
             clientOrderKey: null,
@@ -823,7 +865,7 @@ export class ReconciliationService {
             payoutAmount: null,
             payoutPercent: null,
             confidenceScore: 0,
-            confirmedIndicators: ['Sincronizado da IQ Option'],
+            confirmedIndicators: [`Sincronizado da ${this.cb.client.brokerLabel}`],
             rejectionReason: null,
             rejectionCategory: null,
             rawBrokerResponse: brokerOpen.rawBrokerResponse ?? null,
@@ -831,6 +873,19 @@ export class ReconciliationService {
             balanceAfter: currentBalance,
             expectedExpiresAt: brokerOpen.expirationAtMs ?? openedAtMs + durationMinutes * 60_000,
             reconciliationNote: `Posição ativa #${primaryId} sincronizada automaticamente a partir da ${this.cb.client.brokerLabel}.`,
+            reconciliationStatus: 'CONFIRMED',
+            syncHistory: [
+              {
+                timestamp: localNow,
+                source: 'RECONCILIATION',
+                fromStatus: null,
+                toStatus: 'OPEN',
+                executionState: 'OPERACAO_EM_ANDAMENTO',
+                brokerOrderId: brokerOpen.orderId || brokerOpen.positionId,
+                brokerPositionId: brokerOpen.positionId || null,
+                note: `Posição aberta descoberta e sincronizada a partir da ${this.cb.client.brokerLabel}.`,
+              },
+            ],
             openedAt: openedAtMs,
             closedAt: null,
           };
@@ -852,6 +907,102 @@ export class ReconciliationService {
             'info',
             'broker',
             `[Reconciliação] Posição ativa #${primaryId} (${imported.asset}) sincronizada a partir da corretora.`,
+          );
+        }
+      }
+
+      // 1B. Bidirectional sync: discover any CLOSED position on broker missing from local SQLite (deduplicated strictly by all IDs)
+      for (const brokerClosed of closedPositions) {
+        if (
+          brokerClosed.resultPending ||
+          (brokerClosed.status !== 'WIN' &&
+            brokerClosed.status !== 'LOSS' &&
+            brokerClosed.status !== 'EQUAL') ||
+          typeof brokerClosed.profit !== 'number' ||
+          !Number.isFinite(brokerClosed.profit)
+        ) {
+          continue;
+        }
+        const existingLocal = this.findLocalTradeForBrokerRecord(allTrades, brokerClosed);
+        const candidateIds = [
+          brokerClosed.orderId,
+          brokerClosed.positionId,
+          ...(brokerClosed.linkedIds ?? []),
+        ].filter((v): v is string => Boolean(v && String(v).trim()));
+        const existingByDb = existingLocal ?? (candidateIds.map((cid) => findTradeByBrokerId(this.cb.userKey, cid)).find(Boolean) ?? null);
+
+        if (!existingByDb && brokerClosed.asset && brokerClosed.direction && brokerClosed.amount && brokerClosed.amount > 0) {
+          const primaryId = brokerClosed.orderId || brokerClosed.positionId;
+          if (!primaryId) continue;
+          const openedAtMs = brokerClosed.openedAtMs ?? brokerClosed.closedAtMs ?? localNow;
+          const closedAtMs = brokerClosed.closedAtMs ?? localNow;
+          const durationMinutes =
+            brokerClosed.durationMinutes ??
+            (brokerClosed.expirationAtMs && brokerClosed.expirationAtMs > openedAtMs
+              ? Math.max(1, Math.round((brokerClosed.expirationAtMs - openedAtMs) / 60_000))
+              : 1);
+          const importedClosed: TradeRecord = {
+            id: crypto.randomUUID(),
+            broker: this.cb.client.brokerId,
+            brokerOrderId: brokerClosed.orderId || brokerClosed.positionId,
+            brokerPositionId: brokerClosed.positionId || null,
+            clientOrderKey: null,
+            modality: brokerClosed.modality,
+            executionState: 'FINALIZADA',
+            asset: brokerClosed.asset,
+            direction: brokerClosed.direction,
+            amount: brokerClosed.amount,
+            durationMinutes,
+            accountMode: mode,
+            entryPrice: brokerClosed.openPrice ?? 0,
+            closePrice: brokerClosed.closePrice ?? null,
+            status: brokerClosed.status,
+            profit: brokerClosed.profit,
+            payoutAmount: brokerClosed.payoutAmount ?? null,
+            payoutPercent: null,
+            confidenceScore: 0,
+            confirmedIndicators: [`Sincronizado da ${this.cb.client.brokerLabel}`],
+            rejectionReason: null,
+            rejectionCategory: null,
+            rawBrokerResponse: brokerClosed.rawBrokerResponse ?? null,
+            balanceBefore: null,
+            balanceAfter: currentBalance,
+            expectedExpiresAt: brokerClosed.expirationAtMs ?? openedAtMs + durationMinutes * 60_000,
+            reconciliationNote: `Operação fechada #${primaryId} sincronizada bidirecionalmente a partir da ${this.cb.client.brokerLabel}.`,
+            reconciliationStatus: 'CONFIRMED',
+            syncHistory: [
+              {
+                timestamp: localNow,
+                source: 'RECONCILIATION',
+                fromStatus: null,
+                toStatus: brokerClosed.status,
+                executionState: 'FINALIZADA',
+                brokerOrderId: brokerClosed.orderId || brokerClosed.positionId,
+                brokerPositionId: brokerClosed.positionId || null,
+                note: `Histórico oficial importado da ${this.cb.client.brokerLabel} (${brokerClosed.status} ${brokerClosed.profit >= 0 ? '+' : ''}${brokerClosed.profit.toFixed(2)}).`,
+              },
+            ],
+            openedAt: openedAtMs,
+            closedAt: closedAtMs,
+          };
+          insertTrade(this.cb.userKey, importedClosed);
+          allTrades.unshift(importedClosed);
+          mutated = true;
+          this.divergencesDetectedCount += 1;
+          this.divergencesFixedCount += 1;
+          this.pushAlert({
+            severity: 'info',
+            code: 'DIVERGENCE_CORRECTED',
+            tradeId: importedClosed.id,
+            brokerOrderId: primaryId,
+            asset: importedClosed.asset,
+            message: `Histórico #${primaryId} (${importedClosed.asset} · ${importedClosed.status} ${importedClosed.profit >= 0 ? '+' : ''}${importedClosed.profit.toFixed(2)}) sincronizado a partir da ${this.cb.client.brokerLabel}.`,
+            resolved: true,
+          });
+          this.cb.onLogEvent(
+            'info',
+            'broker',
+            `[Reconciliação] Operação fechada #${primaryId} (${importedClosed.asset}) sincronizada a partir da ${this.cb.client.brokerLabel}.`,
           );
         }
       }
@@ -1202,12 +1353,31 @@ export class ReconciliationService {
 
       if (runHistoryAudit) {
         this.lastFullHistoryCheckAt = localNow;
+        const caps = typeof this.cb.client.getCapabilities === 'function'
+          ? this.cb.client.getCapabilities()
+          : { supportsClosedHistoryQuery: true, supportsOrderLookup: true };
+        let oldestClosedAtMs: number | null = null;
+        for (const p of closedPositions) {
+          const ts = p.openedAtMs ?? p.closedAtMs ?? null;
+          if (ts !== null && (oldestClosedAtMs === null || ts < oldestClosedAtMs)) {
+            oldestClosedAtMs = ts;
+          }
+        }
+
         const recentSettled = allTrades
           .filter((t) => t.status === 'WIN' || t.status === 'LOSS' || t.status === 'EQUAL')
           .slice(0, 20);
 
         for (const settled of recentSettled) {
-          const brokerRec = this.findMatchingBrokerPosition(settled, closedPositions);
+          let brokerRec = this.findMatchingBrokerPosition(settled, closedPositions);
+          const lookupId = settled.brokerOrderId || settled.brokerPositionId;
+          if (!brokerRec && lookupId && caps.supportsOrderLookup && this.cb.client.queryOptionById) {
+            const direct = await this.cb.client.queryOptionById(lookupId).catch(() => null);
+            if (direct) {
+              brokerRec = direct;
+            }
+          }
+
           if (
             brokerRec &&
             !brokerRec.resultPending &&
@@ -1243,6 +1413,7 @@ export class ReconciliationService {
               }
 
               updateTradeResult(settled.id, {
+                broker: settled.broker ?? this.cb.client.brokerId,
                 status: brokerRec.status,
                 profit: officialProfit,
                 payoutAmount: brokerRec.payoutAmount ?? settled.payoutAmount ?? null,
@@ -1254,6 +1425,17 @@ export class ReconciliationService {
                 balanceAfter: settled.balanceAfter ?? currentBalance,
                 rawBrokerResponse: brokerRec.rawBrokerResponse ?? settled.rawBrokerResponse ?? null,
                 reconciliationNote: 'Resultado e pagamento auditados e alinhados com histórico oficial da corretora.',
+                reconciliationStatus: 'CONFIRMED',
+                syncEvent: {
+                  timestamp: localNow,
+                  source: 'RECONCILIATION',
+                  fromStatus: settled.status,
+                  toStatus: brokerRec.status,
+                  executionState: 'FINALIZADA',
+                  brokerOrderId: settled.brokerOrderId ?? brokerRec.orderId ?? null,
+                  brokerPositionId: settled.brokerPositionId ?? brokerRec.positionId ?? null,
+                  note: `Divergência corrigida pela corretora: ${settled.status} (${settled.profit.toFixed(2)}) → ${brokerRec.status} (${officialProfit.toFixed(2)}).`,
+                },
               });
               updateAnalysisOutcomeByTradeId(settled.id, brokerRec.status, officialProfit);
               updateMhiOutcomeByTradeId(settled.id, brokerRec.status, officialProfit);
@@ -1262,6 +1444,42 @@ export class ReconciliationService {
                 profit: officialProfit,
                 executionStage: 'OPERACAO_EXECUTADA',
               });
+              mutated = true;
+            } else if (settled.reconciliationStatus !== 'CONFIRMED') {
+              updateTradeExecution(settled.id, { reconciliationStatus: 'CONFIRMED' });
+              mutated = true;
+            }
+          } else if (
+            !brokerRec &&
+            caps.supportsClosedHistoryQuery &&
+            this.cb.client.getConnectionStatus() === 'CONNECTED'
+          ) {
+            const inQueriedWindow =
+              closedPositions.length < 40 ||
+              (oldestClosedAtMs !== null && settled.openedAt >= oldestClosedAtMs - 60_000);
+            const missingWithoutId = !lookupId && localNow - settled.openedAt > 30_000;
+            if ((missingWithoutId || (Boolean(lookupId) && inQueriedWindow)) && settled.reconciliationStatus !== 'UNCONFIRMED') {
+              const idLabel = lookupId || settled.id.slice(0, 8);
+              updateTradeExecution(settled.id, {
+                reconciliationStatus: 'UNCONFIRMED',
+                reconciliationNote: `NÃO CONFIRMADA na ${this.cb.client.brokerLabel}: operação #${idLabel} não encontrada no histórico oficial da corretora.`,
+              });
+              if (!this.activeAlerts.some((a) => !a.resolved && a.tradeId === settled.id)) {
+                this.divergencesDetectedCount += 1;
+                this.pushAlert({
+                  severity: 'warn',
+                  code: 'DIVERGENCE_DETECTED',
+                  tradeId: settled.id,
+                  brokerOrderId: lookupId,
+                  asset: settled.asset,
+                  message: `Operação #${idLabel} (${settled.asset}) marcada como NÃO CONFIRMADA: ausente no histórico oficial da ${this.cb.client.brokerLabel}.`,
+                });
+              }
+              this.cb.onLogEvent(
+                'warn',
+                'broker',
+                `[Auditoria] Operação #${idLabel} (${settled.asset}) marcada como NÃO CONFIRMADA (sem correspondência no histórico oficial da ${this.cb.client.brokerLabel}).`,
+              );
               mutated = true;
             }
           }
@@ -1301,7 +1519,7 @@ export class ReconciliationService {
       this.inFlight = null;
       this.recomputeStatusState();
 
-      if (mutated || prevState !== this.statusState || prevHealth !== this.healthState) {
+      if (mutated || isDeep || prevState !== this.statusState || prevHealth !== this.healthState) {
         this.cb.onEmitState();
       }
 
@@ -1397,7 +1615,7 @@ export class ReconciliationService {
         payoutAmount: brokerRecord.payoutAmount ?? null,
         payoutPercent: null,
         confidenceScore: 0,
-        confirmedIndicators: ['Consulta oficial IQ Option'],
+        confirmedIndicators: [`Consulta oficial ${this.cb.client.brokerLabel}`],
         rejectionReason: null,
         rejectionCategory: null,
         rawBrokerResponse: brokerRecord.rawBrokerResponse ?? null,
@@ -1405,6 +1623,23 @@ export class ReconciliationService {
         balanceAfter: currentBal,
         expectedExpiresAt: brokerRecord.expirationAtMs ?? openedAtMs + durationMinutes * 60_000,
         reconciliationNote: `Operação #${cleanId} consultada e sincronizada diretamente da ${this.cb.client.brokerLabel}.`,
+        broker: this.cb.client.brokerId,
+        syncHistory: [
+          {
+            timestamp: localNow,
+            source: 'RECONCILIATION',
+            fromStatus: null,
+            toStatus: isFinal ? brokerRecord.status : 'OPEN',
+            executionState: isFinal
+              ? 'FINALIZADA'
+              : brokerRecord.resultPending
+                ? 'RESULTADO_PENDENTE'
+                : 'OPERACAO_EM_ANDAMENTO',
+            brokerOrderId: brokerRecord.orderId || cleanId,
+            brokerPositionId: brokerRecord.positionId || null,
+            note: `Operação consultada diretamente na ${this.cb.client.brokerLabel}.`,
+          },
+        ],
         openedAt: openedAtMs,
         closedAt: isFinal ? (brokerRecord.closedAtMs ?? localNow) : null,
       };

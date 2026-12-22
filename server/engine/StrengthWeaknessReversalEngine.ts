@@ -14,6 +14,7 @@ import type {
   SwrTerminalMessage,
   SwrWindowState,
 } from '../../shared/types.ts';
+import { medianCandleRange } from './PriceRangeHelper.ts';
 
 interface PendingSwrCandidate {
   direction: 'CALL' | 'PUT';
@@ -55,24 +56,6 @@ export class StrengthWeaknessWindowStore {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
-}
-
-function calcAtrInternal(candles: Candle[], period = 14): number {
-  if (candles.length < 2) return 0;
-  const trs: number[] = [];
-  for (let i = 1; i < candles.length; i++) {
-    const cur = candles[i];
-    const prevClose = candles[i - 1].close;
-    trs.push(
-      Math.max(
-        cur.max - cur.min,
-        Math.abs(cur.max - prevClose),
-        Math.abs(cur.min - prevClose),
-      ),
-    );
-  }
-  const slice = trs.slice(-period);
-  return slice.reduce((acc, v) => acc + v, 0) / Math.max(1, slice.length);
 }
 
 /**
@@ -511,7 +494,7 @@ function evaluateStrongCandle(params: {
   if (anomalousExhaustion) {
     classification = 'FORÇA INSUFICIENTE';
     score = 22;
-    reason = `Vela anómala (${atrRatio.toFixed(2)}x ATR) com pavio de rejeição relevante — risco de exaustão.`;
+    reason = `Vela anómala (${atrRatio.toFixed(2)}x range) com pavio de rejeição relevante — risco de exaustão.`;
   } else if (
     isBull &&
     !piercedResWickOnly &&
@@ -565,7 +548,7 @@ function evaluateStrongCandle(params: {
   } else if (bodyRatio < 0.48 || atrRatio < 0.62) {
     classification = 'FORÇA INSUFICIENTE';
     score = 28;
-    reason = `Corpo reduzido (${(bodyRatio * 100).toFixed(0)}%) ou amplitude fraca (${atrRatio.toFixed(2)}x ATR) — cor da vela ignorada sem força real.`;
+    reason = `Corpo reduzido (${(bodyRatio * 100).toFixed(0)}%) ou amplitude fraca (${atrRatio.toFixed(2)}x range) — cor da vela ignorada sem força real.`;
   } else if ((isBull && upperWickRatio > 0.32) || (isBear && lowerWickRatio > 0.32)) {
     classification = 'FORÇA INSUFICIENTE';
     score = 32;
@@ -1266,7 +1249,7 @@ export function evaluateStrengthWeaknessReversal(params: {
     };
   }
 
-  const atr = atr14 && atr14 > 0 ? atr14 : Math.max(calcAtrInternal(sorted, 14), 1e-6);
+  const atr = atr14 && atr14 > 0 ? atr14 : Math.max(medianCandleRange(sorted, 14), 1e-6);
   const { pivots, highs, lows } = detectConfirmedPivots(sorted, 2);
   const lastConfirmedHigh = highs[highs.length - 1] ?? null;
   const lastConfirmedLow = lows[lows.length - 1] ?? null;

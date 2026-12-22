@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import { Bell, LogOut, Settings, X } from 'lucide-react';
+import { Bell, Brain, LogOut, Settings, X } from 'lucide-react';
 import type {
   AccountMode,
   BotStatus,
@@ -15,6 +15,7 @@ import { getBrokerLabel } from '../../../shared/market.ts';
 import { useBrokerTheme } from '../../context/ThemeContext.tsx';
 import { getSyncHealthDisplay } from '../../utils/executionLabels.ts';
 import { GuanyBrandLogo } from '../DigitalBullVisual.tsx';
+import { BrokerLogo } from '../ui/BrokerLogo.tsx';
 import { StatusIndicator } from '../ui/TerminalPrimitives.tsx';
 
 interface TopHeaderProps {
@@ -34,6 +35,7 @@ interface TopHeaderProps {
   onOpenSettings: () => void;
   onOpenAccountSwitch: () => void;
   onOpenHistory: () => void;
+  onOpenAiAdmin?: () => void;
   onLogout: () => void;
 }
 
@@ -54,6 +56,7 @@ export const TopHeader = memo(function TopHeader({
   onOpenSettings,
   onOpenAccountSwitch,
   onOpenHistory,
+  onOpenAiAdmin,
   onLogout,
 }: TopHeaderProps) {
   const { theme } = useBrokerTheme();
@@ -138,10 +141,11 @@ export const TopHeader = memo(function TopHeader({
             GUANY IQ BOT
           </span>
           <span
-            className="hidden sm:inline font-mono text-[10px] font-bold uppercase tracking-wider"
+            className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider"
             style={{ color: theme.textAccent }}
           >
-            {brokerLabel}
+            <BrokerLogo broker={broker} size="xs" />
+            <span>{brokerLabel}</span>
           </span>
           <span className="hidden sm:inline font-mono text-[11px] text-[var(--theme-text-muted)]">
             v{appVersion}
@@ -250,6 +254,19 @@ export const TopHeader = memo(function TopHeader({
             </span>
           )}
         </button>
+
+        {onOpenAiAdmin && (
+          <button
+            type="button"
+            onClick={onOpenAiAdmin}
+            aria-label="GUANY AI — Painel Administrativo"
+            title="GUANY AI — Painel Administrativo"
+            className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-lg border border-[var(--theme-border-muted)] bg-[var(--theme-bg-surface)] hover:border-[var(--theme-accent-border)] transition-colors"
+            style={{ color: theme.textAccent }}
+          >
+            <Brain className="w-4 h-4" />
+          </button>
+        )}
 
         <button
           type="button"

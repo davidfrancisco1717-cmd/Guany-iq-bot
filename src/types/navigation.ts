@@ -13,7 +13,6 @@ export type TerminalSectionId =
 
 export interface TerminalVisualPrefs {
   compactTables: boolean;
-  showAuxIndicatorsOnChart: boolean;
   showFirstRecordOnChart: boolean;
   showDoubleTripleOnChart: boolean;
   showDefensesAndLotsOnChart: boolean;
@@ -22,7 +21,6 @@ export interface TerminalVisualPrefs {
 
 export const DEFAULT_VISUAL_PREFS: TerminalVisualPrefs = {
   compactTables: false,
-  showAuxIndicatorsOnChart: true,
   showFirstRecordOnChart: true,
   showDoubleTripleOnChart: true,
   showDefensesAndLotsOnChart: true,
@@ -39,9 +37,6 @@ export function loadVisualPrefs(): TerminalVisualPrefs {
     return {
       ...DEFAULT_VISUAL_PREFS,
       compactTables: Boolean(parsed.compactTables ?? DEFAULT_VISUAL_PREFS.compactTables),
-      showAuxIndicatorsOnChart: Boolean(
-        parsed.showAuxIndicatorsOnChart ?? DEFAULT_VISUAL_PREFS.showAuxIndicatorsOnChart,
-      ),
       showFirstRecordOnChart: Boolean(
         parsed.showFirstRecordOnChart ?? DEFAULT_VISUAL_PREFS.showFirstRecordOnChart,
       ),

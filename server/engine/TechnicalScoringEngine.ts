@@ -67,17 +67,17 @@ export function buildCalculatingScoreEvaluation(params: {
       },
       {
         id: 'INDICADORES',
-        label: 'Indicadores & Volatilidade',
+        label: 'Leitura OHLC & Amplitude',
         completed: false,
         partialScore: null,
         detail: 'A aguardar histórico mínimo.',
       },
       {
         id: 'TENDENCIA',
-        label: 'Tendência & Regime',
+        label: 'Estrutura & Direção',
         completed: false,
         partialScore: null,
-        detail: 'A aguardar indicadores.',
+        detail: 'A aguardar velas fechadas.',
       },
       {
         id: 'FORCA_ESTRUTURA',
@@ -120,7 +120,7 @@ export interface BinaryScoreInput {
   commandCandle: CommandCandleAnalysis;
   logicaDoPreco: LogicaDoPrecoSnapshot;
   mhi: MhiSnapshot;
-  multiIndicators: MultiIndicatorSnapshot;
+  multiIndicators?: MultiIndicatorSnapshot;
   strengthWeakness: StrengthWeaknessReversalSnapshot;
   antiLossFlow: AntiLossFlowSnapshot;
   moduleVotes: IndependentModuleVote[];
@@ -157,10 +157,10 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
   } else {
     let bullVotes = 0;
     let bearVotes = 0;
-    if (multiIndicators.trend.vote === 'BULLISH') bullVotes += 1.2;
-    else if (multiIndicators.trend.vote === 'BEARISH') bearVotes += 1.2;
-    if (multiIndicators.impulse.vote === 'BULLISH') bullVotes += 0.8;
-    else if (multiIndicators.impulse.vote === 'BEARISH') bearVotes += 0.8;
+    if (priceAction.structureTag === 'HH/HL') bullVotes += 1.2;
+    else if (priceAction.structureTag === 'LH/LL') bearVotes += 1.2;
+    if (antiLossFlow.flow === 'COMPRADOR') bullVotes += 0.9;
+    else if (antiLossFlow.flow === 'VENDEDOR') bearVotes += 0.9;
     if (strengthWeakness.decision === 'CALL') bullVotes += 1.1;
     else if (strengthWeakness.decision === 'PUT') bearVotes += 1.1;
     if (priceActionDirection === 'CALL') bullVotes += 1.0;
@@ -173,73 +173,56 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
     else if (logicaDoPreco.doublePositionDetail.decision === 'PUT') bearVotes += 0.8;
     if (mhi.valid && mhi.direction === 'CALL') bullVotes += 0.7;
     else if (mhi.valid && mhi.direction === 'PUT') bearVotes += 0.7;
-    if (indicators.ema9 > indicators.ema21) bullVotes += 0.3;
-    else if (indicators.ema9 < indicators.ema21) bearVotes += 0.3;
     evalAxis = bullVotes >= bearVotes ? 'CALL' : 'PUT';
   }
   const oppositeAxis: 'CALL' | 'PUT' = evalAxis === 'CALL' ? 'PUT' : 'CALL';
-  const expectedVote = evalAxis === 'CALL' ? 'BULLISH' : 'BEARISH';
-  const oppositeVote = evalAxis === 'CALL' ? 'BEARISH' : 'BULLISH';
 
   const familyBreakdown: ScoreFamilyContribution[] = [];
   const positiveReasons: string[] = [];
   const negativeReasons: string[] = [];
 
-  // 1. MOMENTO (max 9) — RSI(14) + Stochastic(%K/%D) merged into ONE non-overlapping family
+  const recentOhlc = (input.candles ?? []).slice(-6);
+  const alignedCandles = recentOhlc.filter((c) =>
+    evalAxis === 'CALL' ? c.close > c.open : c.close < c.open,
+  ).length;
+  const opposingCandles = recentOhlc.filter((c) =>
+    evalAxis === 'CALL' ? c.close < c.open : c.close > c.open,
+  ).length;
+  const lastOhlc = recentOhlc[recentOhlc.length - 1];
+  const lastSpan = lastOhlc ? Math.max(1e-9, lastOhlc.max - lastOhlc.min) : 1;
+  const lastBodyRatio = lastOhlc ? Math.abs(lastOhlc.close - lastOhlc.open) / lastSpan : 0;
+
+  // 1. MOMENTO OHLC (max 9) — Sequência e pressão real de velas fechadas (sem RSI/Estocástico)
   {
-    const rsi = indicators.rsi14;
-    const stochK = multiIndicators.momentum.stochK;
-    const stochD = multiIndicators.momentum.stochD;
-    const momVote = multiIndicators.momentum.vote;
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
-    let directionVote: ScoreFamilyContribution['directionVote'] =
-      momVote === 'BULLISH' ? 'CALL' : momVote === 'BEARISH' ? 'PUT' : 'NEUTRAL';
-    let reason = `RSI ${rsi.toFixed(1)} · Stoch %K ${stochK.toFixed(0)}/%D ${stochD.toFixed(0)}`;
+    let directionVote: ScoreFamilyContribution['directionVote'] = 'NEUTRAL';
+    let reason = `Sequência OHLC ${alignedCandles}/${Math.max(1, recentOhlc.length)} velas · Corpo ${(lastBodyRatio * 100).toFixed(0)}%`;
 
-    if (momVote === expectedVote) {
-      // Continuous grading within [5, 9] so subtle indicator shifts alter score cleanly
-      const rsiMargin =
-        evalAxis === 'CALL'
-          ? clamp((rsi - 45) / 25, 0, 1)
-          : clamp((55 - rsi) / 25, 0, 1);
-      const stochMargin =
-        evalAxis === 'CALL'
-          ? clamp((stochK - stochD + 15) / 35, 0, 1)
-          : clamp((stochD - stochK + 15) / 35, 0, 1);
-      rawPoints = Math.round(5 + ((rsiMargin + stochMargin) / 2) * 4);
+    if (alignedCandles >= 4 && lastBodyRatio >= 0.42) {
+      rawPoints = Math.round(6 + clamp(lastBodyRatio * 3, 0, 3));
       deltaPoints = rawPoints;
       status = 'CONFIRMED';
-      positiveReasons.push(`+${rawPoints} Momento alinhado (${reason})`);
-    } else if (momVote === oppositeVote) {
+      directionVote = evalAxis;
+      positiveReasons.push(`+${rawPoints} Pressão OHLC alinhada (${reason})`);
+    } else if (opposingCandles >= 4) {
       rawPoints = 0;
       deltaPoints = -10;
       status = 'CONFLICT';
-      reason = `Momento aponta ${oppositeAxis} (${reason})`;
-      negativeReasons.push(`-10 Conflito em Momento (${reason})`);
-    } else {
-      // Mild bias when neutral (never exceeds 4 pts so correlated RSI/Stoch cannot masquerade as full confirmation)
-      const lean =
-        evalAxis === 'CALL'
-          ? rsi > 51 && stochK > stochD
-            ? 3
-            : rsi > 49 || stochK > stochD
-              ? 2
-              : 0
-          : rsi < 49 && stochK < stochD
-            ? 3
-            : rsi < 51 || stochK < stochD
-              ? 2
-              : 0;
-      rawPoints = lean;
-      deltaPoints = lean;
-      status = lean > 0 ? 'PARTIAL' : 'NEUTRAL';
-      if (lean > 0) positiveReasons.push(`+${lean} Momento parcial (${reason})`);
+      directionVote = oppositeAxis;
+      reason = `Sequência OHLC contrária (${opposingCandles}/${recentOhlc.length} velas)`;
+      negativeReasons.push(`-10 Conflito em Pressão OHLC (${reason})`);
+    } else if (alignedCandles >= 3) {
+      rawPoints = 4;
+      deltaPoints = 4;
+      status = 'PARTIAL';
+      directionVote = evalAxis;
+      positiveReasons.push(`+${rawPoints} Pressão OHLC parcial (${reason})`);
     }
     familyBreakdown.push({
       familyId: 'MOMENTO',
-      familyName: 'Momento (RSI & Estocástico)',
+      familyName: 'Pressão & Sequência OHLC',
       group: 'BINARY_INDICADORES',
       directionVote,
       rawPoints,
@@ -250,32 +233,29 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
     });
   }
 
-  // 2. VOLATILIDADE (max 6, -10 penalty if BAIXA or EXTREMA)
+  // 2. AMPLITUDE DE VELAS (max 6, -10 se BAIXA/EXTREMA) — sem ATR/Bollinger
   {
     const vol = indicators.volatilityState;
-    const acceptable = multiIndicators.volatility.acceptable;
-    const ratio = multiIndicators.volatility.atrRatio || 1;
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
-    let reason = `Volatilidade ${vol} (ATR ${ratio.toFixed(2)}x)`;
+    let reason = `Amplitude das velas: ${vol}`;
 
-    if (vol === 'IDEAL' && acceptable) {
-      const stability = 1 - Math.min(1, Math.abs(ratio - 1.15) / 1.2);
-      rawPoints = Math.round(4 + stability * 2);
-      deltaPoints = rawPoints;
+    if (vol === 'IDEAL') {
+      rawPoints = 6;
+      deltaPoints = 6;
       status = 'CONFIRMED';
       positiveReasons.push(`+${rawPoints} ${reason}`);
     } else {
       rawPoints = 0;
       deltaPoints = -10;
       status = 'PENALTY';
-      reason = `Volatilidade desfavorável (${vol}, ATR ${ratio.toFixed(2)}x)`;
+      reason = `Amplitude desfavorável (${vol})`;
       negativeReasons.push(`-10 ${reason}`);
     }
     familyBreakdown.push({
       familyId: 'VOLATILIDADE',
-      familyName: 'Volatilidade (ATR & Bollinger)',
+      familyName: 'Amplitude das Velas (OHLC)',
       group: 'BINARY_INDICADORES',
       directionVote: 'NEUTRAL',
       rawPoints,
@@ -287,41 +267,44 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
   }
   const scoreAfterIndicators = familyBreakdown.reduce((acc, f) => acc + f.rawPoints, 0);
 
-  // 3. TENDÊNCIA (max 10)
+  // 3. ESTRUTURA DIRECIONAL (max 10) — HH/HL vs LH/LL (sem EMAs)
   {
-    const trendVote = multiIndicators.trend.vote;
-    const atr = Math.max(indicators.atr14, 1e-8);
-    const emaSepAtr = Math.abs(indicators.ema9 - indicators.ema21) / atr;
-    const slopeAligned =
-      (evalAxis === 'CALL' && indicators.ema9 > indicators.ema21) ||
-      (evalAxis === 'PUT' && indicators.ema9 < indicators.ema21);
+    const expectedStruct = evalAxis === 'CALL' ? 'HH/HL' : 'LH/LL';
+    const oppositeStruct = evalAxis === 'CALL' ? 'LH/LL' : 'HH/HL';
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
     const directionVote: ScoreFamilyContribution['directionVote'] =
-      trendVote === 'BULLISH' ? 'CALL' : trendVote === 'BEARISH' ? 'PUT' : 'NEUTRAL';
-    let reason = `Regime ${multiIndicators.regime} · EMAs ${indicators.trend}`;
+      priceAction.structureTag === 'HH/HL'
+        ? 'CALL'
+        : priceAction.structureTag === 'LH/LL'
+          ? 'PUT'
+          : 'NEUTRAL';
+    let reason = `Estrutura ${priceAction.marketState} (${priceAction.structureTag})`;
 
-    if (trendVote === expectedVote) {
-      rawPoints = Math.round(6 + clamp(emaSepAtr * 2.5, 0, 4));
-      deltaPoints = rawPoints;
+    if (priceAction.structureTag === expectedStruct) {
+      rawPoints = 9;
+      deltaPoints = 9;
       status = 'CONFIRMED';
-      positiveReasons.push(`+${rawPoints} Tendência alinhada (${reason})`);
-    } else if (trendVote === oppositeVote) {
+      positiveReasons.push(`+${rawPoints} Estrutura alinhada (${reason})`);
+    } else if (priceAction.structureTag === oppositeStruct) {
       rawPoints = 0;
       deltaPoints = -13;
       status = 'CONFLICT';
-      reason = `Tendência contrária aponta ${oppositeAxis}`;
+      reason = `Estrutura contrária (${oppositeStruct})`;
       negativeReasons.push(`-13 ${reason}`);
-    } else if (slopeAligned) {
-      rawPoints = Math.round(2 + clamp(emaSepAtr * 2, 0, 2));
-      deltaPoints = rawPoints;
+    } else if (
+      (evalAxis === 'CALL' && priceAction.marketState === 'TENDÊNCIA DE ALTA') ||
+      (evalAxis === 'PUT' && priceAction.marketState === 'TENDÊNCIA DE BAIXA')
+    ) {
+      rawPoints = 5;
+      deltaPoints = 5;
       status = 'PARTIAL';
-      positiveReasons.push(`+${rawPoints} Inclinação EMA favorável`);
+      positiveReasons.push(`+${rawPoints} Tendência estrutural favorável`);
     }
     familyBreakdown.push({
       familyId: 'TENDENCIA',
-      familyName: 'Tendência (EMAs & Regime)',
+      familyName: 'Estrutura Direcional (HH/HL · LH/LL)',
       group: 'BINARY_INDICADORES',
       directionVote,
       rawPoints,
@@ -333,13 +316,11 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
   }
   const scoreAfterTrend = familyBreakdown.reduce((acc, f) => acc + f.rawPoints, 0);
 
-  // 4. FORÇA (max 10) — ADX(14) + Força da Vela Fechada
+  // 4. FORÇA DA VELA FECHADA (max 10) — Corpo/Pavios (sem ADX)
   {
-    const adx = multiIndicators.strength.adx14;
     const cs = strengthWeakness.candleStrength;
     const expectedForce = evalAxis === 'CALL' ? 'FORÇA COMPRADORA' : 'FORÇA VENDEDORA';
     const oppositeForce = evalAxis === 'CALL' ? 'FORÇA VENDEDORA' : 'FORÇA COMPRADORA';
-    const adxPts = clamp(adx / 32, 0, 1) * 4;
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
@@ -349,11 +330,10 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
         : cs.classification === 'FORÇA VENDEDORA'
           ? 'PUT'
           : 'NEUTRAL';
-    let reason = `ADX ${adx.toFixed(1)} · ${cs.classification}`;
+    let reason = `Força da vela: ${cs.classification} (Corpo ${Math.round(cs.bodyRatio * 100)}%)`;
 
     if (cs.classification === expectedForce) {
-      rawPoints = Math.round(4 + adxPts + clamp((cs.bodyRatio * 100) / 45, 0, 2));
-      rawPoints = clamp(rawPoints, 4, 10);
+      rawPoints = clamp(Math.round(6 + cs.bodyRatio * 4), 6, 10);
       deltaPoints = rawPoints;
       status = 'CONFIRMED';
       positiveReasons.push(`+${rawPoints} Força direcional (${reason})`);
@@ -363,15 +343,15 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
       status = 'CONFLICT';
       reason = `Pressão contrária: ${cs.classification}`;
       negativeReasons.push(`-12 ${reason}`);
-    } else {
-      rawPoints = Math.round(clamp(adxPts * 0.75, 0, 3));
-      deltaPoints = rawPoints;
-      status = rawPoints > 0 ? 'PARTIAL' : 'NEUTRAL';
-      if (rawPoints > 0) positiveReasons.push(`+${rawPoints} Força moderada (ADX ${adx.toFixed(1)})`);
+    } else if (lastBodyRatio >= 0.45 && alignedCandles >= 3) {
+      rawPoints = 3;
+      deltaPoints = 3;
+      status = 'PARTIAL';
+      positiveReasons.push(`+${rawPoints} Força moderada OHLC`);
     }
     familyBreakdown.push({
       familyId: 'FORCA',
-      familyName: 'Força do Movimento (ADX & Vela)',
+      familyName: 'Força da Vela (OHLC)',
       group: 'BINARY_INDICADORES',
       directionVote,
       rawPoints,
@@ -937,16 +917,6 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
     positiveReasons.push(`+4 Bónus de alinhamento pleno (${confirmedCount} famílias)`);
   }
 
-  // Mandatory consensus filter: if overall modules decided AGUARDAR (HOLD), entry is blocked
-  // and if score still happened to exceed 85 without full consensus, deduct for missing consensus cleanly.
-  if (candidateDirection === 'AGUARDAR' && netScore > 85) {
-    const excessPenalty = Math.max(12, Math.ceil(netScore - 84));
-    netScore -= excessPenalty;
-    negativeReasons.push(
-      `-${excessPenalty} Consenso obrigatório entre módulos ainda incompleto (entrada retida)`,
-    );
-  }
-
   const finalScore = roundInt(netScore);
   const status: ScoreEvaluationStatus = !dataFresh
     ? 'DADOS_DESATUALIZADOS'
@@ -956,14 +926,11 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
     status !== 'VALIDO' ||
     antiLossFlow.manipulationDetected ||
     hasFalseBreakout ||
-    conflictingCount > 0 ||
-    candidateDirection === 'AGUARDAR' ||
-    finalScore <= 85;
+    candidateDirection === 'AGUARDAR';
 
   const entryAuthorized =
     !hasCriticalBlock &&
-    (candidateDirection === 'CALL' || candidateDirection === 'PUT') &&
-    finalScore > 85;
+    (candidateDirection === 'CALL' || candidateDirection === 'PUT');
 
   const direction: ScoreDirectionLabel = entryAuthorized || candidateDirection === 'CALL' || candidateDirection === 'PUT'
     ? (candidateDirection as 'CALL' | 'PUT')
@@ -981,17 +948,17 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
     },
     {
       id: 'INDICADORES',
-      label: 'Indicadores & Volatilidade',
+      label: 'Leitura OHLC & Amplitude',
       completed: true,
       partialScore: roundInt(scoreAfterIndicators),
-      detail: `Momento + Volatilidade: ${scoreAfterIndicators} pts base`,
+      detail: `Pressão OHLC + Amplitude: ${scoreAfterIndicators} pts base`,
     },
     {
       id: 'TENDENCIA',
-      label: 'Tendência',
+      label: 'Estrutura Direcional',
       completed: true,
       partialScore: roundInt(scoreAfterTrend),
-      detail: `${multiIndicators.regime} (${scoreAfterTrend} pts acumulados)`,
+      detail: `${priceAction.marketState} (${priceAction.structureTag}) · ${scoreAfterTrend} pts acumulados`,
     },
     {
       id: 'FORCA_ESTRUTURA',
@@ -1016,8 +983,8 @@ export function computeBinaryTechnicalScore(input: BinaryScoreInput): TechnicalS
         status === 'DADOS_DESATUALIZADOS'
           ? 'Invalidada por dados desatualizados'
           : entryAuthorized
-            ? `Sinal ${direction} autorizado (${finalScore}/100 > 85)`
-            : `Pontuação ${finalScore}/100 (${conflictingCount} conflitos · exige > 85)`,
+            ? `Sinal ${direction} autorizado (${finalScore}/100)`
+            : `Pontuação informativa ${finalScore}/100 (sem sinal ativo)`,
     },
   ];
 
@@ -1063,10 +1030,10 @@ export interface ForexScoreInput {
   closedCandleTime: number | null;
   candidateDirection: ForexDirection | 'AGUARDAR';
   trend: ForexIntelligenceAnalysis['trend'];
-  ema9: number;
-  ema21: number;
-  ema50: number;
-  rsi14: number;
+  ema9?: number;
+  ema21?: number;
+  ema50?: number;
+  rsi14?: number;
   atr14: number;
   currentPrice: number;
   volatilityState: ForexIntelligenceAnalysis['volatilityState'];
@@ -1104,9 +1071,6 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     closedCandleTime,
     candidateDirection,
     trend,
-    ema9,
-    ema21,
-    rsi14,
     atr14,
     volatilityState,
     bullCloseConfirm,
@@ -1148,56 +1112,48 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
   const positiveReasons: string[] = [];
   const negativeReasons: string[] = [];
 
-  // 1. MOMENTO (max 7) — RSI14 + close impulse combined as ONE family
+  // 1. MOMENTO OHLC (max 7) — Confirmação de fecho comprador/vendedor (sem RSI)
   {
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
     let directionVote: ScoreFamilyContribution['directionVote'] = 'NEUTRAL';
-    let reason = `RSI(14) ${rsi14.toFixed(1)}`;
+    const reason = bullCloseConfirm
+      ? 'Fecho comprador confirmado (OHLC)'
+      : bearCloseConfirm
+        ? 'Fecho vendedor confirmado (OHLC)'
+        : 'Sem impulso de fecho claro';
 
-    const bullMom = rsi14 > 48 && rsi14 < 74;
-    const bearMom = rsi14 < 52 && rsi14 > 26;
     if (evalAxis === 'BUY') {
-      if (bullMom && bullCloseConfirm) {
-        rawPoints = Math.round(5 + clamp((rsi14 - 48) / 22, 0, 1) * 2);
-        deltaPoints = rawPoints;
+      if (bullCloseConfirm) {
+        rawPoints = 6;
+        deltaPoints = 6;
         status = 'CONFIRMED';
         directionVote = 'BUY';
-        positiveReasons.push(`+${rawPoints} Momento comprador (${reason})`);
-      } else if (rsi14 < 38 || bearCloseConfirm) {
+        positiveReasons.push(`+6 ${reason}`);
+      } else if (bearCloseConfirm) {
         deltaPoints = -10;
         status = 'CONFLICT';
         directionVote = 'SELL';
         negativeReasons.push(`-10 Momento vendedor contrário (${reason})`);
-      } else if (bullMom) {
-        rawPoints = 3;
-        deltaPoints = 3;
-        status = 'PARTIAL';
-        directionVote = 'BUY';
       }
     } else {
-      if (bearMom && bearCloseConfirm) {
-        rawPoints = Math.round(5 + clamp((52 - rsi14) / 22, 0, 1) * 2);
-        deltaPoints = rawPoints;
+      if (bearCloseConfirm) {
+        rawPoints = 6;
+        deltaPoints = 6;
         status = 'CONFIRMED';
         directionVote = 'SELL';
-        positiveReasons.push(`+${rawPoints} Momento vendedor (${reason})`);
-      } else if (rsi14 > 62 || bullCloseConfirm) {
+        positiveReasons.push(`+6 ${reason}`);
+      } else if (bullCloseConfirm) {
         deltaPoints = -10;
         status = 'CONFLICT';
         directionVote = 'BUY';
         negativeReasons.push(`-10 Momento comprador contrário (${reason})`);
-      } else if (bearMom) {
-        rawPoints = 3;
-        deltaPoints = 3;
-        status = 'PARTIAL';
-        directionVote = 'SELL';
       }
     }
     familyBreakdown.push({
       familyId: 'MOMENTO',
-      familyName: 'Momento (RSI & Impulso)',
+      familyName: 'Impulso de Fecho (OHLC)',
       group: 'FOREX_INDICADORES',
       directionVote,
       rawPoints,
@@ -1208,12 +1164,12 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     });
   }
 
-  // 2. VOLATILIDADE (max 6, -18 if BAIXA/EXTREMA)
+  // 2. AMPLITUDE DAS VELAS (max 6, -18 if BAIXA/EXTREMA) — sem ATR
   {
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
-    let reason = `Volatilidade ${volatilityState} (ATR14 ${atr14.toFixed(5)})`;
+    let reason = `Amplitude das velas: ${volatilityState}`;
 
     if (volatilityState === 'IDEAL') {
       rawPoints = 6;
@@ -1223,12 +1179,12 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     } else {
       deltaPoints = -18;
       status = 'PENALTY';
-      reason = `Volatilidade ${volatilityState} inadequada para CFD`;
+      reason = `Amplitude ${volatilityState} inadequada para CFD`;
       negativeReasons.push(`-18 ${reason}`);
     }
     familyBreakdown.push({
       familyId: 'VOLATILIDADE',
-      familyName: 'Volatilidade (ATR14)',
+      familyName: 'Amplitude das Velas (OHLC)',
       group: 'FOREX_INDICADORES',
       directionVote: 'NEUTRAL',
       rawPoints,
@@ -1240,10 +1196,8 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
   }
   const scoreAfterIndicators = familyBreakdown.reduce((acc, f) => acc + f.rawPoints, 0);
 
-  // 3. TENDÊNCIA (max 9)
+  // 3. TENDÊNCIA ESTRUTURAL (max 9) — HH/HL vs LH/LL (sem EMAs)
   {
-    const safeAtr = Math.max(atr14, 1e-8);
-    const sep = Math.abs(ema9 - ema21) / safeAtr;
     let rawPoints = 0;
     let deltaPoints = 0;
     let status: ScoreFamilyContribution['status'] = 'NEUTRAL';
@@ -1251,26 +1205,22 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
       trend === 'ALTA' ? 'BUY' : trend === 'BAIXA' ? 'SELL' : 'NEUTRAL';
     const expectedTrend = evalAxis === 'BUY' ? 'ALTA' : 'BAIXA';
     const oppositeTrend = evalAxis === 'BUY' ? 'BAIXA' : 'ALTA';
-    let reason = `EMAs 9/21/50: ${trend}`;
+    let reason = `Estrutura ${smc.structure} (${trend})`;
 
     if (trend === expectedTrend) {
-      rawPoints = Math.round(6 + clamp(sep * 2, 0, 3));
+      rawPoints = smc.structure === (evalAxis === 'BUY' ? 'HH/HL' : 'LH/LL') ? 9 : 7;
       deltaPoints = rawPoints;
       status = 'CONFIRMED';
-      positiveReasons.push(`+${rawPoints} Tendência ${trend} alinhada`);
+      positiveReasons.push(`+${rawPoints} Tendência estrutural ${trend} alinhada`);
     } else if (trend === oppositeTrend) {
       deltaPoints = -14;
       status = 'CONFLICT';
-      reason = `Tendência contrária (${oppositeTrend})`;
+      reason = `Tendência estrutural contrária (${oppositeTrend})`;
       negativeReasons.push(`-14 ${reason}`);
-    } else if ((evalAxis === 'BUY' && ema9 > ema21) || (evalAxis === 'SELL' && ema9 < ema21)) {
-      rawPoints = 3;
-      deltaPoints = 3;
-      status = 'PARTIAL';
     }
     familyBreakdown.push({
       familyId: 'TENDENCIA',
-      familyName: 'Tendência (EMAs 9/21/50)',
+      familyName: 'Tendência Estrutural (HH/HL · LH/LL)',
       group: 'FOREX_INDICADORES',
       directionVote,
       rawPoints,
@@ -1644,12 +1594,6 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     positiveReasons.push(`+4 Alinhamento institucional pleno (${confirmedCount} famílias)`);
   }
 
-  if (candidateDirection === 'AGUARDAR' && netScore > 85) {
-    const excessPenalty = Math.max(12, Math.ceil(netScore - 84));
-    netScore -= excessPenalty;
-    negativeReasons.push(`-${excessPenalty} Falta confirmação mínima institucional para abertura CFD`);
-  }
-
   const finalScore = roundInt(netScore);
   const status: ScoreEvaluationStatus = !dataFresh
     ? 'DADOS_DESATUALIZADOS'
@@ -1660,14 +1604,11 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     smc.whipsawStructure ||
     strengthWeakness.falseBreakoutDetected ||
     blockingReasons.length > 0 ||
-    conflictingCount > 0 ||
-    candidateDirection === 'AGUARDAR' ||
-    finalScore <= 85;
+    candidateDirection === 'AGUARDAR';
 
   const entryAuthorized =
     !hasCriticalBlock &&
-    (candidateDirection === 'BUY' || candidateDirection === 'SELL') &&
-    finalScore > 85;
+    (candidateDirection === 'BUY' || candidateDirection === 'SELL');
 
   const direction: ScoreDirectionLabel =
     candidateDirection === 'BUY' || candidateDirection === 'SELL' ? candidateDirection : 'SEM_DIRECAO';
@@ -1684,14 +1625,14 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
     },
     {
       id: 'INDICADORES',
-      label: 'Indicadores & Volatilidade',
+      label: 'Leitura OHLC & Amplitude',
       completed: true,
       partialScore: roundInt(scoreAfterIndicators),
-      detail: `RSI ${rsi14.toFixed(1)} · Volatilidade ${volatilityState}`,
+      detail: `${bullCloseConfirm ? 'Fecho comprador' : bearCloseConfirm ? 'Fecho vendedor' : 'Neutro'} · Amplitude ${volatilityState}`,
     },
     {
       id: 'TENDENCIA',
-      label: 'Tendência EMAs',
+      label: 'Estrutura Direcional',
       completed: true,
       partialScore: roundInt(scoreAfterTrend),
       detail: `Tendência ${trend} (${scoreAfterTrend} pts)`,
@@ -1719,8 +1660,8 @@ export function computeForexTechnicalScore(input: ForexScoreInput): TechnicalSco
         status === 'DADOS_DESATUALIZADOS'
           ? 'Invalidada por dados desatualizados'
           : entryAuthorized
-            ? `Sinal ${direction} autorizado (${finalScore}/100 > 85)`
-            : `Pontuação ${finalScore}/100 (${conflictingCount} conflitos · exige > 85)`,
+            ? `Sinal ${direction} autorizado (${finalScore}/100)`
+            : `Pontuação informativa ${finalScore}/100 (sem sinal ativo)`,
     },
   ];
 

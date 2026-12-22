@@ -123,7 +123,7 @@ export function buildCatalogEntriesFromAnalysis(params: {
     ? String(analysis.strengthWeakness.candleStrength.classification)
     : analysis.logicaDoPreco?.strengthCandle?.note;
   const defenseSummary = analysis.lotForceDefense?.nextDefense
-    ? `${analysis.lotForceDefense.nextDefense.side} (${analysis.lotForceDefense.nextDefense.distanceAtr.toFixed(2)} ATR)`
+    ? `${analysis.lotForceDefense.nextDefense.side} (${analysis.lotForceDefense.nextDefense.distanceAtr.toFixed(2)}x range)`
     : analysis.logicaDoPreco?.buyerDefenses?.length || analysis.logicaDoPreco?.sellerDefenses?.length
       ? `Comp:${analysis.logicaDoPreco.buyerDefenses.length} / Vend:${analysis.logicaDoPreco.sellerDefenses.length}`
       : undefined;

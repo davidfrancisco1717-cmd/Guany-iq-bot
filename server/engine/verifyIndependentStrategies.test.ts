@@ -87,14 +87,24 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
   };
 
   const results = runAllIndependentBinaryStrategies(ctx);
-  assert.equal(results.length, 16, 'Devem existir exatamente 16 motores independentes.');
+  assert.equal(results.length, 5, 'Devem existir exatamente 5 motores principais (Suporte e Resistência, A Lógica do Preço, Pullback, Velas de Força, Detector de Fraqueza).');
+  const expectedIds = new Set([
+    'SUPORTE_RESISTENCIA',
+    'LOGICA_DO_PRECO',
+    'PULLBACK',
+    'VELAS_DE_FORCA',
+    'DETECTOR_FRAQUEZA',
+  ]);
+  for (const r of results) {
+    assert(expectedIds.has(r.strategyId), `Motor inesperado na execução principal: ${r.strategyId}`);
+  }
 
-  console.log(`[PASS] 16 Motores Autónomos executados em paralelo.`);
+  console.log(`[PASS] 5 Motores Principais executados com autonomia.`);
   for (const r of results) {
     assert(typeof r.score === 'number' && r.score >= 0 && r.score <= 100, `Pontuação da estratégia ${r.strategyName} deve ser entre 0 e 100`);
     assert(r.direction === 'CALL' || r.direction === 'PUT' || r.direction === 'HOLD', `Direção deve ser CALL, PUT ou HOLD`);
     if (r.authorized) {
-      assert(r.score > 85, `Estratégia autorizada (${r.strategyName}) deve ter score > 85, obteve ${r.score}`);
+      assert(r.direction === 'CALL' || r.direction === 'PUT', `Estratégia autorizada (${r.strategyName}) deve emitir CALL ou PUT`);
     }
     console.log(`  - ${r.strategyName.padEnd(32)}: Direção=${r.direction.padEnd(4)} | Score=${String(r.score).padStart(3)} | Autorizada=${r.authorized ? 'SIM' : 'NÃO'}`);
   }
@@ -139,15 +149,15 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
 
   const signals = [
     {
-      strategyId: 'VELA_DE_COMANDO' as const,
-      strategyName: 'Vela de Comando',
+      strategyId: 'VELAS_DE_FORCA' as const,
+      strategyName: 'Velas de Força',
       asset: 'EURUSD',
       timeframeSeconds: 60,
       durationMinutes: 1,
       direction: 'CALL' as const,
       score: 92,
       authorized: true,
-      rationale: 'Vela de Comando Modelo A validada',
+      rationale: 'Vela de Força validada',
       timestamp: Date.now(),
       closedCandleTime: 1700000060,
     },
@@ -204,69 +214,83 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
     openPositionsPerAsset: {},
   };
 
-  // Case A: Close scores (CALL 88 vs PUT 87) -> Must BLOCK both to protect capital
+  // Case A: Sub-85 valid primary strategy with opposing strategy -> selects strongest valid primary strategy without BLOQUEAR_CONFLITO
   const conflictingClose = [
+    {
+      strategyId: 'LOGICA_DO_PRECO' as const,
+      strategyName: 'A Lógica do Preço',
+      asset: 'USDJPY',
+      timeframeSeconds: 60,
+      durationMinutes: 1,
+      direction: 'CALL' as const,
+      score: 74,
+      authorized: true,
+      rationale: 'Leitura compradora',
+      timestamp: Date.now(),
+      closedCandleTime: 1700000120,
+    },
+    {
+      strategyId: 'DETECTOR_FRAQUEZA' as const,
+      strategyName: 'Detector de Fraqueza',
+      asset: 'USDJPY',
+      timeframeSeconds: 60,
+      durationMinutes: 1,
+      direction: 'PUT' as const,
+      score: 72,
+      authorized: true,
+      rationale: 'Exaustão vendedora',
+      timestamp: Date.now(),
+      closedCandleTime: 1700000120,
+    },
     {
       strategyId: 'MHI' as const,
       strategyName: 'MHI',
       asset: 'USDJPY',
       timeframeSeconds: 60,
       durationMinutes: 1,
-      direction: 'CALL' as const,
-      score: 88,
-      authorized: true,
-      rationale: 'Minoria verde',
-      timestamp: Date.now(),
-      closedCandleTime: 1700000120,
-    },
-    {
-      strategyId: 'TRAVAMENTO_PAVIO' as const,
-      strategyName: 'Travamento de Pavio',
-      asset: 'USDJPY',
-      timeframeSeconds: 60,
-      durationMinutes: 1,
       direction: 'PUT' as const,
-      score: 87,
+      score: 99,
       authorized: true,
-      rationale: 'Travamento superior',
+      rationale: 'Módulo auxiliar nunca deve executar como motor principal',
       timestamp: Date.now(),
       closedCandleTime: 1700000120,
     },
   ];
 
-  const decConflict = manager.evaluateSignalsForExecution({
+  const decAutonomous = manager.evaluateSignalsForExecution({
     signals: conflictingClose,
     riskConfig,
     userKey: 'test-user',
   });
-  assert.equal(decConflict.action, 'BLOQUEAR_CONFLITO');
-  console.log(`[PASS] Teste 4.1: Conflito próximo bloqueado para proteção de capital: ${decConflict.reason}`);
+  assert.equal(decAutonomous.action, 'EXECUTAR');
+  assert.equal(decAutonomous.selectedSignal?.strategyId, 'LOGICA_DO_PRECO');
+  console.log(`[PASS] Teste 4.1: Estratégia principal válida (<85 pts) executada autonomamente sem bloqueio por auxiliar: ${decAutonomous.reason}`);
 
-  // Case B: Dominant score (CALL 96 vs PUT 86, delta >= 8 pts) -> Executes dominant
+  // Case B: Dominant score (CALL 96 vs PUT 86) -> Executes dominant primary strategy
   const conflictingDominant = [
     {
-      strategyId: 'VELA_DE_COMANDO' as const,
-      strategyName: 'Vela de Comando',
+      strategyId: 'VELAS_DE_FORCA' as const,
+      strategyName: 'Velas de Força',
       asset: 'AUDUSD',
       timeframeSeconds: 60,
       durationMinutes: 1,
       direction: 'CALL' as const,
       score: 96,
       authorized: true,
-      rationale: 'Vela de comando institucional dominante',
+      rationale: 'Impulso comprador dominante',
       timestamp: Date.now(),
       closedCandleTime: 1700000180,
     },
     {
-      strategyId: 'ANTI_LOSS_FLOW' as const,
-      strategyName: 'Anti Loss Flow',
+      strategyId: 'PULLBACK' as const,
+      strategyName: 'Pullback',
       asset: 'AUDUSD',
       timeframeSeconds: 60,
       durationMinutes: 1,
       direction: 'PUT' as const,
       score: 86,
       authorized: true,
-      rationale: 'Micro absorção',
+      rationale: 'Recuo estrutural',
       timestamp: Date.now(),
       closedCandleTime: 1700000180,
     },
@@ -278,7 +302,7 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
     userKey: 'test-user',
   });
   assert.equal(decDominant.action, 'EXECUTAR');
-  assert.equal(decDominant.selectedSignal?.strategyId, 'VELA_DE_COMANDO');
+  assert.equal(decDominant.selectedSignal?.strategyId, 'VELAS_DE_FORCA');
   console.log(`[PASS] Teste 4.2: Conflito com sinal dominante aprovado com segurança: ${decDominant.reason}`);
 }
 
@@ -290,8 +314,8 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
 
   const signals = [
     {
-      strategyId: 'PRICE_ACTION' as const,
-      strategyName: 'Price Action',
+      strategyId: 'SUPORTE_RESISTENCIA' as const,
+      strategyName: 'Suporte e Resistência',
       asset: 'EURJPY',
       timeframeSeconds: 60,
       durationMinutes: 1,
@@ -334,32 +358,41 @@ console.log('=== GUANY IQ BOT · TESTES DE ESTRATÉGIAS TOTALMENTE INDEPENDENTES
 {
   const manager = new CentralMultiStrategyManager();
 
-  // Record trade settlement for MHI (WIN +1.80)
+  // Record trade settlement for SUPORTE_RESISTENCIA (WIN +1.80)
   manager.recordTradeSettlement({
-    strategyId: 'MHI',
+    strategyId: 'SUPORTE_RESISTENCIA',
     outcome: 'WIN',
     profit: 1.80,
   });
 
-  // Record trade settlement for VELA_DE_COMANDO (LOSS -2.00)
+  // Record trade settlement for VELAS_DE_FORCA (LOSS -2.00)
   manager.recordTradeSettlement({
-    strategyId: 'VELA_DE_COMANDO',
+    strategyId: 'VELAS_DE_FORCA',
     outcome: 'LOSS',
     profit: -2.00,
   });
 
+  // Record trade settlement for auxiliary module (must not surface in primary dashboard metrics)
+  manager.recordTradeSettlement({
+    strategyId: 'MHI',
+    outcome: 'WIN',
+    profit: 5.00,
+  });
+
   const metrics = manager.getIndividualStrategyMetrics();
-  assert(metrics.length >= 2, 'Devem existir métricas para pelo menos as 2 estratégias operadas');
+  assert.equal(metrics.length, 2, 'Apenas as 2 estratégias principais operadas devem aparecer nas métricas.');
 
+  const srMetric = metrics.find((m) => m.strategyId === 'SUPORTE_RESISTENCIA');
+  const vfMetric = metrics.find((m) => m.strategyId === 'VELAS_DE_FORCA');
   const mhiMetric = metrics.find((m) => m.strategyId === 'MHI');
-  const cmdMetric = metrics.find((m) => m.strategyId === 'VELA_DE_COMANDO');
 
-  assert(mhiMetric && mhiMetric.wins === 1 && mhiMetric.winRatePercent === 100);
-  assert(cmdMetric && cmdMetric.losses === 1 && cmdMetric.winRatePercent === 0);
+  assert(srMetric && srMetric.wins === 1 && srMetric.winRatePercent === 100);
+  assert(vfMetric && vfMetric.losses === 1 && vfMetric.winRatePercent === 0);
+  assert.equal(mhiMetric, undefined, 'Módulo auxiliar MHI não deve aparecer como estratégia principal nas métricas.');
 
-  console.log(`[PASS] Teste 6: Histórico Individual separado com assertividade e rentabilidade própria:`);
-  console.log(`  - MHI: Wins=${mhiMetric.wins}, WinRate=${mhiMetric.winRatePercent}%, Lucro=+${mhiMetric.netProfit}`);
-  console.log(`  - Vela de Comando: Losses=${cmdMetric.losses}, WinRate=${cmdMetric.winRatePercent}%, Lucro=${cmdMetric.netProfit}`);
+  console.log(`[PASS] Teste 6: Histórico Individual separado com assertividade e rentabilidade própria (5 motores principais):`);
+  console.log(`  - Suporte e Resistência: Wins=${srMetric.wins}, WinRate=${srMetric.winRatePercent}%, Lucro=+${srMetric.netProfit}`);
+  console.log(`  - Velas de Força: Losses=${vfMetric.losses}, WinRate=${vfMetric.winRatePercent}%, Lucro=${vfMetric.netProfit}`);
 }
 
 console.log('=== TODOS OS TESTES DE MOTORES INDEPENDENTES PASSARAM COM SUCESSO! ===');

@@ -7,7 +7,10 @@ export class ExnovaClient extends IQOptionClient {
   readonly brokerLabel = 'Exnova';
 
   constructor() {
-    super({ wsUrl: 'wss://ws.exnova.com/echo/websocket' });
+    super({
+      wsUrl: 'wss://ws.exnova.com/echo/websocket',
+      wsOrigin: 'https://exnova.com',
+    });
   }
 
   static async authenticateWithCredentials(email: string, password: string): Promise<BrokerLoginResult> {

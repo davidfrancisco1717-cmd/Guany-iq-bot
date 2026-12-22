@@ -7,7 +7,10 @@ export class PolariumClient extends IQOptionClient {
   readonly brokerLabel = 'Polarium';
 
   constructor() {
-    super({ wsUrl: 'wss://ws.trade.polariumbroker.com/echo/websocket' });
+    super({
+      wsUrl: 'wss://ws.trade.polariumbroker.com/echo/websocket',
+      wsOrigin: 'https://trade.polariumbroker.com',
+    });
   }
 
   static async authenticateWithCredentials(email: string, password: string): Promise<BrokerLoginResult> {

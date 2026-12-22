@@ -490,7 +490,7 @@ export function trackPriceReturnToFirstRecord(
   } else if (!movedAway) {
     summary = 'Preço ainda não se afastou suficientemente da região marcada.';
   } else if (!returnedToRegion) {
-    summary = `Preço afastou-se e encontra-se a ${distAtr.toFixed(2)} ATR da região sem regresso até ao momento.`;
+    summary = `Preço afastou-se e encontra-se a ${distAtr.toFixed(2)}x range da região sem regresso até ao momento.`;
   } else if (simpleTouchOnly) {
     summary = 'Regresso identificado à região do Primeiro Registo, porém apenas por toque sem confirmação completa de defesa e recuperação.';
   } else {
@@ -760,7 +760,7 @@ export function decideFirstRecordEntry(params: {
     return {
       decision: 'AGUARDAR',
       decisionLabel: 'AGUARDAR',
-      decisionReason: `Preço afastou-se do Primeiro Registo de ${record.direction} (${returnAnalysis.distanceToRegionAtr.toFixed(2)} ATR); aguardar regresso à região ${fmt(record.regionLow)}–${fmt(record.regionHigh)}.`,
+      decisionReason: `Preço afastou-se do Primeiro Registo de ${record.direction} (${returnAnalysis.distanceToRegionAtr.toFixed(2)}x range); aguardar regresso à região ${fmt(record.regionLow)}–${fmt(record.regionHigh)}.`,
     };
   }
 

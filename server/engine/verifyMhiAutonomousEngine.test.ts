@@ -6,8 +6,9 @@ import { normalizeMhiGaleConfig, calculateGaleSchedule, resolveNextGaleLevel } f
 import {
   recordMhiOpportunity,
   markMhiTradeExecution,
+  updateMhiOutcomeByTradeId,
   getMhiStats,
-  resetDatabaseForTesting,
+  clearUserEngineDataForTest,
 } from '../db/database.ts';
 
 function buildM1Candle(
@@ -300,82 +301,101 @@ console.log('Teste 9: Dados atrasados / stale candles -> BLOQUEADO / HOLD');
 console.log('Teste 10: Ativo OTC vs Mercado Aberto catalogação isolada');
 {
   const testUser = 'user_mhi_test_' + Date.now();
+  try {
+    // Gravar oportunidade Mercado Aberto
+    recordMhiOpportunity(testUser, {
+      asset: 'EURUSD',
+      marketCategory: 'MERCADO_ABERTO',
+      durationMinutes: 1,
+      timeframeSeconds: 60,
+      cycleStartSec: quadrantStart,
+      quadrantLabel: formatQuadrantLabel(quadrantStart),
+      sequenceTag: 'VVV',
+      minorityColor: 'VERMELHA',
+      greenCount: 3,
+      redCount: 0,
+      neutralCount: 0,
+      direction: 'PUT',
+      confidenceScore: 95,
+    });
 
-  // Gravar oportunidade Mercado Aberto
-  recordMhiOpportunity(testUser, {
-    asset: 'EURUSD',
-    marketCategory: 'OPEN_MARKET',
-    durationMinutes: 1,
-    timeframeSeconds: 60,
-    cycleStartSec: quadrantStart,
-    quadrantLabel: formatQuadrantLabel(quadrantStart),
-    sequenceTag: 'VVV',
-    minorityColor: 'VERMELHA',
-    greenCount: 3,
-    redCount: 0,
-    neutralCount: 0,
-    direction: 'PUT',
-    confidenceScore: 95,
-  });
+    // Gravar oportunidade OTC
+    recordMhiOpportunity(testUser, {
+      asset: 'EURUSD-OTC',
+      marketCategory: 'OTC',
+      durationMinutes: 1,
+      timeframeSeconds: 60,
+      cycleStartSec: quadrantStart,
+      quadrantLabel: formatQuadrantLabel(quadrantStart),
+      sequenceTag: 'BBB',
+      minorityColor: 'VERDE',
+      greenCount: 0,
+      redCount: 3,
+      neutralCount: 0,
+      direction: 'CALL',
+      confidenceScore: 95,
+    });
 
-  // Gravar oportunidade OTC
-  recordMhiOpportunity(testUser, {
-    asset: 'EURUSD_OTC',
-    marketCategory: 'OTC',
-    durationMinutes: 1,
-    timeframeSeconds: 60,
-    cycleStartSec: quadrantStart,
-    quadrantLabel: formatQuadrantLabel(quadrantStart),
-    sequenceTag: 'BBB',
-    minorityColor: 'VERDE',
-    greenCount: 0,
-    redCount: 3,
-    neutralCount: 0,
-    direction: 'CALL',
-    confidenceScore: 95,
-  });
+    // Marcar execução WIN em Mercado Aberto
+    const openTradeId = 'mhi_open_' + Date.now();
+    markMhiTradeExecution(testUser, {
+      tradeId: openTradeId,
+      asset: 'EURUSD',
+      timeframeSeconds: 60,
+      cycleStartSec: quadrantStart,
+      sequenceTag: 'VVV',
+      direction: 'PUT',
+      confidenceScore: 95,
+      outcome: 'PENDING',
+      marketCategory: 'MERCADO_ABERTO',
+      durationMinutes: 1,
+      quadrantLabel: formatQuadrantLabel(quadrantStart),
+    });
+    updateMhiOutcomeByTradeId(openTradeId, 'WIN', 1.70);
 
-  // Marcar execução WIN em Mercado Aberto
-  markMhiTradeExecution(testUser, {
-    asset: 'EURUSD',
-    marketCategory: 'OPEN_MARKET',
-    durationMinutes: 1,
-    direction: 'PUT',
-    cycleStartSec: quadrantStart,
-    quadrantLabel: formatQuadrantLabel(quadrantStart),
-    result: 'WIN',
-    profit: 1.70,
-  });
+    // Marcar execução LOSS em OTC
+    const otcTradeId = 'mhi_otc_' + Date.now();
+    markMhiTradeExecution(testUser, {
+      tradeId: otcTradeId,
+      asset: 'EURUSD-OTC',
+      timeframeSeconds: 60,
+      cycleStartSec: quadrantStart,
+      sequenceTag: 'BBB',
+      direction: 'CALL',
+      confidenceScore: 95,
+      outcome: 'PENDING',
+      marketCategory: 'OTC',
+      durationMinutes: 1,
+      quadrantLabel: formatQuadrantLabel(quadrantStart),
+    });
+    updateMhiOutcomeByTradeId(otcTradeId, 'LOSS', -2.00);
 
-  // Marcar execução LOSS em OTC
-  markMhiTradeExecution(testUser, {
-    asset: 'EURUSD_OTC',
-    marketCategory: 'OTC',
-    durationMinutes: 1,
-    direction: 'CALL',
-    cycleStartSec: quadrantStart,
-    quadrantLabel: formatQuadrantLabel(quadrantStart),
-    result: 'LOSS',
-    profit: -2.00,
-  });
+    const stats = getMhiStats(testUser);
 
-  const stats = getMhiStats(testUser);
+    // Verificar isolamento de Mercado Aberto vs OTC
+    assert.ok(stats.byMarketCategory, 'Deve conter breakdown por categoria de mercado');
+    const openBucket = stats.byMarketCategory.find((b) => b.key === 'MERCADO_ABERTO');
+    const otcBucket = stats.byMarketCategory.find((b) => b.key === 'OTC');
+    assert.ok(openBucket, 'Deve conter bucket MERCADO_ABERTO');
+    assert.ok(otcBucket, 'Deve conter bucket OTC');
 
-  // Verificar isolamento de Mercado Aberto vs OTC
-  assert.ok(stats.byMarketCategory, 'Deve conter breakdown por categoria de mercado');
-  assert.strictEqual(stats.byMarketCategory.OPEN_MARKET.wins, 1, 'Mercado Aberto deve ter 1 WIN');
-  assert.strictEqual(stats.byMarketCategory.OPEN_MARKET.losses, 0, 'Mercado Aberto deve ter 0 LOSS');
-  assert.strictEqual(stats.byMarketCategory.OPEN_MARKET.winRatePercent, 100, 'Mercado Aberto deve ter 100%');
+    assert.strictEqual(openBucket.wins, 1, 'Mercado Aberto deve ter 1 WIN');
+    assert.strictEqual(openBucket.losses, 0, 'Mercado Aberto deve ter 0 LOSS');
+    assert.strictEqual(openBucket.winRatePercent, 100, 'Mercado Aberto deve ter 100%');
 
-  assert.strictEqual(stats.byMarketCategory.OTC.wins, 0, 'OTC deve ter 0 WIN');
-  assert.strictEqual(stats.byMarketCategory.OTC.losses, 1, 'OTC deve ter 1 LOSS');
-  assert.strictEqual(stats.byMarketCategory.OTC.winRatePercent, 0, 'OTC deve ter 0%');
+    assert.strictEqual(otcBucket.wins, 0, 'OTC deve ter 0 WIN');
+    assert.strictEqual(otcBucket.losses, 1, 'OTC deve ter 1 LOSS');
+    assert.strictEqual(otcBucket.winRatePercent, 0, 'OTC deve ter 0%');
 
-  // Breakdown por expiração
-  assert.ok(stats.byExpiration, 'Deve conter breakdown por expiração');
-  assert.ok(stats.byExpiration['1m'], 'Deve conter expiração 1m');
-  assert.strictEqual(stats.byExpiration['1m'].total, 2, 'Total de 2 trades na expiração 1m');
-  console.log('✓ Teste 10 passou com sucesso.');
+    // Breakdown por expiração
+    assert.ok(stats.byExpiration, 'Deve conter breakdown por expiração');
+    const exp1m = stats.byExpiration.find((b) => b.key === '1m');
+    assert.ok(exp1m, 'Deve conter expiração 1m');
+    assert.strictEqual(exp1m.executedTrades, 2, 'Total de 2 trades na expiração 1m');
+    console.log('✓ Teste 10 passou com sucesso.');
+  } finally {
+    clearUserEngineDataForTest(testUser);
+  }
 }
 
 // =========================================================================
@@ -386,7 +406,7 @@ console.log('Teste 11: MHI Capital Management & Gale limitado a até 2 níveis (
   // 1. Gale OFF por padrão
   const defaultMhiGale = normalizeMhiGaleConfig(undefined);
   assert.strictEqual(defaultMhiGale.enabled, false, 'Gale deve vir DESLIGADO por padrão');
-  assert.strictEqual(defaultMhiGale.maxLevels, 1, 'maxLevels default é 1');
+  assert.strictEqual(defaultMhiGale.maxLevels, 2, 'maxLevels default é 2');
 
   // Com Gale desligado, a entrada seguinte é SEMPRE a stake inicial (nunca aumenta)
   const scheduleOff = calculateGaleSchedule(2.0, defaultMhiGale, 1);
@@ -397,7 +417,6 @@ console.log('Teste 11: MHI Capital Management & Gale limitado a até 2 níveis (
     enabled: true,
     multiplier: 2.0,
     maxLevels: 2,
-    stopOnProfit: true,
   });
   assert.strictEqual(activeMhiGale.enabled, true, 'Gale deve estar ligado');
   assert.strictEqual(activeMhiGale.maxLevels, 2, 'maxLevels deve ser 2');
@@ -449,7 +468,8 @@ console.log('Teste 12: Autonomia absoluta da MHI em evaluateMhiEngine (sem confl
   // Contexto mock com indicadores desfavoráveis e sem Price Action
   const ctx: IndependentStrategyContext = {
     asset: 'EURUSD',
-    closedCandles: candles,
+    candles,
+    durationMinutes: 1,
     indicators: {
       ema9: 1.1000,
       ema21: 1.0990,
@@ -464,23 +484,23 @@ console.log('Teste 12: Autonomia absoluta da MHI em evaluateMhiEngine (sem confl
       atr14: 0.0010,
       supportLevel: 1.0950,
       resistanceLevel: 1.1050,
-      trendDirection: 'NEUTRAL',
-      volatilityState: 'NORMAL',
+      trend: 'LATERAL',
+      structure: 'LATERAL',
+      volatilityState: 'IDEAL',
     },
     timeframeSeconds: 60,
-    accountMode: 'DEMO',
     serverTimestampSec: brokerTimeSec,
-    dataFresh: true,
-    availableBalance: 1000,
   };
 
   const mhiEngineResult = evaluateMhiEngine(ctx);
 
   // MHI deve emitir PUT autônomo (3 verdes -> minoria vermelha -> PUT)
-  assert.strictEqual(mhiEngineResult.decision, 'PUT', 'MHI engine deve decidir PUT independentemente');
+  assert.strictEqual(mhiEngineResult.direction, 'PUT', 'MHI engine deve decidir PUT independentemente');
   assert.strictEqual(mhiEngineResult.authorized, true, 'Entrada deve ser autorizada');
   assert.strictEqual(mhiEngineResult.score, 95, 'Score deve ser 95');
-  assert.ok(mhiEngineResult.details.includes('3 verdes e 0 vermelhas'), 'Detalhes devem registrar a contagem real');
+  assert.ok(mhiEngineResult.rationale.includes('3 verdes e 0 vermelhas'), 'Racional deve registrar a contagem real');
+  assert.strictEqual(mhiEngineResult.details?.greenCount, 3, 'Detalhes devem registrar 3 verdes');
+  assert.strictEqual(mhiEngineResult.details?.redCount, 0, 'Detalhes devem registrar 0 vermelhas');
   console.log('✓ Teste 12 passou com sucesso.');
 }
 

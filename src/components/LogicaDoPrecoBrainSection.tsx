@@ -246,7 +246,7 @@ export function GuanyIntelligenceEngineGrid({
       result: `${openWicks.length} pendentes (${logic.pendingWickLiquidity.length} total)`,
       explanation: logic.timingNote,
       dataUsed: openWicks[0]
-        ? `Alvo #${openWicks[0].rank}: ${fmtPrice(openWicks[0].price)} (${openWicks[0].distanceAtr.toFixed(2)} ATR)`
+        ? `Alvo #${openWicks[0].rank}: ${fmtPrice(openWicks[0].price)} (${openWicks[0].distanceAtr.toFixed(2)}x range)`
         : 'Sem pavios pendentes próximos',
     },
     {
@@ -575,7 +575,7 @@ export function LogicaDoPrecoBrainSection({
                 <span className="text-[11px] text-[#82958B] block">Distância Atual</span>
                 <span className="font-mono font-semibold text-[#00FF88] mt-0.5 block tabular-nums">
                   {logic.firstRecord.activeRecord
-                    ? `${logic.firstRecord.returnAnalysis.distanceToRegionPrice.toFixed(5)} (${logic.firstRecord.returnAnalysis.distanceToRegionAtr.toFixed(2)} ATR)`
+                    ? `${logic.firstRecord.returnAnalysis.distanceToRegionPrice.toFixed(5)} (${logic.firstRecord.returnAnalysis.distanceToRegionAtr.toFixed(2)}x range)`
                     : '—'}
                 </span>
               </div>

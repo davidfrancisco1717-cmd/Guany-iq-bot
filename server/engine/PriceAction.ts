@@ -339,7 +339,7 @@ function analyzeCandleDetail(
 
   let momentumNote = 'Força estável nas últimas velas fechadas';
   if (isGiantCandle) {
-    momentumNote = 'Vela gigante anómala (>2.5x ATR) — risco elevado de exaustão imediata';
+    momentumNote = 'Vela gigante anómala (>2.5x range) — risco elevado de exaustão imediata';
   } else if (isExhaustionCandle || shrinkingMomentum) {
     momentumNote = 'Sequência mostra perda progressiva de força (exaustão)';
   } else if (isCommandCandle) {
@@ -538,10 +538,6 @@ export function analyzePriceAction(params: {
   atr: number;
   timeframeSeconds: number;
   durationMinutes: number;
-  auxEma9: number;
-  auxEma21: number;
-  auxRsi14: number;
-  auxMacdHist: number;
   volatilityState: 'IDEAL' | 'BAIXA' | 'EXTREMA';
   dataFresh: boolean;
   minConfidence: number;
@@ -563,10 +559,6 @@ export function analyzePriceAction(params: {
     atr: rawAtr,
     timeframeSeconds,
     durationMinutes,
-    auxEma9,
-    auxEma21,
-    auxRsi14,
-    auxMacdHist,
     volatilityState,
     dataFresh,
     minConfidence,
@@ -946,7 +938,7 @@ export function analyzePriceAction(params: {
     marketFilterBlockers.push('Volatilidade extremamente baixa / mercado sem deslocamento útil.');
   }
   if (candleDetail.isGiantCandle) {
-    marketFilterBlockers.push('Vela gigante anómala detetada (>2.5x ATR) — risco imediato de correção.');
+    marketFilterBlockers.push('Vela gigante anómala detetada (>2.5x range) — risco imediato de correção.');
   }
   if (abnormallyHighVol) {
     marketFilterBlockers.push('Volatilidade anormalmente alta / picos erráticos (risco elevado de ruído).');
@@ -1110,13 +1102,15 @@ export function analyzePriceAction(params: {
     }
     marketStructureScore = Math.min(20, marketStructureScore);
 
-    // 4. Trend & Auxiliary Context (0..15)
-    const emaAligned = isCall ? auxEma9 >= auxEma21 : auxEma9 <= auxEma21;
-    const rsiHealthy = isCall ? auxRsi14 >= 42 && auxRsi14 <= 70 : auxRsi14 >= 30 && auxRsi14 <= 58;
-    const macdAligned = isCall ? auxMacdHist >= 0 : auxMacdHist <= 0;
+    // 4. Pure OHLC Candle Context (0..15) — ZERO indicators (no EMA, RSI, MACD)
+    const last5Pa = closedCandles.slice(-5);
+    const sameDirCount = last5Pa.filter((c) => (isCall ? c.close > c.open : c.close < c.open)).length;
+    const recentRangeStable = volatilityState === 'IDEAL';
     const trendContext = Math.min(
       15,
-      (emaAligned ? 6 : 0) + (rsiHealthy ? 5 : 0) + (macdAligned ? 4 : 0),
+      (sameDirCount >= 3 ? 8 : sameDirCount >= 2 ? 5 : 2) +
+        (structureCompatible ? 4 : 0) +
+        (recentRangeStable ? 3 : 0),
     );
 
     // 5. Risk & Room to Opposing Target (0..15)
@@ -1200,15 +1194,18 @@ export function analyzePriceAction(params: {
       {
         step: 7,
         question: 'O movimento tem força sem exaustão?',
-        answer: `${candleReading.momentumNote} · Auxiliares: ${emaAligned && rsiHealthy ? 'favoráveis' : 'neutros'}`,
-        passed: !candleDetail.isExhaustionCandle && !candleDetail.isGiantCandle && (emaAligned || rsiHealthy || candleDetail.bodyToRangeRatio >= 0.55),
+        answer: `${candleReading.momentumNote} · Sequência OHLC: ${sameDirCount}/5 velas alinhadas · Range ${recentRangeStable ? 'estável' : 'variável'}`,
+        passed:
+          !candleDetail.isExhaustionCandle &&
+          !candleDetail.isGiantCandle &&
+          (candleDetail.bodyToRangeRatio >= 0.5 || (sameDirCount >= 3 && recentRangeStable)),
       },
       {
         step: 8,
         question: 'Existe espaço livre até à próxima zona contrária?',
         answer: roomAtr >= tfProfile.minRoomAtr
-          ? `Sim (${roomAtr.toFixed(2)}x ATR livre até próxima zona contrária)`
-          : `Espaço insuficiente (${roomAtr.toFixed(2)}x ATR < ${tfProfile.minRoomAtr.toFixed(2)}x ATR)`,
+          ? `Sim (${roomAtr.toFixed(2)}x range livre até próxima zona contrária)`
+          : `Espaço insuficiente (${roomAtr.toFixed(2)}x range < ${tfProfile.minRoomAtr.toFixed(2)}x range)`,
         passed: roomAtr >= tfProfile.minRoomAtr && !blockedByOpposingZone,
       },
       {

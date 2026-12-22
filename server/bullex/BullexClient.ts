@@ -7,7 +7,11 @@ export class BullexClient extends IQOptionClient {
   readonly brokerLabel = 'Bullex';
 
   constructor() {
-    super({ wsUrl: 'wss://ws.trade.bull-ex.com/echo/websocket' });
+    super({
+      wsUrl: 'wss://ws.trade.bull-ex.com/echo/websocket',
+      wsOrigin: 'https://trade.bull-ex.com',
+      clientPlatformId: 82,
+    });
   }
 
   static async authenticateWithCredentials(email: string, password: string): Promise<BrokerLoginResult> {
