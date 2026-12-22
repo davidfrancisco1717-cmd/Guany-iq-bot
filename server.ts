@@ -110,7 +110,7 @@ async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime
   const broker = parseBrokerId(row.broker);
   const client = createBrokerClient(broker);
   try {
-    await client.connect(ssid, row.account_mode);
+    await client.connect(ssid, row.account_mode).catch(() => {});
     const runtime = new UserBotRuntime({
       rawToken,
       userKey: row.user_key,
@@ -124,11 +124,28 @@ async function resolveOrRestoreRuntime(rawToken: string): Promise<UserBotRuntime
         botManager.hasActiveEngineForUser(row.user_key, engine, rawToken),
     });
     botManager.registerRuntime(runtime);
-    void runtime.primeChartCandles();
+    void runtime.primeChartCandles().catch(() => {});
     return runtime;
   } catch {
-    client.disconnect();
-    return null;
+    try {
+      const runtime = new UserBotRuntime({
+        rawToken,
+        userKey: row.user_key,
+        userEmail: row.user_email,
+        userName: row.user_name,
+        realAccountConfirmed: Boolean(row.real_confirmed),
+        demoValidated: Boolean(row.demo_validated),
+        client,
+        appVersion: APP_VERSION,
+        isDuplicateEngineActive: (engine) =>
+          botManager.hasActiveEngineForUser(row.user_key, engine, rawToken),
+      });
+      botManager.registerRuntime(runtime);
+      return runtime;
+    } catch {
+      client.disconnect();
+      return null;
+    }
   }
 }
 

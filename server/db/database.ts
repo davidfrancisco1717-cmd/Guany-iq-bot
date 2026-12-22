@@ -60,12 +60,48 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = path.join(DATA_DIR, 'guany.db');
 export const db = new DatabaseSync(DB_PATH);
 
-// Derive AES-256-GCM key from env or a persistent local secret outside git? Better: in-memory fallback per process or env,
-// keeping credentials out of plaintext disk. If SESSION_SECRET is unset, use process-scoped random 32 bytes.
-const RAW_SECRET = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-  ? process.env.SESSION_SECRET
-  : crypto.randomBytes(32).toString('hex');
-const ENCRYPTION_KEY = crypto.createHash('sha256').update(RAW_SECRET).digest();
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
+  PRAGMA busy_timeout = 5000;
+
+  CREATE TABLE IF NOT EXISTS app_secrets (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    user_key TEXT PRIMARY KEY,
+    user_email TEXT NOT NULL,
+    user_name TEXT NOT NULL,
+    broker TEXT NOT NULL DEFAULT 'IQ_OPTION',
+    account_status TEXT NOT NULL DEFAULT 'ACTIVE',
+    permissions_json TEXT NOT NULL DEFAULT '["trader"]',
+    profile_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+`);
+
+let masterSecret: string;
+try {
+  const secretRow = db.prepare('SELECT value FROM app_secrets WHERE key = ?').get('master_encryption_secret') as { value: string } | undefined;
+  if (secretRow && secretRow.value) {
+    masterSecret = secretRow.value;
+  } else {
+    masterSecret = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+      ? process.env.SESSION_SECRET
+      : crypto.randomBytes(32).toString('hex');
+    db.prepare('INSERT OR REPLACE INTO app_secrets (key, value) VALUES (?, ?)').run('master_encryption_secret', masterSecret);
+  }
+} catch {
+  masterSecret = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : crypto.randomBytes(32).toString('hex');
+}
+const ENCRYPTION_KEY = crypto.createHash('sha256').update(masterSecret).digest();
 
 export function encryptSecret(plaintext: string): string {
   const iv = crypto.randomBytes(12);
@@ -93,12 +129,6 @@ export function hashToken(token: string): string {
 }
 
 db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA synchronous = NORMAL;
-  PRAGMA temp_store = MEMORY;
-  PRAGMA cache_size = -16000;
-  PRAGMA busy_timeout = 5000;
-
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_key TEXT NOT NULL,
@@ -705,6 +735,17 @@ export function saveSession(params: {
     now,
     now,
   );
+
+  const userStmt = db.prepare(`
+    INSERT INTO users (user_key, user_email, user_name, broker, account_status, permissions_json, profile_json, created_at, updated_at)
+    VALUES (?, ?, ?, ?, 'ACTIVE', '["trader"]', '{}', ?, ?)
+    ON CONFLICT(user_key) DO UPDATE SET
+      user_email = excluded.user_email,
+      user_name = excluded.user_name,
+      broker = excluded.broker,
+      updated_at = excluded.updated_at
+  `);
+  userStmt.run(params.userKey, params.userEmail, params.userName, params.broker, now, now);
 }
 
 export function getSessionByToken(rawToken: string): StoredSessionRow | null {

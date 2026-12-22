@@ -18,6 +18,7 @@ import { evaluatePullbackEngine } from './PullbackEngine.ts';
 import { evaluateSupportResistanceEngine } from './SupportResistanceEngine.ts';
 import { getStrategyOpportunityType } from './EntryZoneCalculator.ts';
 import { classifyCandleRangeVolatility, medianCandleRange } from './PriceRangeHelper.ts';
+import { evaluateAdrSignalNhl } from './AdrSignalNhlEngine.ts';
 
 export interface IndependentStrategyContext {
   candles: Candle[];
@@ -1064,6 +1065,8 @@ export function runAllIndependentBinaryStrategies(ctx: IndependentStrategyContex
     },
   };
 
+  const adrSignal = evaluateAdrSignalNhl(ctx.candles);
+
   const results: IndependentStrategyAnalysis[] = [
     srResult,
     logicaResult,
@@ -1072,10 +1075,33 @@ export function runAllIndependentBinaryStrategies(ctx: IndependentStrategyContex
     dfResult,
   ];
 
-  // Strictly pure strategy rules — zero technical indicators attached or computed
-  return results.map((r) => ({
-    ...r,
-    opportunityType: r.opportunityType ?? getStrategyOpportunityType(r.strategyId) ?? 'PROXIMA_VELA',
-  }));
+  // Strictly pure strategy rules enriched with ADR-Signal-NHL-KL helper
+  return results.map((r) => {
+    let score = r.score;
+    let rationale = r.rationale;
+    const details = (r.details && typeof r.details === 'object') ? { ...(r.details as Record<string, unknown>) } : {};
+    const auxCtx = details.auxiliaryContext && typeof details.auxiliaryContext === 'object' ? { ...(details.auxiliaryContext as Record<string, unknown>) } : {};
+
+    if (adrSignal.matched) {
+      auxCtx.adrSignal = adrSignal.rule;
+      if (r.direction === adrSignal.signal) {
+        score = clampScore(score + adrSignal.scoreBonus);
+        if (rationale) {
+          rationale = `${rationale} · ADR NHL (${adrSignal.rule})`;
+        } else {
+          rationale = `ADR NHL (${adrSignal.rule}) confluente com ${r.direction}.`;
+        }
+      }
+    }
+    details.auxiliaryContext = auxCtx;
+
+    return {
+      ...r,
+      score,
+      rationale,
+      details,
+      opportunityType: r.opportunityType ?? getStrategyOpportunityType(r.strategyId) ?? 'PROXIMA_VELA',
+    };
+  });
 }
 

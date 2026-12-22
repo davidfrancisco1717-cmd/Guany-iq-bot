@@ -908,7 +908,8 @@ export class UserBotRuntime extends EventEmitter {
   }
 
   isEngineRunning(engine?: MarketType): boolean {
-    if (this.executionManager.isRunning(engine)) return true;
+    const isRunningState = this.executionManager.isRunning(engine);
+    if (!isRunningState) return false;
     if (engine === 'FOREX') return this.forexLoopTimer !== null;
     if (engine === 'BINARY') return this.loopTimer !== null;
     return this.loopTimer !== null || this.forexLoopTimer !== null;
@@ -8079,15 +8080,18 @@ export class BotManager {
     for (const runtime of this.runtimes.values()) {
       if (excludeToken && runtime.rawToken === excludeToken) continue;
       if (runtime.userKey !== userKey) continue;
+      if (runtime.client.getConnectionStatus() === 'DISCONNECTED') continue;
       if (runtime.isEngineRunning(engine)) return true;
     }
     return false;
   }
 
   registerRuntime(runtime: UserBotRuntime): void {
-    const existing = this.runtimes.get(runtime.rawToken);
-    if (existing) {
-      existing.destroy();
+    for (const [token, existing] of this.runtimes.entries()) {
+      if (existing.userKey === runtime.userKey) {
+        existing.destroy();
+        this.runtimes.delete(token);
+      }
     }
     this.runtimes.set(runtime.rawToken, runtime);
   }
